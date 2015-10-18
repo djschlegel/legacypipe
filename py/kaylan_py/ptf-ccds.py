@@ -2,7 +2,10 @@ import optparse
 import fitsio
 import os
 import numpy as np
+import glob
 from astrometry.util.fits import fits_table
+from astrometry.util.starutil_numpy import degrees_between, hmsstring2ra, dmsstring2dec
+from astrometry.util.util import Tan, Sip, anwcs_t
 
 def exposure_metadata(filenames, hdus=None, trim=None):
     nan = np.nan
@@ -28,7 +31,9 @@ def exposure_metadata(filenames, hdus=None, trim=None):
                ('CD2_1',nan),
                ('CD2_2',nan),
                ('EXTNAME',''),
+               ('CCDNAME',''),
                ('CCDNUM',''),
+               ('CAMERA',''),
                ]
 
     otherkeys = [('IMAGE_FILENAME',''), ('IMAGE_HDU',0),
@@ -44,7 +49,6 @@ def exposure_metadata(filenames, hdus=None, trim=None):
         cpfn = fn
         if trim is not None:
             cpfn = cpfn.replace(trim, '')
-        print('CP fn', cpfn)
 
         if hdus is not None:
             hdulist = hdus
@@ -63,12 +67,14 @@ def exposure_metadata(filenames, hdus=None, trim=None):
             vals['WIDTH'].append(W)
             vals['IMAGE_HDU'].append(hdu)
             vals['AVSKY'].append(0.) #estimate of sky level, ok to set to 0 in legacypipe
-            vals['EXTNAME'].append("CCD%d" % hdu) #name for the CCD, eg "N16" in DECam, for now CCD0, CCD1, ... for PTF
+            vals['EXTNAME'].append('CCD_%d' % int(F[hdu].read_header()['CCDID'])) #CCD name or id, eg "N16" in DECam
+            vals['CCDNAME'][-1]= vals['EXTNAME'][-1] #.append("CCD%d" % int(F[hdu].read_header()['CCDID'])) #CCD name or id, eg "N16" in DECam
             vals['EXPNUM'].append(0) #default value givein in function "exposure_metadata"
+            vals['CAMERA'].append('ptf') #default value givein in function "exposure_metadata"
             #diff naming convenctions between (DECaLS,PTF)
             map=[
-                    ('RA', 'OBJRAD'),
-                    ('DEC', 'OBJDECD'),
+                    ('RA', 'OBJRA'),
+                    ('DEC', 'OBJDEC'),
                     ('MJD-OBS', 'OBSMJD'),
                     ('PROPID', 'PTFPID'),
                    ('ARAWGAIN', 'GAIN'),
@@ -84,29 +90,27 @@ def exposure_metadata(filenames, hdus=None, trim=None):
     T = fits_table()
     for k,d in allkeys:
         T.set(k.lower().replace('-','_'), np.array(vals[k]))
+    #finish naming conventions
+    T.filter = np.array([s.split()[0] for s in T.filter])
+#KJB LEFT OFF HERE
+    T.ra_bore  = np.array([hmsstring2ra (s) for s in T.ra ])
+    T.dec_bore = np.array([dmsstring2dec(s) for s in T.dec])
+
+    T.ra  = np.zeros(len(T))
+    T.dec = np.zeros(len(T))
+    for i in range(len(T)):
+        W,H = T.width[i], T.height[i]
+
+        wcs = Tan(T.crval1[i], T.crval2[i], T.crpix1[i], T.crpix2[i],
+                  T.cd1_1[i], T.cd1_2[i], T.cd2_1[i], T.cd2_2[i], float(W), float(H))
+        
+        xc,yc = W/2.+0.5, H/2.+0.5
+        rc,dc = wcs.pixelxy2radec(xc,yc)
+        T.ra [i] = rc
+        T.dec[i] = dc
+    
     #sanity check    
     for c in T.columns(): print (c,T.get(c))
-    #finish naming conventions
-#KJB LEFT OFF HERE
-#    T.ccdname = np.array([t.strip() for t in T.extname])
-#    
-#    T.filter = np.array([s.split()[0] for s in T.filter])
-#    T.ra_bore  = np.array([hmsstring2ra (s) for s in T.ra ])
-#    T.dec_bore = np.array([dmsstring2dec(s) for s in T.dec])
-#
-#    T.ra  = np.zeros(len(T))
-#    T.dec = np.zeros(len(T))
-#    for i in range(len(T)):
-#        W,H = T.width[i], T.height[i]
-#
-#        wcs = Tan(T.crval1[i], T.crval2[i], T.crpix1[i], T.crpix2[i],
-#                  T.cd1_1[i], T.cd1_2[i], T.cd2_1[i], T.cd2_2[i], float(W), float(H))
-#        
-#        xc,yc = W/2.+0.5, H/2.+0.5
-#        rc,dc = wcs.pixelxy2radec(xc,yc)
-#        T.ra [i] = rc
-#        T.dec[i] = dc
-
     return T
 
 #parser = optparse.OptionParser(epilog=ep)
@@ -128,6 +132,5 @@ def exposure_metadata(filenames, hdus=None, trim=None):
 #
 
 data_dir='/project/projectdirs/desi/imaging/data/ptf/ptf_22694/gband/science'
-scie='PTF_201208112495_i_p_scie_t055920_u013844452_f01_p022694_c06.fits'
-f_list=[os.path.join(data_dir,scie)]
+f_list=glob.glob(os.path.join(data_dir,'PTF_201209222655_i_p_scie_t062219_u01411*.fits')) #'*.fits'))
 T=exposure_metadata(f_list)
