@@ -90,6 +90,8 @@ def exposure_metadata(filenames, hdus=None, trim=None):
     T = fits_table()
     for k,d in allkeys:
         T.set(k.lower().replace('-','_'), np.array(vals[k]))
+
+
     #finish naming conventions
     T.filter = np.array([s.split()[0] for s in T.filter])
 #KJB LEFT OFF HERE
@@ -108,8 +110,16 @@ def exposure_metadata(filenames, hdus=None, trim=None):
         rc,dc = wcs.pixelxy2radec(xc,yc)
         T.ra [i] = rc
         T.dec[i] = dc
-    
-    #sanity check    
+    #anything with type int64 crashes fits.write()
+    T.expnum= T.expnum.astype(np.int16)
+    T.image_hdu= T.image_hdu.astype(np.int16)
+    T.height= T.height.astype(np.int16)
+    T.width= T.width.astype(np.int16)
+    #for c in T.columns(): 
+        #if type(T.get(c)[0]) is np.int64: T.c= T.c.astype(np.int16) #answer='yes'
+        #else:answer='no'
+        #print('column= ',c,"type= ",type(T.get(c)),"type is int64?",answer) 
+    #sanity check  
     for c in T.columns(): print (c,T.get(c))
     return T
 
@@ -132,5 +142,9 @@ def exposure_metadata(filenames, hdus=None, trim=None):
 #
 
 data_dir='/project/projectdirs/desi/imaging/data/ptf/ptf_22694/gband/science'
-f_list=glob.glob(os.path.join(data_dir,'PTF_201209222655_i_p_scie_t062219_u01411*.fits')) #'*.fits'))
+f_list=glob.glob(os.path.join(data_dir,'PTF_201209224598_i_p_scie_t110206_u014113887_f01_p022694_c07.fits'))  #'PTF_201209222655_i_p_scie_t062219_u01411*.fits')) #'*.fits'))
 T=exposure_metadata(f_list)
+#save table to .fits
+outfn = 'decals-ccds.fits'
+T.writeto(outfn)
+print('Wrote', outfn)
