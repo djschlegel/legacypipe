@@ -688,6 +688,7 @@ class Decals(object):
 
         from .bok import BokImage
         from .decam import DecamImage
+        from .ptf import PTFImage
 
         if decals_dir is None:
             decals_dir = os.environ.get('DECALS_DIR')
@@ -714,6 +715,7 @@ Using the current directory as DECALS_DIR, but this is likely to fail.
         self.image_typemap = {
             'decam': DecamImage,
             '90prime': BokImage,
+            'ptf': PTFImage,
             }
 
     def __getstate__(self):
@@ -806,12 +808,14 @@ Using the current directory as DECALS_DIR, but this is likely to fail.
         return I
     
     def get_ccds(self):
+        print("KJB: in commons.get_ccds(), T.colums")
         fn = os.path.join(self.decals_dir, 'decals-ccds.fits')
         if not os.path.exists(fn):
             fn += '.gz'
         print('Reading CCDs from', fn)
         T = fits_table(fn)
         print('Got', len(T), 'CCDs')
+        for c in T.columns(): print ('T.colums',c,T.get(c))
         if 'ccdname' in T.columns():
             # "N4 " -> "N4"
             T.ccdname = np.array([s.strip() for s in T.ccdname])
@@ -1059,10 +1063,13 @@ def exposure_metadata(filenames, hdus=None, trim=None):
 
     #T.rename('extname', 'ccdname')
     T.ccdname = np.array([t.strip() for t in T.extname])
-    
+    print("KJB: in commons.exposure_metadata()")
+    print ("T.extname= ",T.extname,"T.ccdname= ",T.ccdname) 
+    print ("BEFORE: T.filter= ",T.filter,"T.ra= ",T.ra,"T.dec= ",T.dec) 
     T.filter = np.array([s.split()[0] for s in T.filter])
     T.ra_bore  = np.array([hmsstring2ra (s) for s in T.ra ])
     T.dec_bore = np.array([dmsstring2dec(s) for s in T.dec])
+    print ("AFTER: T.filter= ",T.filter,"T.ra_bore= ",T.ra_bore,"T.dec_bore= ",T.dec_bore)
 
     T.ra  = np.zeros(len(T))
     T.dec = np.zeros(len(T))
@@ -1076,6 +1083,8 @@ def exposure_metadata(filenames, hdus=None, trim=None):
         rc,dc = wcs.pixelxy2radec(xc,yc)
         T.ra [i] = rc
         T.dec[i] = dc
+    print ("wcs= ",wcs)
+    print ("T.ra= ",T.ra,"T.dec= ",T.dec) 
 
     return T
 

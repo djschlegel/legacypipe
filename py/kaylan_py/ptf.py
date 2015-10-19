@@ -13,7 +13,7 @@ Code specific to images from the (intermediate) Palomar Transient Factory (iPTF/
 11 CCDs and 1.2m telescope at Palomar Observatory.
 '''
 
-class PtfImage(LegacySurveyImage):
+class PTFImage(LegacySurveyImage):
     '''
 
     A LegacySurveyImage subclass to handle images from the Dark Energy
