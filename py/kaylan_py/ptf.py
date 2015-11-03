@@ -21,7 +21,7 @@ class PTFImage(LegacySurveyImage):
 
     '''
     def __init__(self, decals, t):
-        super(PtfImage, self).__init__(decals, t)
+        super(PTFImage, self).__init__(decals, t)
         self.dqfn = self.imgfn.replace('_ooi_', '_ood_')
         self.wtfn = self.imgfn.replace('_ooi_', '_oow_')
 
@@ -64,45 +64,45 @@ class PTFImage(LegacySurveyImage):
         #dq,hdr = self._read_fits(self.dqfn, self.hdu, header=True, **kwargs)
         F=fitsio.FITS(fname)
         dq=F[0].read() 
-            '''
-            0 = good, 2 = detected object, all others = bad
-            in mask image i see values 0,2,512 not 1,3-15!?
-            BIT00   =                    0 / AIRCRAFT/SATELLITE TRACK
-            BIT01   =                    1 / OBJECT (detected by SExtractor)
-            BIT02   =                    2 / HIGH DARK-CURRENT
-            BIT03   =                    3 / RESERVED FOR FUTURE USE
-            BIT04   =                    4 / NOISY
-            BIT05   =                    5 / GHOST
-            BIT06   =                    6 / CCD BLEED
-            BIT07   =                    7 / RAD HIT
-            BIT08   =                    8 / SATURATED
-            BIT09   =                    9 / DEAD/BAD
-            BIT10   =                   10 / NAN (not a number)
-            BIT11   =                   11 / DIRTY (10-sigma below coarse local median)
-            BIT12   =                   12 / HALO
-            BIT13   =                   13 / RESERVED FOR FUTURE USE
-            BIT14   =                   14 / RESERVED FOR FUTURE USE
-            BIT15   =                   15 / RESERVED FOR FUTURE USE
-            #1 = bad
-            #2 = no value (for remapped and stacked data)
-            #3 = saturated
-            #4 = bleed mask
-            #5 = cosmic ray
-            #6 = low weight
-            #7 = diff detect (multi-exposure difference detection from median)
-            #8 = long streak (e.g. satellite trail)
-            '''
-            #dqbits = np.zeros(dq.shape, np.int16)
-            #dqbits[dq == 1] |= CP_DQ_BITS['badpix']
-            #dqbits[dq == 2] |= CP_DQ_BITS['badpix']
-            #dqbits[dq == 3] |= CP_DQ_BITS['satur']
-            #dqbits[dq == 4] |= CP_DQ_BITS['bleed']
-            #dqbits[dq == 5] |= CP_DQ_BITS['cr']
-            #dqbits[dq == 6] |= CP_DQ_BITS['badpix']
-            #dqbits[dq == 7] |= CP_DQ_BITS['trans']
-            #dqbits[dq == 8] |= CP_DQ_BITS['trans']
+        '''
+        0 = good, 2 = detected object, all others = bad
+        in mask image i see values 0,2,512 not 1,3-15!?
+        BIT00   =                    0 / AIRCRAFT/SATELLITE TRACK
+        BIT01   =                    1 / OBJECT (detected by SExtractor)
+        BIT02   =                    2 / HIGH DARK-CURRENT
+        BIT03   =                    3 / RESERVED FOR FUTURE USE
+        BIT04   =                    4 / NOISY
+        BIT05   =                    5 / GHOST
+        BIT06   =                    6 / CCD BLEED
+        BIT07   =                    7 / RAD HIT
+        BIT08   =                    8 / SATURATED
+        BIT09   =                    9 / DEAD/BAD
+        BIT10   =                   10 / NAN (not a number)
+        BIT11   =                   11 / DIRTY (10-sigma below coarse local median)
+        BIT12   =                   12 / HALO
+        BIT13   =                   13 / RESERVED FOR FUTURE USE
+        BIT14   =                   14 / RESERVED FOR FUTURE USE
+        BIT15   =                   15 / RESERVED FOR FUTURE USE
+        #1 = bad
+        #2 = no value (for remapped and stacked data)
+        #3 = saturated
+        #4 = bleed mask
+        #5 = cosmic ray
+        #6 = low weight
+        #7 = diff detect (multi-exposure difference detection from median)
+        #8 = long streak (e.g. satellite trail)
+        '''
+        #dqbits = np.zeros(dq.shape, np.int16)
+        #dqbits[dq == 1] |= CP_DQ_BITS['badpix']
+        #dqbits[dq == 2] |= CP_DQ_BITS['badpix']
+        #dqbits[dq == 3] |= CP_DQ_BITS['satur']
+        #dqbits[dq == 4] |= CP_DQ_BITS['bleed']
+        #dqbits[dq == 5] |= CP_DQ_BITS['cr']
+        #dqbits[dq == 6] |= CP_DQ_BITS['badpix']
+        #dqbits[dq == 7] |= CP_DQ_BITS['trans']
+        #dqbits[dq == 8] |= CP_DQ_BITS['trans']
 
-            #dq = dqbits
+        #dq = dqbits
         return dq
 
     def read_invvar(self, f_mask,f_img,clip=True, **kwargs):
@@ -139,8 +139,7 @@ class PTFImage(LegacySurveyImage):
         sky.plver = '0'
         return sky
 
-
-     def run_calibs(self):
+    def run_calibs(self):
         '''
         Run calibration pre-processing steps.
         '''

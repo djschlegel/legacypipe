@@ -214,10 +214,11 @@ def stage_tims(W=3600, H=3600, pixscale=0.262, brickname=None,
     # *image.filter* string is not in *bands*.
     ccds.cut(np.hstack([np.flatnonzero(ccds.filter == band) for band in bands]))
     
-    print('Cutting out non-photometric CCDs...')
-    I = decals.photometric_ccds(ccds)
-    print(len(I), 'of', len(ccds), 'CCDs are photometric')
-    ccds.cut(I)
+    print('KJB: NOT CUTTING OUT non-photometric CCDs...')
+    #print('Cutting out non-photometric CCDs...')
+    #I = decals.photometric_ccds(ccds)
+    #print(len(I), 'of', len(ccds), 'CCDs are photometric')
+    #ccds.cut(I)
 
     ims = []
     for ccd in ccds:
