@@ -77,19 +77,45 @@ for i in range(rows*cols):
     dimshow(img1[iy[i]-S:iy[i]+S+1, ix[i]-S:ix[i]+S+1, :], ticks=False)
 plt.savefig('un1.png')
 
+plt.clf()
+rows,cols = 10,15
+for i in range(rows*cols):
+    plt.subplot(rows, cols, i+1)
+    iy = np.round(un0.by).astype(int)
+    ix = np.round(un0.bx).astype(int)
+    dimshow(img1[iy[i]-S:iy[i]+S+1, ix[i]-S:ix[i]+S+1, :], ticks=False)
+plt.savefig('un2.png')
+
+plt.clf()
+rows,cols = 10,15
+for i in range(rows*cols):
+    plt.subplot(rows, cols, i+1)
+    iy = np.round(un0.by).astype(int)
+    ix = np.round(un0.bx).astype(int)
+    dimshow(img1[iy[i]-S:iy[i]+S+1, ix[i]-S:ix[i]+S+1, :], ticks=False)
+plt.savefig('un1.png')
+
+
 #real vs. tractor uncertainties
-def tractor_estimates(T0,T1,T2,T3):
-    np.mean(np.array([T0.decam_flux_ivar[:,1],T1.decam_flux_ivar[:,1],T2.decam_flux_ivar[:,1],T3.decam_flux_ivar[:,1]]),axis=0) #gband 
-    np.mean(np.array([T0.wise_flux_ivar[:,1],T1.wise_flux_ivar[:,1],T2.wise_flux_ivar[:,1],T3.wise_flux_ivar[:,1]]),axis=0) #W2 band
-    np.mean(np.array([T0.ra_ivar,T1.ra_ivar,T2.ra_ivar_ivar,T3.ra_ivar_ivar]),axis=0) 
-    np.mean(np.array([T0.dec_ivar,T1.dec_ivar,T2.dec_ivar,T3.dec_ivar]),axis=0) 
+def tractor_estimates(T0,T1,T2,T3, model_var):
+    model_var['decam_flux']= 1./np.mean(np.array([T0.decam_flux_ivar[:,1],T1.decam_flux_ivar[:,1],T2.decam_flux_ivar[:,1],T3.decam_flux_ivar[:,1]]),axis=0) #gband 
+    model_var['wise_flux']= 1./np.mean(np.array([T0.wise_flux_ivar[:,1],T1.wise_flux_ivar[:,1],T2.wise_flux_ivar[:,1],T3.wise_flux_ivar[:,1]]),axis=0) #W2 band
+    model_var['ra']= 1./np.mean(np.array([T0.ra_ivar,T1.ra_ivar,T2.ra_ivar_ivar,T3.ra_ivar_ivar]),axis=0) 
+    model_var['dec']= 1./np.mean(np.array([T0.dec_ivar,T1.dec_ivar,T2.dec_ivar,T3.dec_ivar]),axis=0) 
 
 def true_var(Tvals0,Tvals1,Tvals2,Tvals3):
     m=np.mean(np.array([Tvals0,Tvals1,Tvals2,Tvals3]),axis=0) #gband 
     m2=np.mean(np.array([Tvals0**2,Tvals1**2,Tvals2**2,Tvals3**2]),axis=0) #gband 
     var=m2-m**2
 
-def true_estimates(T0,T1,T2,T3):
-    decam_flux_true_ivar= true_var(T0.decam_flux_ivar[:,1],T1.decam_flux_ivar[:,1],T2.decam_flux_ivar[:,1],T3.decam_flux_ivar[:,1]) #gband 
-    
+def true_estimates(T0,T1,T2,T3, true_var):
+    true_var['decam_flux']= true_var(T0.decam_flux[:,1],T1.decam_flux[:,1],T2.decam_flux[:,1],T3.decam_flux[:,1]) #gband 
+    true_var['wise_flux']= true_var(T0.wise_flux[:,1],T1.wise_flux[:,1],T2.wise_flux[:,1],T3.wise_flux[:,1]) #gband 
+    true_var['ra']= true_var(T0.ra[:,1],T1.ra[:,1],T2.ra[:,1],T3.ra[:,1]) #gband 
+    true_var['dec']= true_var(T0.dec[:,1],T1.dec[:,1],T2.dec[:,1],T3.dec[:,1]) #gband 
+
+#true_var={}
+#true_estimates(T0,T1,T2,T3, true_var)
+#model_var={}
+#tractor_estimates(T0,T1,T2,T3, model_var)
 #main()
