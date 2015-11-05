@@ -20,16 +20,19 @@ I,J,d = match_radec(T['0'].ra, T['0'].dec, T['1'].ra, T['1'].dec, 1./3600,
 T['1'].cut(J)
 T['0'].cut(I)
 #get test data
-diff={}
+flux={}
 ivar={}
-diff['0_1']={}
-for i in range(2): ivar[str(i)]= {}
+for i in range(2):
+    flux[str(i)],ivar[str(i)]= {},{}
+    for ctype in set(T['0'].type):
+        flux[str(i)][ctype],ivar[str(i)][ctype]={},{}
 
-for ctype in set(T['0'].type):
-    ind= np.logical_and(T['0'].type == ctype,T['1'].type == ctype)
-    diff['0_1'][ctype]= (T['0'].decam_flux[ind,1]-T['1'].decam_flux[ind,1]) #gband
-    ivar['0'][ctype]= T['0'].decam_flux_ivar[ind,1] 
-    ivar['1'][ctype]= T['1'].decam_flux_ivar[ind,1] 
+for i in range(2):            
+    for ctype in set(T['0'].type):
+        for band,iband in zip(['g','r','z'],[1,2,4]):
+            index= np.logical_and(T['0'].type == ctype,T['1'].type == ctype)
+            flux[str(i)][ctype][band]= T[str(i)].decam_flux[index,iband]  #gband
+            ivar[str(i)][ctype][band]= T[str(i)].decam_flux_ivar[index,iband] 
 
 
 #get 1-3 for comparison
@@ -45,7 +48,7 @@ for ctype in set(T['0'].type):
 
 
 fout=open('kaylan_py/cosmos.pickle','w')
-pickle.dump((diff,ivar),fout)
+pickle.dump((flux,ivar),fout)
 fout.close()
 
 #unmatched0 = np.zeros(len(T0), bool)
