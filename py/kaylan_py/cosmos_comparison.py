@@ -13,26 +13,38 @@ from astrometry.util.fits import *
 path='/project/projectdirs/cosmo/www/temp/dstn/'
 #nearest ra,dec to all cosmos "0" objects
 T={}
-T['0'] = fits_table(os.path.join(path,'cosmos0/tractor/149/tractor-1498p022.fits'))
-T['1'] = fits_table(os.path.join(path,'cosmos1/tractor/149/tractor-1498p022.fits'))
-I,J,d = match_radec(T['0'].ra, T['0'].dec, T['1'].ra, T['1'].dec, 1./3600,
+for i in range(5):
+    T[str(i)] = fits_table(os.path.join(path,'cosmos%d/tractor/149/tractor-1498p022.fits' % i))
+#T['1'] = fits_table(os.path.join(path,'cosmos1/tractor/149/tractor-1498p022.fits'))
+#T['2'] = fits_table(os.path.join(path,'cosmos1/tractor/149/tractor-1498p022.fits'))
+#T['3'] = fits_table(os.path.join(path,'cosmos1/tractor/149/tractor-1498p022.fits'))
+#T['4'] = fits_table(os.path.join(path,'cosmos1/tractor/149/tractor-1498p022.fits'))
+i_compare= '4'
+I,J,d = match_radec(T['0'].ra, T['0'].dec, T[i_compare].ra, T[i_compare].dec, 1./3600,
                     nearest=True)
-T['1'].cut(J)
+T[i_compare].cut(J)
 T['0'].cut(I)
 #get test data
 flux={}
+apflux={}
+apflux_ivar={}
 ivar={}
-for i in range(2):
+list_i= [0,int(i_compare)]
+for i in list_i:
     flux[str(i)],ivar[str(i)]= {},{}
+    apflux[str(i)],apflux_ivar[str(i)]={},{}
     for ctype in set(T['0'].type):
         flux[str(i)][ctype],ivar[str(i)][ctype]={},{}
+        apflux[str(i)][ctype],apflux_ivar[str(i)][ctype]={},{}
 
-for i in range(2):            
+for i in list_i:            
     for ctype in set(T['0'].type):
         for band,iband in zip(['g','r','z'],[1,2,4]):
-            index= np.logical_and(T['0'].type == ctype,T['1'].type == ctype)
+            index= np.logical_and(T[str(list_i[0])].type == ctype,T[str(list_i[-1])].type == ctype)
             flux[str(i)][ctype][band]= T[str(i)].decam_flux[index,iband]  #gband
             ivar[str(i)][ctype][band]= T[str(i)].decam_flux_ivar[index,iband] 
+            apflux[str(i)][ctype][band]= T[str(i)].decam_apflux[index,iband,:]  #gband
+            apflux_ivar[str(i)][ctype][band]= T[str(i)].decam_apflux_ivar[index,iband,:]  #gband
 
 
 #get 1-3 for comparison
@@ -47,8 +59,8 @@ for i in range(2):
 #    by_type(T0_copy,T[str(i)])
 
 
-fout=open('kaylan_py/cosmos.pickle','w')
-pickle.dump((flux,ivar),fout)
+fout=open('kaylan_py/cosmos_0_%d.pickle' % int(i_compare),'w')
+pickle.dump((flux,ivar,apflux,apflux_ivar),fout)
 fout.close()
 
 #unmatched0 = np.zeros(len(T0), bool)
