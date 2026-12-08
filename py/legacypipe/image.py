@@ -1281,7 +1281,9 @@ class LegacySurveyImage(object):
     def get_tractor_wcs(self, wcs, x0, y0, tai=None,
                         primhdr=None, imghdr=None):
         from legacypipe.survey import LegacySurveyWcs
-        twcs = LegacySurveyWcs(wcs, tai)
+        from legacypipe.astrom_corr import get_ccd_astrom_corr
+        corr = get_ccd_astrom_corr(self.expnum, self.ccdname, wcs)
+        twcs = LegacySurveyWcs(wcs, tai, astrom_corr=corr)
         if x0 or y0:
             twcs.setX0Y0(x0,y0)
         return twcs

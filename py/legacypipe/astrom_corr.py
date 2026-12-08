@@ -1,0 +1,298 @@
+'''
+Per-exposure astrometric corrections for Tractor fitting (chromatic-astrom
+branch, phase 1).
+
+For a source on one CCD of one exposure, the predicted position (from the
+CCD's WCS) is corrected by, in mas of (East, North):
+
+    delta = map_ccd(x, y)                                        [achromatic]
+          + c * ( D tan(z) zhat + K + (L1 r + L3 r^3) rhat )     [colour]
+
+  map_ccd : smooth per-CCD, per-exposure map (atmospheric turbulence and any
+            CCD-level astrometric error), fitted from Gaia stars.
+  c       : source colour minus the reference colour (Gaia BP-RP - CREF).
+            Sources with no colour get c = 0, i.e. no colour correction.
+  D       : atmospheric DCR coefficient for the band;  zhat: unit vector
+            toward the zenith;  tan(z) from the airmass.
+  K, L1, L3 : lateral colour of the optics, radial about the boresight;
+            r, rhat: offset of the source from the boresight (deg).
+
+The correction is applied in LegacySurveyWcs.positionToPixel(), i.e. only
+where Tractor renders models; it does not change the WCS used for resampling
+(coadds, detection, outlier masks).
+
+Files: $LEGACYPIPE_ASTROM_CORR_DIR/astrom-corr-EXPNUM.fits
+  ext EXPOSURE: header BAND, TANZ, ZHAT_E, ZHAT_N, RA_BORE, DEC_BORE, CREF,
+                COEF_D, COEF_KE, COEF_KN, COEF_L1, COEF_L3
+  ext CCDS    : one row per CCD: CCDNAME, GX0, GY0, GDX, GDY (grid origin and
+                spacing in full-CCD 0-indexed pixels), MAP_E, MAP_N (mas,
+                shape [NGY, NGX]), NSTAR
+'''
+import os
+import numpy as np
+
+import logging
+logger = logging.getLogger('legacypipe.astrom_corr')
+def info(*args):
+    from legacypipe.utils import log_info
+    log_info(logger, args)
+def debug(*args):
+    from legacypipe.utils import log_debug
+    log_debug(logger, args)
+
+ENV = 'LEGACYPIPE_ASTROM_CORR_DIR'
+
+def focal_plane(ra, dec, ra_bore, dec_bore):
+    '''Gnomonic offset (xi East, eta North) in degrees from the boresight.'''
+    ra, dec = np.deg2rad(ra), np.deg2rad(dec)
+    r0, d0 = np.deg2rad(ra_bore), np.deg2rad(dec_bore)
+    cosc = np.sin(d0) * np.sin(dec) + np.cos(d0) * np.cos(dec) * np.cos(ra - r0)
+    xi = np.rad2deg(np.cos(dec) * np.sin(ra - r0) / cosc)
+    eta = np.rad2deg((np.cos(d0) * np.sin(dec) - np.sin(d0) * np.cos(dec) * np.cos(ra - r0)) / cosc)
+    return xi, eta
+
+class ChromaticCentroidModel(object):
+    '''Colour-dependent centroid shift for one exposure (mas, East/North).'''
+    def __init__(self, tanz, zhat, ra_bore, dec_bore, cref, D, K, L1, L3):
+        self.tanz = float(tanz)
+        self.zhat = np.array(zhat, float)
+        self.ra_bore = float(ra_bore)
+        self.dec_bore = float(dec_bore)
+        self.cref = float(cref)
+        self.D = float(D)
+        self.K = np.array(K, float)
+        self.L1 = float(L1)
+        self.L3 = float(L3)
+
+    def shift(self, colour, ra, dec):
+        if colour is None or not np.isfinite(colour):
+            return 0., 0.
+        c = colour - self.cref
+        xi, eta = focal_plane(ra, dec, self.ra_bore, self.dec_bore)
+        r = np.hypot(xi, eta)
+        f = self.L1 * r + self.L3 * r ** 3
+        if r > 0:
+            re, rn = xi / r, eta / r
+        else:
+            re, rn = 0., 0.
+        de = c * (self.D * self.tanz * self.zhat[0] + self.K[0] + f * re)
+        dn = c * (self.D * self.tanz * self.zhat[1] + self.K[1] + f * rn)
+        return de, dn
+
+class CCDAstromCorr(object):
+    '''
+    Correction for one CCD of one exposure.  delta_pix() returns the pixel
+    shift to add to WCS-predicted (full-CCD, 0-indexed) pixel coordinates.
+    '''
+    def __init__(self, gx0, gy0, gdx, gdy, map_e, map_n, chromatic, jinv):
+        self.gx0, self.gy0 = float(gx0), float(gy0)
+        self.gdx, self.gdy = float(gdx), float(gdy)
+        self.map_e = np.asarray(map_e, np.float64)
+        self.map_n = np.asarray(map_n, np.float64)
+        self.chromatic = chromatic
+        # pixels per mas: [dx,dy] = jinv @ [dE, dN]
+        self.jinv = np.asarray(jinv, np.float64)
+
+    def _interp(self, m, x, y):
+        ny, nx = m.shape
+        fx = np.clip((x - self.gx0) / self.gdx, 0, nx - 1.000001)
+        fy = np.clip((y - self.gy0) / self.gdy, 0, ny - 1.000001)
+        ix, iy = int(fx), int(fy)
+        tx, ty = fx - ix, fy - iy
+        return ((1 - tx) * (1 - ty) * m[iy, ix] + tx * (1 - ty) * m[iy, ix + 1] +
+                (1 - tx) * ty * m[iy + 1, ix] + tx * ty * m[iy + 1, ix + 1])
+
+    def delta_mas(self, x, y, colour=None, ra=None, dec=None):
+        de = self._interp(self.map_e, x, y)
+        dn = self._interp(self.map_n, x, y)
+        if colour is not None and self.chromatic is not None:
+            ce, cn = self.chromatic.shift(colour, ra, dec)
+            de += ce
+            dn += cn
+        return de, dn
+
+    def delta_pix(self, x, y, colour=None, ra=None, dec=None):
+        de, dn = self.delta_mas(x, y, colour=colour, ra=ra, dec=dec)
+        dx = self.jinv[0, 0] * de + self.jinv[0, 1] * dn
+        dy = self.jinv[1, 0] * de + self.jinv[1, 1] * dn
+        return dx, dy
+
+def jacobian_mas_per_pix(wcs, x, y):
+    '''Local Jacobian [[dE/dx, dE/dy], [dN/dx, dN/dy]] in mas/pixel of an
+    astrometry.net WCS at full-CCD 0-indexed pixel (x, y).'''
+    eps = 0.5
+    # astrometry.net returns (ra, dec) or (ok, ra, dec) depending on the class
+    r0, d0 = wcs.pixelxy2radec(x + 1., y + 1.)[-2:]
+    r1, d1 = wcs.pixelxy2radec(x + 1. + eps, y + 1.)[-2:]
+    r2, d2 = wcs.pixelxy2radec(x + 1., y + 1. + eps)[-2:]
+    cosd = np.cos(np.deg2rad(d0))
+    dra1 = ((r1 - r0 + 180.) % 360. - 180.) * cosd
+    dra2 = ((r2 - r0 + 180.) % 360. - 180.) * cosd
+    return np.array([[dra1, dra2], [d1 - d0, d2 - d0]]) * 3.6e6 / eps
+
+_cache = {}
+
+def get_ccd_astrom_corr(expnum, ccdname, wcs):
+    '''
+    Return a CCDAstromCorr for this CCD, or None if corrections are not
+    enabled ($LEGACYPIPE_ASTROM_CORR_DIR unset) or not available.
+    *wcs* is the full-CCD astrometry.net WCS used by the tim.
+    '''
+    d = os.environ.get(ENV)
+    if not d:
+        return None
+    fn = os.path.join(d, 'astrom-corr-%i.fits' % expnum)
+    if fn not in _cache:
+        if not os.path.exists(fn):
+            debug('No astrometric correction file', fn)
+            _cache[fn] = None
+        else:
+            import fitsio
+            hdr = fitsio.read_header(fn, ext='EXPOSURE')
+            T = fitsio.read(fn, ext='CCDS')
+            _cache[fn] = (hdr, T)
+    if _cache[fn] is None:
+        return None
+    hdr, T = _cache[fn]
+    names = np.array([n.strip() if isinstance(n, str) else n.decode().strip() for n in T['CCDNAME']])
+    I = np.flatnonzero(names == ccdname.strip())
+    if len(I) != 1:
+        debug('No astrometric correction for', expnum, ccdname)
+        return None
+    row = T[I[0]]
+    chrom = ChromaticCentroidModel(hdr['TANZ'], (hdr['ZHAT_E'], hdr['ZHAT_N']),
+                                   hdr['RA_BORE'], hdr['DEC_BORE'], hdr['CREF'],
+                                   hdr['COEF_D'], (hdr['COEF_KE'], hdr['COEF_KN']),
+                                   hdr['COEF_L1'], hdr['COEF_L3'])
+    W, H = wcs.get_width(), wcs.get_height()
+    J = jacobian_mas_per_pix(wcs, W / 2., H / 2.)
+    corr = CCDAstromCorr(row['GX0'], row['GY0'], row['GDX'], row['GDY'],
+                         row['MAP_E'], row['MAP_N'], chrom, np.linalg.inv(J))
+    info('Astrometric correction for expnum %i %s: map rms %.1f mas, %i stars' %
+         (expnum, ccdname, np.sqrt(np.mean(row['MAP_E'] ** 2 + row['MAP_N'] ** 2) / 2), row['NSTAR']))
+    return corr
+
+# ---------------------------------------------------------------------------
+# Builder (prototype calibration step): from per-star Gaia centroid offsets
+# measured against the DR11 tims (expnum, ccdname, band, airmass, parang,
+# x, y [full-CCD 0-indexed], ra, dec [epoch], bp_rp, source_id,
+# psfex_dra, psfex_ddec, psfex_era, psfex_edec, psfex_rchi2).
+
+DEFAULT_COEFS = {
+    # From fits to 32 DECaLS exposures over the full focal plane (fp_analyze.py):
+    # D [mas/mag/tanz], K [mas/mag], L1 [mas/mag/deg], L3 [mas/mag/deg^3]
+    'g': dict(D=-40.1, K=(-1.1, -0.3), L1=-2.3, L3=25.0),
+    'r': dict(D=-12.6, K=(-0.3, -0.5), L1=-2.9, L3=7.9),
+    'z': dict(D=-1.5, K=(-0.1, -0.2), L1=-0.6, L3=0.7),
+}
+CREF = 1.2
+
+def half_of(source_id):
+    '''Deterministic 50/50 split of Gaia sources (0 or 1) by hashing source_id.'''
+    s = np.asarray(source_id).astype(np.uint64)
+    with np.errstate(over='ignore'):
+        h = s * np.uint64(11400714819323198485)
+    return (h >> np.uint64(63)).astype(int)
+
+def build_exposure_corr(T, expnum, outfn, ra_bore, dec_bore, ccd_sizes,
+                        coefs=DEFAULT_COEFS, sigma_pix=229., grid=128,
+                        prior_nstar=2., use=None):
+    '''
+    T: star table (one exposure); use: boolean mask of stars allowed to
+    constrain the map (e.g. one half of the Gaia stars).
+    '''
+    import fitsio
+    st = lambda v: np.array([s.strip() if isinstance(s, str) else s.decode().strip() for s in v])
+    band = st(T['band'])[0]
+    ccd = st(T['ccdname'])
+    P = coefs[band]
+    tanz = np.sqrt(max(float(T['airmass'][0]) ** 2 - 1, 0.))
+    pa = np.deg2rad(float(T['parang'][0]))
+    zhat = (np.sin(pa), np.cos(pa))
+    chrom = ChromaticCentroidModel(tanz, zhat, ra_bore, dec_bore, CREF,
+                                   P['D'], P['K'], P['L1'], P['L3'])
+    ok = (np.isfinite(T['bp_rp']) & (T['psfex_era'] < 15) & (T['psfex_edec'] < 15)
+          & (T['psfex_rchi2'] < 3) & (T['bp_rp'] > -0.5) & (T['bp_rp'] < 4))
+    if use is not None:
+        ok &= use
+    ce = np.zeros(len(T)); cn = np.zeros(len(T))
+    for i in np.flatnonzero(ok):
+        ce[i], cn[i] = chrom.shift(T['bp_rp'][i], T['ra'][i], T['dec'][i])
+    re = T['psfex_dra'] - ce
+    rn = T['psfex_ddec'] - cn
+    err = np.hypot(T['psfex_era'], T['psfex_edec']) / np.sqrt(2)
+    w = 1. / (err ** 2 + 5. ** 2)
+    rows = []
+    for c in np.unique(ccd):
+        W, H = ccd_sizes.get(c, (2046, 4094))
+        s = ok & (ccd == c)
+        gx = np.arange(0, W + grid, grid, dtype=float)
+        gy = np.arange(0, H + grid, grid, dtype=float)
+        me = np.zeros((len(gy), len(gx))); mn = np.zeros_like(me)
+        if s.sum() > 0:
+            w0 = prior_nstar * np.median(w[s])
+            kx = np.exp(-0.5 * ((gx[:, None] - T['x'][s][None, :]) / sigma_pix) ** 2)
+            ky = np.exp(-0.5 * ((gy[:, None] - T['y'][s][None, :]) / sigma_pix) ** 2)
+            # K[j, i, k] = ky[j,k] kx[i,k] w[k]
+            K = np.einsum('jk,ik->jik', ky, kx) * w[s][None, None, :]
+            den = K.sum(axis=2) + w0
+            me = (K @ re[s]) / den
+            mn = (K @ rn[s]) / den
+        rows.append((c, 0., 0., float(grid), float(grid), me, mn, int(s.sum())))
+    ny = max(r[5].shape[0] for r in rows); nx = max(r[5].shape[1] for r in rows)
+    def pad(m):
+        out = np.zeros((ny, nx)); out[:m.shape[0], :m.shape[1]] = m
+        out[m.shape[0]:, :] = out[m.shape[0] - 1:m.shape[0], :]
+        out[:, m.shape[1]:] = out[:, m.shape[1] - 1:m.shape[1]]
+        return out
+    cols = dict(CCDNAME=np.array([r[0] for r in rows]),
+                GX0=np.array([r[1] for r in rows]), GY0=np.array([r[2] for r in rows]),
+                GDX=np.array([r[3] for r in rows]), GDY=np.array([r[4] for r in rows]),
+                MAP_E=np.array([pad(r[5]) for r in rows]).astype(np.float32),
+                MAP_N=np.array([pad(r[6]) for r in rows]).astype(np.float32),
+                NSTAR=np.array([r[7] for r in rows], np.int32))
+    hdr = dict(EXPNUM=int(expnum), BAND=band, TANZ=tanz, ZHAT_E=zhat[0], ZHAT_N=zhat[1],
+               RA_BORE=float(ra_bore), DEC_BORE=float(dec_bore), CREF=CREF,
+               COEF_D=P['D'], COEF_KE=P['K'][0], COEF_KN=P['K'][1],
+               COEF_L1=P['L1'], COEF_L3=P['L3'], SIGMAPIX=sigma_pix, GRID=grid)
+    with fitsio.FITS(outfn, 'rw', clobber=True) as F:
+        F.write(None, header=hdr, extname='EXPOSURE')
+        F.write(cols, extname='CCDS')
+    return outfn
+
+def main():
+    import argparse
+    import fitsio
+    p = argparse.ArgumentParser(description='Build per-exposure astrometric correction files '
+                                'from Gaia-star centroid offsets.')
+    p.add_argument('offsets')
+    p.add_argument('outdir')
+    p.add_argument('--survey-ccds', default='/global/cfs/cdirs/cosmo/data/legacysurvey/dr11/survey-ccds-decam-dr11.fits.gz')
+    p.add_argument('--half', type=int, default=None,
+                   help='Use only Gaia stars in this half (0 or 1) to build the maps')
+    p.add_argument('--sigma-arcmin', type=float, default=1.0)
+    p.add_argument('--no-maps', action='store_true', help='Colour terms only (zero maps)')
+    p.add_argument('--no-colour', action='store_true', help='Maps only (zero colour coefficients)')
+    a = p.parse_args()
+    os.makedirs(a.outdir, exist_ok=True)
+    T = fitsio.read(a.offsets)
+    C = fitsio.read(a.survey_ccds, columns=['expnum', 'ccdname', 'ra_bore', 'dec_bore', 'width', 'height'])
+    use = np.ones(len(T), bool)
+    if a.half is not None:
+        use = half_of(T['source_id']) == a.half
+    coefs = DEFAULT_COEFS
+    if a.no_colour:
+        coefs = {b: dict(D=0., K=(0., 0.), L1=0., L3=0.) for b in DEFAULT_COEFS}
+    if a.no_maps:
+        use = np.zeros(len(T), bool)
+    for e in np.unique(T['expnum']):
+        s = T['expnum'] == e
+        c = C[C['expnum'] == e]
+        sizes = {n.strip(): (int(w), int(h)) for n, w, h in zip(c['ccdname'], c['width'], c['height'])}
+        fn = os.path.join(a.outdir, 'astrom-corr-%i.fits' % e)
+        build_exposure_corr(T[s], e, fn, c['ra_bore'][0], c['dec_bore'][0], sizes, coefs=coefs,
+                            sigma_pix=a.sigma_arcmin * 60. / 0.262, use=use[s])
+        print('wrote', fn, 'stars used for map:', int((use[s]).sum()))
+
+if __name__ == '__main__':
+    main()

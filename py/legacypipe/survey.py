@@ -111,7 +111,7 @@ def radec_at_mjd(ra, dec, ref_year, pmra, pmdec, parallax, mjd):
 # that can be optimized; therefore they stay fixed.
 
 class GaiaPosition(ParamList):
-    def __init__(self, ra, dec, ref_epoch, pmra, pmdec, parallax):
+    def __init__(self, ra, dec, ref_epoch, pmra, pmdec, parallax, colour=None):
         '''
         Units:
         - matches Gaia DR1
@@ -125,12 +125,15 @@ class GaiaPosition(ParamList):
         self.pmra = pmra
         self.pmdec = pmdec
         self.parallax = parallax
+        # Source colour (Gaia BP-RP) for chromatic astrometric corrections
+        # (legacypipe.astrom_corr); None = reference colour, no correction.
+        self.colour = colour
         super(GaiaPosition, self).__init__()
         self.cached_positions = {}
 
     def copy(self):
         return GaiaPosition(self.ra, self.dec, self.ref_epoch, self.pmra, self.pmdec,
-                            self.parallax)
+                            self.parallax, colour=self.colour)
 
     def getPositionAtTime(self, mjd):
         from tractor import RaDecPos
@@ -184,10 +187,18 @@ class GaiaSource(PointSource):
             if not np.isfinite(x):
                 return 0.
             return x
+        colour = None
+        try:
+            c = float(g.phot_bp_mean_mag) - float(g.phot_rp_mean_mag)
+            if np.isfinite(c) and g.phot_bp_mean_mag > 0 and g.phot_rp_mean_mag > 0:
+                colour = c
+        except (AttributeError, KeyError):
+            pass
         pos = GaiaPosition(g.ra, g.dec, g.ref_epoch,
                            nantozero(g.pmra),
                            nantozero(g.pmdec),
-                           nantozero(g.parallax))
+                           nantozero(g.parallax),
+                           colour=colour)
 
         # initialize from decam_mag_{band} if available, otherwise Gaia G.
         fluxes = {}
@@ -208,17 +219,42 @@ class GaiaSource(PointSource):
 #
 
 class LegacySurveyWcs(ConstantFitsWcs):
-    def __init__(self, wcs, tai):
+    '''
+    Tractor WCS for a legacypipe image.  Handles moving (Gaia) sources and,
+    optionally, per-CCD astrometric corrections (legacypipe.astrom_corr):
+    an achromatic per-exposure map plus a colour-dependent centroid shift for
+    sources whose position carries a colour.
+    '''
+    def __init__(self, wcs, tai, astrom_corr=None):
         super(LegacySurveyWcs, self).__init__(wcs)
         self.tai = tai
+        self.astrom_corr = astrom_corr
 
     def copy(self):
-        return LegacySurveyWcs(self.wcs, self.tai)
+        return LegacySurveyWcs(self.wcs, self.tai, astrom_corr=self.astrom_corr)
 
     def positionToPixel(self, pos, src=None):
+        colour = None
         if isinstance(pos, GaiaPosition):
+            colour = pos.colour
             pos = pos.getPositionAtTime(tai_to_mjd(self.tai.getValue()))
-        return super(LegacySurveyWcs, self).positionToPixel(pos, src=src)
+        x, y = super(LegacySurveyWcs, self).positionToPixel(pos, src=src)
+        if self.astrom_corr is not None:
+            # correction is defined in full-CCD pixel coordinates
+            dx, dy = self.astrom_corr.delta_pix(x + self.x0, y + self.y0, colour=colour,
+                                                ra=pos.ra, dec=pos.dec)
+            x += dx
+            y += dy
+        return x, y
+
+    def pixelToPosition(self, x, y, src=None):
+        if self.astrom_corr is not None:
+            # invert the achromatic part (one fixed-point step is ample:
+            # the map varies on ~200-pixel scales and is << 1 pixel)
+            dx, dy = self.astrom_corr.delta_pix(x + self.x0, y + self.y0)
+            x = x - dx
+            y = y - dy
+        return super(LegacySurveyWcs, self).pixelToPosition(x, y, src=src)
 
 
 class LegacyEllipseWithPriors(EllipseWithPriors):
