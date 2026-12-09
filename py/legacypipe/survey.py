@@ -110,6 +110,22 @@ def radec_at_mjd(ra, dec, ref_year, pmra, pmdec, parallax, mjd):
 # GaiaPosition class pretends that it does not have any parameters
 # that can be optimized; therefore they stay fixed.
 
+from tractor import RaDecPos
+
+class ColourRaDecPos(RaDecPos):
+    '''
+    RaDecPos that also carries the source's colour (not a fitted parameter;
+    legacypipe.astrom_corr.SourceColour) for chromatic astrometric
+    corrections (LegacySurveyWcs.positionToPixel).
+    '''
+    def __init__(self, *args, **kwargs):
+        colour = kwargs.pop('colour', None)
+        super(ColourRaDecPos, self).__init__(*args, **kwargs)
+        self.colour = colour
+
+    def copy(self):
+        return ColourRaDecPos(self.ra, self.dec, colour=self.colour)
+
 class GaiaPosition(ParamList):
     def __init__(self, ra, dec, ref_epoch, pmra, pmdec, parallax, colour=None):
         '''
@@ -234,9 +250,8 @@ class LegacySurveyWcs(ConstantFitsWcs):
         return LegacySurveyWcs(self.wcs, self.tai, astrom_corr=self.astrom_corr)
 
     def positionToPixel(self, pos, src=None):
-        colour = None
+        colour = getattr(pos, 'colour', None)
         if isinstance(pos, GaiaPosition):
-            colour = pos.colour
             pos = pos.getPositionAtTime(tai_to_mjd(self.tai.getValue()))
         x, y = super(LegacySurveyWcs, self).positionToPixel(pos, src=src)
         if self.astrom_corr is not None:
