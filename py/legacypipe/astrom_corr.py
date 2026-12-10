@@ -6,15 +6,15 @@ For a source on one CCD of one exposure, the predicted position (from the
 CCD's WCS) is corrected by, in mas of (East, North):
 
     delta = map_ccd(x, y)                                        [achromatic]
-          + c * ( D tan(z) zhat + K + (L1 r + L3 r^3) rhat )     [colour]
+          + c * ( D tan(z) zhat + K + (L1 r + L3 r^3) rhat )     [color]
 
   map_ccd : smooth per-CCD, per-exposure map (atmospheric turbulence and any
             CCD-level astrometric error), fitted from Gaia stars.
-  c       : source colour minus the reference colour (Gaia BP-RP - CREF).
-            Sources with no colour get c = 0, i.e. no colour correction.
+  c       : source color minus the reference color (Gaia BP-RP - CREF).
+            Sources with no color get c = 0, i.e. no color correction.
   D       : atmospheric DCR coefficient for the band;  zhat: unit vector
             toward the zenith;  tan(z) from the airmass.
-  K, L1, L3 : lateral colour of the optics, radial about the boresight;
+  K, L1, L3 : lateral color of the optics, radial about the boresight;
             r, rhat: offset of the source from the boresight (deg).
 
 The correction is applied in LegacySurveyWcs.positionToPixel(), i.e. only
@@ -52,7 +52,7 @@ def focal_plane(ra, dec, ra_bore, dec_bore):
     return xi, eta
 
 class ChromaticCentroidModel(object):
-    '''Colour-dependent centroid shift for one exposure (mas, East/North).'''
+    '''Color-dependent centroid shift for one exposure (mas, East/North).'''
     def __init__(self, tanz, zhat, ra_bore, dec_bore, cref, D, K, L1, L3):
         self.tanz = float(tanz)
         self.zhat = np.array(zhat, float)
@@ -64,10 +64,10 @@ class ChromaticCentroidModel(object):
         self.L1 = float(L1)
         self.L3 = float(L3)
 
-    def shift(self, colour, ra, dec):
-        if colour is None or not np.isfinite(colour):
+    def shift(self, color, ra, dec):
+        if color is None or not np.isfinite(color):
             return 0., 0.
-        c = colour - self.cref
+        c = color - self.cref
         xi, eta = focal_plane(ra, dec, self.ra_bore, self.dec_bore)
         r = np.hypot(xi, eta)
         f = self.L1 * r + self.L3 * r ** 3
@@ -79,20 +79,20 @@ class ChromaticCentroidModel(object):
         dn = c * (self.D * self.tanz * self.zhat[1] + self.K[1] + f * rn)
         return de, dn
 
-COLOUR_MODEL_ENV = 'LEGACYPIPE_ASTROM_COLOUR_MODEL'
+COLOR_MODEL_ENV = 'LEGACYPIPE_ASTROM_COLOR_MODEL'
 
-class SourceColour(object):
+class SourceColor(object):
     '''
     Broad-band photometry of a source (nanomaggies, by band), used only to
     predict its chromatic centroid shift; it is an input, never fitted.
-    *origin* records where it came from (legacypipe.astrom_colours.ORIGIN_*).
+    *origin* records where it came from (legacypipe.astrom_colors.ORIGIN_*).
     (To be generalised to an SED.)
     '''
     def __init__(self, fluxes, origin=0):
         self.fluxes = dict((k, float(v)) for k, v in fluxes.items())
         self.origin = int(origin)
 
-    def colour(self, b1, b2):
+    def color(self, b1, b2):
         f1 = self.fluxes.get(b1, 0.)
         f2 = self.fluxes.get(b2, 0.)
         if not (f1 > 0 and f2 > 0):
@@ -100,19 +100,19 @@ class SourceColour(object):
         return -2.5 * np.log10(f1 / f2)
 
     def __repr__(self):
-        return 'SourceColour(%s, origin=%i)' % (
+        return 'SourceColor(%s, origin=%i)' % (
             ', '.join('%s=%.3g' % kv for kv in sorted(self.fluxes.items())), self.origin)
 
-class ColourModel(object):
+class ColorModel(object):
     '''
-    Survey-wide chromatic centroid model in DECam colours (colour_refit.py).
-    For band b with colour x = clip(b1 - b2, lo, hi) - cref:
+    Survey-wide chromatic centroid model in DECam colors (color_refit.py).
+    For band b with color x = clip(b1 - b2, lo, hi) - cref:
 
       shift = sum_k x^k [ D_k tan(z) zhat + (L1_k + L3_k r^2) (xi, eta) ]   [mas]
 
     (xi, eta): offset from the boresight (deg), r = |(xi, eta)|.
-    A colour term constant across exposures is not included: it only moves
-    the mean position, which is then the position at the reference colour.
+    A color term constant across exposures is not included: it only moves
+    the mean position, which is then the position at the reference color.
     '''
     def __init__(self, fn):
         import json
@@ -124,24 +124,24 @@ class ColourModel(object):
             cf = dict(zip(names, cf))
             nk = len([n for n in names if n.startswith('D')])
             self.bands[b] = dict(
-                colour=tuple(J['colour'][b]), cref=float(J['cref'][b]),
+                color=tuple(J['color'][b]), cref=float(J['cref'][b]),
                 lo=float(J['crange'][b][0]), hi=float(J['crange'][b][1]),
                 D=np.array([cf['D%i' % k] for k in range(1, nk + 1)]),
                 L1=np.array([cf['L1_%i' % k] for k in range(1, nk + 1)]),
                 L3=np.array([cf['L3_%i' % k] for k in range(1, nk + 1)]))
 
-_colour_model = {}
-def get_colour_model():
-    fn = os.environ.get(COLOUR_MODEL_ENV)
+_color_model = {}
+def get_color_model():
+    fn = os.environ.get(COLOR_MODEL_ENV)
     if not fn:
         return None
-    if fn not in _colour_model:
-        _colour_model[fn] = ColourModel(fn)
+    if fn not in _color_model:
+        _color_model[fn] = ColorModel(fn)
         info('Chromatic centroid model:', fn)
-    return _colour_model[fn]
+    return _color_model[fn]
 
 class ExposureChromaticModel(object):
-    '''ColourModel evaluated for one exposure (band, airmass, parallactic angle, boresight).'''
+    '''ColorModel evaluated for one exposure (band, airmass, parallactic angle, boresight).'''
     def __init__(self, model, band, tanz, zhat, ra_bore, dec_bore):
         self.p = model.bands.get(band)
         self.tanz = float(tanz)
@@ -149,11 +149,11 @@ class ExposureChromaticModel(object):
         self.ra_bore = float(ra_bore)
         self.dec_bore = float(dec_bore)
 
-    def shift(self, colour, ra, dec):
-        if self.p is None or not isinstance(colour, SourceColour):
+    def shift(self, color, ra, dec):
+        if self.p is None or not isinstance(color, SourceColor):
             return 0., 0.
         p = self.p
-        c = colour.colour(*p['colour'])
+        c = color.color(*p['color'])
         if c is None or not np.isfinite(c):
             return 0., 0.
         x = np.clip(c, p['lo'], p['hi']) - p['cref']
@@ -186,17 +186,17 @@ class CCDAstromCorr(object):
         return ((1 - tx) * (1 - ty) * m[iy, ix] + tx * (1 - ty) * m[iy, ix + 1] +
                 (1 - tx) * ty * m[iy + 1, ix] + tx * ty * m[iy + 1, ix + 1])
 
-    def delta_mas(self, x, y, colour=None, ra=None, dec=None):
+    def delta_mas(self, x, y, color=None, ra=None, dec=None):
         de = self._interp(self.map_e, x, y)
         dn = self._interp(self.map_n, x, y)
-        if colour is not None and self.chromatic is not None:
-            ce, cn = self.chromatic.shift(colour, ra, dec)
+        if color is not None and self.chromatic is not None:
+            ce, cn = self.chromatic.shift(color, ra, dec)
             de += ce
             dn += cn
         return de, dn
 
-    def delta_pix(self, x, y, colour=None, ra=None, dec=None):
-        de, dn = self.delta_mas(x, y, colour=colour, ra=ra, dec=dec)
+    def delta_pix(self, x, y, color=None, ra=None, dec=None):
+        de, dn = self.delta_mas(x, y, color=color, ra=ra, dec=dec)
         dx = self.jinv[0, 0] * de + self.jinv[0, 1] * dn
         dy = self.jinv[1, 0] * de + self.jinv[1, 1] * dn
         return dx, dy
@@ -244,7 +244,7 @@ def get_ccd_astrom_corr(expnum, ccdname, wcs):
         debug('No astrometric correction for', expnum, ccdname)
         return None
     row = T[I[0]]
-    cmodel = get_colour_model()
+    cmodel = get_color_model()
     if cmodel is not None:
         chrom = ExposureChromaticModel(cmodel, hdr['BAND'].strip(), hdr['TANZ'],
                                        (hdr['ZHAT_E'], hdr['ZHAT_N']),
@@ -286,7 +286,7 @@ def half_of(source_id):
 
 def build_exposure_corr(T, expnum, outfn, ra_bore, dec_bore, ccd_sizes,
                         coefs=DEFAULT_COEFS, sigma_pix=229., grid=128,
-                        prior_nstar=2., use=None, colour_model=None, src_colours=None):
+                        prior_nstar=2., use=None, color_model=None, src_colors=None):
     '''
     T: star table (one exposure); use: boolean mask of stars allowed to
     constrain the map (e.g. one half of the Gaia stars).
@@ -299,10 +299,10 @@ def build_exposure_corr(T, expnum, outfn, ra_bore, dec_bore, ccd_sizes,
     tanz = np.sqrt(max(float(T['airmass'][0]) ** 2 - 1, 0.))
     pa = np.deg2rad(float(T['parang'][0]))
     zhat = (np.sin(pa), np.cos(pa))
-    if colour_model is not None:
-        chrom = ExposureChromaticModel(colour_model, band, tanz, zhat, ra_bore, dec_bore)
-        ok = np.array([c is not None for c in src_colours])
-        cols = src_colours
+    if color_model is not None:
+        chrom = ExposureChromaticModel(color_model, band, tanz, zhat, ra_bore, dec_bore)
+        ok = np.array([c is not None for c in src_colors])
+        cols = src_colors
     else:
         chrom = ChromaticCentroidModel(tanz, zhat, ra_bore, dec_bore, CREF,
                                        P['D'], P['K'], P['L1'], P['L3'])
@@ -347,7 +347,7 @@ def build_exposure_corr(T, expnum, outfn, ra_bore, dec_bore, ccd_sizes,
                 MAP_E=np.array([pad(r[5]) for r in rows]).astype(np.float32),
                 MAP_N=np.array([pad(r[6]) for r in rows]).astype(np.float32),
                 NSTAR=np.array([r[7] for r in rows], np.int32))
-    hdr = dict(CMODEL=os.path.basename(colour_model.fn) if colour_model is not None else 'BP-RP',
+    hdr = dict(CMODEL=os.path.basename(color_model.fn) if color_model is not None else 'BP-RP',
                EXPNUM=int(expnum), BAND=band, TANZ=tanz, ZHAT_E=zhat[0], ZHAT_N=zhat[1],
                RA_BORE=float(ra_bore), DEC_BORE=float(dec_bore), CREF=CREF,
                COEF_D=P['D'], COEF_KE=P['K'][0], COEF_KN=P['K'][1],
@@ -357,13 +357,13 @@ def build_exposure_corr(T, expnum, outfn, ra_bore, dec_bore, ccd_sizes,
                 GY0='y of the first map node (0-indexed CCD pixel)', GDX='map node spacing in x',
                 GDY='map node spacing in y', MAP_E='correction toward East, rows = y nodes',
                 MAP_N='correction toward North, rows = y nodes', NSTAR='stars used for this CCD')
-    hcom = dict(CMODEL='chromatic model: colour-model file or BP-RP', EXPNUM='DECam exposure', BAND='filter',
+    hcom = dict(CMODEL='chromatic model: color-model file or BP-RP', EXPNUM='DECam exposure', BAND='filter',
                 TANZ='tan(zenith distance)', ZHAT_E='unit vector toward zenith, East',
                 ZHAT_N='unit vector toward zenith, North', RA_BORE='[deg] boresight RA',
-                DEC_BORE='[deg] boresight Dec', CREF='[mag] BP-RP reference colour',
+                DEC_BORE='[deg] boresight Dec', CREF='[mag] BP-RP reference color',
                 COEF_D='[mas/mag per tan z] BP-RP model refraction', COEF_KE='[mas/mag] BP-RP model const East',
-                COEF_KN='[mas/mag] BP-RP model const North', COEF_L1='[mas/mag/deg] BP-RP lateral colour',
-                COEF_L3='[mas/mag/deg^3] BP-RP lateral colour', SIGMAPIX='[pixel] Gaussian smoothing sigma',
+                COEF_KN='[mas/mag] BP-RP model const North', COEF_L1='[mas/mag/deg] BP-RP lateral color',
+                COEF_L3='[mas/mag/deg^3] BP-RP lateral color', SIGMAPIX='[pixel] Gaussian smoothing sigma',
                 GRID='[pixel] map node spacing')
     hrec = [dict(name=k, value=v, comment=hcom.get(k, '')) for k, v in hdr.items()]
     names = list(cols.keys())
@@ -389,11 +389,11 @@ def main():
     p.add_argument('--half', type=int, default=None,
                    help='Use only Gaia stars in this half (0 or 1) to build the maps')
     p.add_argument('--sigma-arcmin', type=float, default=1.0)
-    p.add_argument('--no-maps', action='store_true', help='Colour terms only (zero maps)')
-    p.add_argument('--no-colour', action='store_true', help='Maps only (zero colour coefficients)')
-    p.add_argument('--colour-model', default=None, help='ColourModel JSON (DECam colours); default: BP-RP model')
-    p.add_argument('--colours', default=None, help='FITS table ref_id, flux_g/r/i/z, flux_ivar_*: DECam '
-                   'photometry of the Gaia stars (required with --colour-model)')
+    p.add_argument('--no-maps', action='store_true', help='Color terms only (zero maps)')
+    p.add_argument('--no-color', action='store_true', help='Maps only (zero color coefficients)')
+    p.add_argument('--color-model', default=None, help='ColorModel JSON (DECam colors); default: BP-RP model')
+    p.add_argument('--colors', default=None, help='FITS table ref_id, flux_g/r/i/z, flux_ivar_*: DECam '
+                   'photometry of the Gaia stars (required with --color-model)')
     a = p.parse_args()
     os.makedirs(a.outdir, exist_ok=True)
     T = fitsio.read(a.offsets)
@@ -402,15 +402,15 @@ def main():
     if a.half is not None:
         use = half_of(T['source_id']) == a.half
     coefs = DEFAULT_COEFS
-    if a.no_colour:
+    if a.no_color:
         coefs = {b: dict(D=0., K=(0., 0.), L1=0., L3=0.) for b in DEFAULT_COEFS}
     if a.no_maps:
         use = np.zeros(len(T), bool)
     cmodel = None
-    src_colours = np.array([None] * len(T), object)
-    if a.colour_model:
-        cmodel = ColourModel(a.colour_model)
-        G = fitsio.read(a.colours)
+    src_colors = np.array([None] * len(T), object)
+    if a.color_model:
+        cmodel = ColorModel(a.color_model)
+        G = fitsio.read(a.colors)
         row = {int(s): i for i, s in enumerate(G['ref_id'])}
         for i, s in enumerate(T['source_id']):
             j = row.get(int(s))
@@ -423,7 +423,7 @@ def main():
                     if f > 0 and f * np.sqrt(max(iv, 0)) >= 3:
                         fl[b] = f
             if len(fl) >= 2:
-                src_colours[i] = SourceColour(fl, origin=1)
+                src_colors[i] = SourceColor(fl, origin=1)
     for e in np.unique(T['expnum']):
         s = T['expnum'] == e
         c = C[C['expnum'] == e]
@@ -431,7 +431,7 @@ def main():
         fn = os.path.join(a.outdir, 'astrom-corr-%i.fits' % e)
         build_exposure_corr(T[s], e, fn, c['ra_bore'][0], c['dec_bore'][0], sizes, coefs=coefs,
                             sigma_pix=a.sigma_arcmin * 60. / 0.262, use=use[s],
-                            colour_model=cmodel, src_colours=src_colours[s])
+                            color_model=cmodel, src_colors=src_colors[s])
         print('wrote', fn, 'stars used for map:', int((use[s]).sum()))
 
 if __name__ == '__main__':

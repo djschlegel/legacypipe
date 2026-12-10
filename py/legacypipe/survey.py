@@ -112,22 +112,22 @@ def radec_at_mjd(ra, dec, ref_year, pmra, pmdec, parallax, mjd):
 
 from tractor import RaDecPos
 
-class ColourRaDecPos(RaDecPos):
+class ColorRaDecPos(RaDecPos):
     '''
-    RaDecPos that also carries the source's colour (not a fitted parameter;
-    legacypipe.astrom_corr.SourceColour) for chromatic astrometric
+    RaDecPos that also carries the source's color (not a fitted parameter;
+    legacypipe.astrom_corr.SourceColor) for chromatic astrometric
     corrections (LegacySurveyWcs.positionToPixel).
     '''
     def __init__(self, *args, **kwargs):
-        colour = kwargs.pop('colour', None)
-        super(ColourRaDecPos, self).__init__(*args, **kwargs)
-        self.colour = colour
+        color = kwargs.pop('color', None)
+        super(ColorRaDecPos, self).__init__(*args, **kwargs)
+        self.color = color
 
     def copy(self):
-        return ColourRaDecPos(self.ra, self.dec, colour=self.colour)
+        return ColorRaDecPos(self.ra, self.dec, color=self.color)
 
 class GaiaPosition(ParamList):
-    def __init__(self, ra, dec, ref_epoch, pmra, pmdec, parallax, colour=None):
+    def __init__(self, ra, dec, ref_epoch, pmra, pmdec, parallax, color=None):
         '''
         Units:
         - matches Gaia DR1
@@ -141,15 +141,15 @@ class GaiaPosition(ParamList):
         self.pmra = pmra
         self.pmdec = pmdec
         self.parallax = parallax
-        # Source colour (Gaia BP-RP) for chromatic astrometric corrections
-        # (legacypipe.astrom_corr); None = reference colour, no correction.
-        self.colour = colour
+        # Source color (Gaia BP-RP) for chromatic astrometric corrections
+        # (legacypipe.astrom_corr); None = reference color, no correction.
+        self.color = color
         super(GaiaPosition, self).__init__()
         self.cached_positions = {}
 
     def copy(self):
         return GaiaPosition(self.ra, self.dec, self.ref_epoch, self.pmra, self.pmdec,
-                            self.parallax, colour=self.colour)
+                            self.parallax, color=self.color)
 
     def getPositionAtTime(self, mjd):
         from tractor import RaDecPos
@@ -203,18 +203,18 @@ class GaiaSource(PointSource):
             if not np.isfinite(x):
                 return 0.
             return x
-        colour = None
+        color = None
         try:
             c = float(g.phot_bp_mean_mag) - float(g.phot_rp_mean_mag)
             if np.isfinite(c) and g.phot_bp_mean_mag > 0 and g.phot_rp_mean_mag > 0:
-                colour = c
+                color = c
         except (AttributeError, KeyError):
             pass
         pos = GaiaPosition(g.ra, g.dec, g.ref_epoch,
                            nantozero(g.pmra),
                            nantozero(g.pmdec),
                            nantozero(g.parallax),
-                           colour=colour)
+                           color=color)
 
         # initialize from decam_mag_{band} if available, otherwise Gaia G.
         fluxes = {}
@@ -238,8 +238,8 @@ class LegacySurveyWcs(ConstantFitsWcs):
     '''
     Tractor WCS for a legacypipe image.  Handles moving (Gaia) sources and,
     optionally, per-CCD astrometric corrections (legacypipe.astrom_corr):
-    an achromatic per-exposure map plus a colour-dependent centroid shift for
-    sources whose position carries a colour.
+    an achromatic per-exposure map plus a color-dependent centroid shift for
+    sources whose position carries a color.
     '''
     def __init__(self, wcs, tai, astrom_corr=None):
         super(LegacySurveyWcs, self).__init__(wcs)
@@ -250,13 +250,13 @@ class LegacySurveyWcs(ConstantFitsWcs):
         return LegacySurveyWcs(self.wcs, self.tai, astrom_corr=self.astrom_corr)
 
     def positionToPixel(self, pos, src=None):
-        colour = getattr(pos, 'colour', None)
+        color = getattr(pos, 'color', None)
         if isinstance(pos, GaiaPosition):
             pos = pos.getPositionAtTime(tai_to_mjd(self.tai.getValue()))
         x, y = super(LegacySurveyWcs, self).positionToPixel(pos, src=src)
         if self.astrom_corr is not None:
             # correction is defined in full-CCD pixel coordinates
-            dx, dy = self.astrom_corr.delta_pix(x + self.x0, y + self.y0, colour=colour,
+            dx, dy = self.astrom_corr.delta_pix(x + self.x0, y + self.y0, color=color,
                                                 ra=pos.ra, dec=pos.dec)
             x += dx
             y += dy
