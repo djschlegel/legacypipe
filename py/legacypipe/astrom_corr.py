@@ -352,9 +352,30 @@ def build_exposure_corr(T, expnum, outfn, ra_bore, dec_bore, ccd_sizes,
                RA_BORE=float(ra_bore), DEC_BORE=float(dec_bore), CREF=CREF,
                COEF_D=P['D'], COEF_KE=P['K'][0], COEF_KN=P['K'][1],
                COEF_L1=P['L1'], COEF_L3=P['L3'], SIGMAPIX=sigma_pix, GRID=grid)
+    units = dict(CCDNAME='', GX0='pixel', GY0='pixel', GDX='pixel', GDY='pixel', MAP_E='mas', MAP_N='mas', NSTAR='')
+    comm = dict(CCDNAME='CCD name', GX0='x of the first map node (0-indexed CCD pixel)',
+                GY0='y of the first map node (0-indexed CCD pixel)', GDX='map node spacing in x',
+                GDY='map node spacing in y', MAP_E='correction toward East, rows = y nodes',
+                MAP_N='correction toward North, rows = y nodes', NSTAR='stars used for this CCD')
+    hcom = dict(CMODEL='chromatic model: colour-model file or BP-RP', EXPNUM='DECam exposure', BAND='filter',
+                TANZ='tan(zenith distance)', ZHAT_E='unit vector toward zenith, East',
+                ZHAT_N='unit vector toward zenith, North', RA_BORE='[deg] boresight RA',
+                DEC_BORE='[deg] boresight Dec', CREF='[mag] BP-RP reference colour',
+                COEF_D='[mas/mag per tan z] BP-RP model refraction', COEF_KE='[mas/mag] BP-RP model const East',
+                COEF_KN='[mas/mag] BP-RP model const North', COEF_L1='[mas/mag/deg] BP-RP lateral colour',
+                COEF_L3='[mas/mag/deg^3] BP-RP lateral colour', SIGMAPIX='[pixel] Gaussian smoothing sigma',
+                GRID='[pixel] map node spacing')
+    hrec = [dict(name=k, value=v, comment=hcom.get(k, '')) for k, v in hdr.items()]
+    names = list(cols.keys())
     with fitsio.FITS(outfn, 'rw', clobber=True) as F:
-        F.write(None, header=hdr, extname='EXPOSURE')
-        F.write(cols, extname='CCDS')
+        F.write(None, header=hrec, extname='EXPOSURE')
+        F[0].write_comment('Per-exposure astrometric correction (legacypipe.astrom_corr).')
+        F[0].write_comment('For a source at CCD pixel (x, y): delta(E, N) [mas] = bilinear')
+        F[0].write_comment('interpolation of MAP_E, MAP_N (HDU CCDS) + the chromatic term; the')
+        F[0].write_comment('pixel shift = inverse WCS Jacobian x delta, added to the WCS position.')
+        F.write([cols[k] for k in names], names=names, units=[units[k] for k in names], extname='CCDS')
+        for i, k in enumerate(names):
+            F[-1].write_key('TCOMM%i' % (i + 1), comm[k])
     return outfn
 
 def main():
