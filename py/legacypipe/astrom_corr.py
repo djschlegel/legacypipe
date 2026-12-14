@@ -65,7 +65,10 @@ class ChromaticCentroidModel(object):
         self.L3 = float(L3)
 
     def shift(self, color, ra, dec):
-        if color is None or not np.isfinite(color):
+        # This model takes a Gaia BP-RP color (a number).  A source carrying
+        # broad-band fluxes (SourceColor, for the DECam-color model) gets no
+        # shift here rather than an error.
+        if color is None or isinstance(color, SourceColor) or not np.isfinite(color):
             return 0., 0.
         c = color - self.cref
         xi, eta = focal_plane(ra, dec, self.ra_bore, self.dec_bore)
@@ -86,7 +89,7 @@ class SourceColor(object):
     Broad-band photometry of a source (nanomaggies, by band), used only to
     predict its chromatic centroid shift; it is an input, never fitted.
     *origin* records where it came from (legacypipe.astrom_colors.ORIGIN_*).
-    (To be generalised to an SED.)
+    (To be generalized to an SED.)
     '''
     def __init__(self, fluxes, origin=0):
         self.fluxes = dict((k, float(v)) for k, v in fluxes.items())
