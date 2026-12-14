@@ -1,0 +1,372 @@
+'''
+Per-exposure PSF and astrometry calibrations from the focal-plane forward
+model (piff-psf project: fp_psf6.py writes them; legacypipe.fprender reads
+and renders them), for use in place of the PsfEx models and on top of the
+calibrated WCS.
+
+$LEGACYPIPE_FP_CALIB_DIR = calibration directory:
+
+    psf/psf-<expnum>.fits        PSF model of the exposure
+    astrom/astrom-<expnum>.fits  astrometry of the exposure
+    static/, starlib/            shared files the astrometry files name
+                                 (static astrometric map, star library)
+
+A CCD whose exposure has both files gets
+
+  - its PSF from the PSF file (FpPixelizedPsf, a pixelized PSF evaluated at
+    any CCD position; a constant-PSF copy can also return the PSF for the
+    color of a given source: tractor PointSource._getPsf hook
+    getPsfForSource), and
+  - a correction to its WCS (FpAstromCorr: static astrometric map, smooth
+    correction of the exposure, and the centroid shift of a source of known
+    color through LegacySurveyWcs.positionToPixel).
+
+A CCD without them keeps the PsfEx model and the plain WCS (or the
+legacypipe.astrom_corr correction, if that is enabled).  Sky models and all
+other calibrations are untouched.
+
+Colors are inputs (legacypipe.astrom_colors attaches them to the source
+positions from $LEGACYPIPE_ASTROM_COLOR_CAT); nothing here is fitted.
+'''
+import os
+import math
+import numpy as np
+
+import logging
+logger = logging.getLogger('legacypipe.fpcalib')
+def info(*args):
+    from legacypipe.utils import log_info
+    log_info(logger, args)
+def debug(*args):
+    from legacypipe.utils import log_debug
+    log_debug(logger, args)
+
+ENV = 'LEGACYPIPE_FP_CALIB_DIR'
+# Use the PSF of each source's own color for point sources (else the PSF of
+# the reference color for every source).  Needs the tractor hook.
+COLOR_PSF_ENV = 'LEGACYPIPE_FP_COLOR_PSF'
+PSF_HALF = 31      # pixels: 63 x 63 PSF stamps, as the DR11 PsfEx models
+
+_calibs = {}
+
+def get_fp_calib(expnum):
+    '''The fprender.Calib of an exposure, or None (not enabled, or no files).'''
+    d = os.environ.get(ENV)
+    if not d:
+        return None
+    key = (d, int(expnum))
+    if key not in _calibs:
+        pf = os.path.join(d, 'psf', 'psf-%i.fits' % expnum)
+        af = os.path.join(d, 'astrom', 'astrom-%i.fits' % expnum)
+        if os.path.exists(pf) and os.path.exists(af):
+            from legacypipe import fprender
+            _calibs[key] = fprender.Calib(pf, af, calib_dir=d)
+            debug('Read focal-plane calibrations for expnum', expnum, 'from', d)
+        else:
+            _calibs[key] = None
+            debug('No focal-plane calibrations for expnum', expnum, 'in', d)
+    return _calibs[key]
+
+def have_fp_calib(expnum, ccdname):
+    cal = get_fp_calib(expnum)
+    return (cal is not None) and (ccdname.strip() in cal.ic)
+
+def sed_inputs(color):
+    '''
+    (g-r, r-z, g-z, BP-RP), NaN where unknown, from what a source position
+    carries: a legacypipe.astrom_corr.SourceColor (broad-band fluxes), a number
+    (Gaia BP-RP), or None.
+    '''
+    nan = float('nan')
+    if color is None:
+        return (nan, nan, nan, nan)
+    if hasattr(color, 'fluxes'):
+        def c(a, b):
+            v = color.color(a, b)
+            return nan if v is None else float(v)
+        return (c('g', 'r'), c('r', 'z'), c('g', 'z'), nan)
+    try:
+        v = float(color)
+    except (TypeError, ValueError):
+        return (nan, nan, nan, nan)
+    return (nan, nan, nan, v if np.isfinite(v) else nan)
+
+def color_key(color):
+    '''Hashable key of a source color, for caches.'''
+    return tuple(None if not np.isfinite(v) else round(v, 3) for v in sed_inputs(color))
+
+# ---------------------------------------------------------------------------
+# Astrometry
+
+class FpAstromCorr(object):
+    '''
+    Correction for one CCD of one exposure, with the interface of
+    legacypipe.astrom_corr.CCDAstromCorr: delta_pix() returns the pixel shift
+    to add to the WCS-predicted (full-CCD, 0-indexed) pixel coordinates.
+
+    Achromatic part, tabulated once per CCD on the nodes of the static map:
+    static map [pixel] + inverse Jacobian x smooth correction [mas].
+    Chromatic part, for a source with a color: the centroid of its SED relative
+    to the reference star, A x refraction vector + B x lateral color.
+    '''
+    def __init__(self, expnum, ccdname):
+        self.expnum = int(expnum)
+        self.ccdname = ccdname.strip()
+        cal = get_fp_calib(self.expnum)
+        ccd = self.ccdname
+        ic = cal.ic[ccd]
+        w = cal.wcs[ic]
+        names = w.dtype.names
+        W = int(w['NAXIS1']) + (int(w['X0']) if 'X0' in names else 0)
+        H = int(w['NAXIS2']) + (int(w['Y0']) if 'Y0' in names else 0)
+        # coarse nodes (those of the file): smooth correction, refraction vector, inverse Jacobian
+        sm = cal.smooth[ic]
+        ny, nx = sm.shape[-2:]
+        self.cstep = float(cal.step)
+        self.c0 = float(cal.node0)
+        jinv = np.zeros((4, ny, nx))
+        for j in range(ny):
+            for i in range(0, nx):
+                x = min(max(self.c0 + i * self.cstep, 0.), W - 1.)
+                y = min(max(self.c0 + j * self.cstep, 0.), H - 1.)
+                J = cal.pixel_geometry(ccd, x, y)[4]
+                jinv[:, j, i] = np.linalg.inv(J).ravel() / 1000.      # pixel per mas
+        self.jinv = jinv
+        self.refr = np.array(cal.refract[ic], float)
+        dxs = jinv[0] * sm[0] + jinv[1] * sm[1]
+        dys = jinv[2] * sm[0] + jinv[3] * sm[1]
+        # fine nodes: those of the static map (bins of 16 pixels); without a static map, the coarse nodes
+        cal.static_shift(ccd, 0., 0.)
+        st = cal._static.get(ccd)
+        if st is not None and cal.statamp:
+            M, b = st
+            fy, fx = M.shape[:2]
+            self.fstep = float(b)
+            self.f0 = (b - 1) / 2.
+            xs = self.f0 + np.arange(fx) * b
+            ys = self.f0 + np.arange(fy) * b
+            XX, YY = np.meshgrid(xs, ys)
+            from legacypipe.fprender import _grid_interp
+            cs = _grid_interp(np.array([dxs, dys]), XX, YY, self.cstep, self.c0)
+            self.tot = np.array([cal.statamp * M[..., 0] + cs[0], cal.statamp * M[..., 1] + cs[1]], np.float32)
+        else:
+            self.fstep, self.f0 = self.cstep, self.c0
+            self.tot = np.array([dxs, dys], np.float32)
+        self.rb, self.db = math.radians(cal.rb), math.radians(cal.db)
+        self.lat = cal.lat
+        self._ccache = {}
+        self.rms_mas = float(np.sqrt(np.mean(sm ** 2)))
+
+    @staticmethod
+    def _interp(m, x, y, x0, step):
+        # bilinear, constant beyond the outer nodes; m is (ny, nx)
+        ny, nx = m.shape
+        fx = min(max((x - x0) / step, 0.), nx - 1.000001)
+        fy = min(max((y - x0) / step, 0.), ny - 1.000001)
+        ix, iy = int(fx), int(fy)
+        tx, ty = fx - ix, fy - iy
+        return ((1 - tx) * (1 - ty) * m[iy, ix] + tx * (1 - ty) * m[iy, ix + 1] +
+                (1 - tx) * ty * m[iy + 1, ix] + tx * ty * m[iy + 1, ix + 1])
+
+    def _scalars(self, color):
+        k = color_key(color)
+        v = self._ccache.get(k)
+        if v is None:
+            cal = get_fp_calib(self.expnum)
+            v = cal.centroid_scalars(cal.sed(*sed_inputs(color)))
+            self._ccache[k] = v
+        return v
+
+    def chromatic_mas(self, x, y, color, ra, dec):
+        '''Centroid shift [mas East, North] of a source of this color relative to the reference star.'''
+        A, B = self._scalars(color)
+        I = self._interp
+        de = A * I(self.refr[0], x, y, self.c0, self.cstep)
+        dn = A * I(self.refr[1], x, y, self.c0, self.cstep)
+        if B and ra is not None:
+            r, d = math.radians(ra), math.radians(dec)
+            cosc = math.sin(self.db) * math.sin(d) + math.cos(self.db) * math.cos(d) * math.cos(r - self.rb)
+            xi = math.degrees(math.cos(d) * math.sin(r - self.rb) / cosc)
+            eta = math.degrees((math.cos(self.db) * math.sin(d) - math.sin(self.db) * math.cos(d) * math.cos(r - self.rb)) / cosc)
+            rho2 = xi * xi + eta * eta
+            L = B * (self.lat[0] + self.lat[1] * rho2 + self.lat[2] * rho2 * rho2)
+            de += L * xi
+            dn += L * eta
+        return de, dn
+
+    def delta_pix(self, x, y, color=None, ra=None, dec=None):
+        I = self._interp
+        dx = float(I(self.tot[0], x, y, self.f0, self.fstep))
+        dy = float(I(self.tot[1], x, y, self.f0, self.fstep))
+        if color is not None:
+            de, dn = self.chromatic_mas(x, y, color, ra, dec)
+            j = [I(self.jinv[k], x, y, self.c0, self.cstep) for k in range(4)]
+            dx += j[0] * de + j[1] * dn
+            dy += j[2] * de + j[3] * dn
+        return dx, dy
+
+    def __getstate__(self):
+        d = self.__dict__.copy()
+        d['_ccache'] = {}
+        return d
+
+def get_fp_astrom_corr(expnum, ccdname):
+    '''FpAstromCorr for this CCD, or None.'''
+    if not have_fp_calib(expnum, ccdname):
+        return None
+    corr = FpAstromCorr(expnum, ccdname)
+    info('Focal-plane astrometric correction for expnum %i %s: smooth part rms %.1f mas' %
+         (expnum, ccdname.strip(), corr.rms_mas))
+    return corr
+
+# ---------------------------------------------------------------------------
+# PSF
+
+class FpPsfModel(object):
+    '''
+    Stands where tractor's PsfExModel stands inside a PixelizedPsfEx: at(x, y)
+    returns the PSF image for a star at pixel (x, y) of the (sub)image.  Holds
+    only names and offsets; the calibration tables are read once per process.
+    '''
+    sampling = 1.
+    def __init__(self, expnum=0, ccdname='', half=PSF_HALF, fwhm=4., cx=1023., cy=2047.):
+        self.expnum = int(expnum)
+        self.ccdname = ccdname.strip()
+        self.half = int(half)
+        self.fwhm = float(fwhm)
+        # offset of the (sub)image origin in the CCD
+        self.offx = 0.
+        self.offy = 0.
+        # CCD position of the PSF that bases() returns
+        self.cx, self.cy = float(cx), float(cy)
+        self._base = None
+
+    def copy(self):
+        return self.shifted(0., 0.)
+
+    def shifted(self, dx, dy):
+        c = FpPsfModel(self.expnum, self.ccdname, self.half, self.fwhm, self.cx, self.cy)
+        c.offx, c.offy = self.offx, self.offy
+        c._base = self._base
+        c.shift(dx, dy)
+        return c
+
+    def shift(self, dx, dy):
+        self.offx += dx
+        self.offy += dy
+
+    def at_ccd(self, x, y, color=None):
+        cal = get_fp_calib(self.expnum)
+        sed = None if color is None else cal.sed(*sed_inputs(color))
+        return cal.psf_image(self.ccdname, float(x), float(y), half=self.half, sed=sed)
+
+    def at(self, x, y):
+        return self.at_ccd(x + self.offx, y + self.offy)
+
+    def bases(self):
+        if self._base is None:
+            self._base = self.at_ccd(self.cx, self.cy)[np.newaxis, :, :]
+        return self._base
+
+    @property
+    def shape(self):
+        n = 2 * self.half + 1
+        return (n, n)
+
+    def __getstate__(self):
+        d = self.__dict__.copy()
+        d['_base'] = None
+        return d
+
+class _FpPsfMixin(object):
+    def getFourierTransform(self, px, py, radius):
+        # The PsfEx code path sums the Fourier transforms of the basis images;
+        # here the PSF image at this position is transformed directly.
+        sz = self.getFourierTransformSize(radius)
+        img = self.getImage(px, py)
+        pad, cx, cy = self._padInImage(sz, sz, img=img)
+        P = np.fft.rfft2(pad).astype(np.complex64)
+        pH, pW = pad.shape
+        return P, (cx, cy), (pH, pW), (np.fft.rfftfreq(pW), np.fft.fftfreq(pH))
+
+    def hashkey(self):
+        m = self.psfex
+        return ('FpPixelizedPsf', m.expnum, m.ccdname, m.offx, m.offy)
+
+from tractor.psfex import PixelizedPsfEx
+from tractor.psf import PixelizedPSF
+from legacypipe.image import NormalizedPsf
+
+class FpConstantPsf(PixelizedPSF):
+    '''
+    The PSF at one CCD position, as a pixelized image (reference color).
+    getPsfForSource(src) returns the same for the color the source's
+    position carries (tractor PointSource hook); images are cached by color.
+    '''
+    normalize = False
+    def __init__(self, img, model=None, x=0., y=0., **kwargs):
+        super().__init__(img, **kwargs)
+        self.model = model
+        self.x, self.y = x, y
+        self._bycolor = {}
+    def __str__(self):
+        return 'FpConstantPsf'
+    def copy(self):
+        return self.__class__(self.img.copy(), model=self.model, x=self.x, y=self.y)
+    def getPsfForSource(self, src):
+        if self.model is None or not os.environ.get(COLOR_PSF_ENV):
+            return self
+        color = getattr(src.getPosition(), 'color', None)
+        if color is None:
+            return self
+        k = color_key(color)
+        p = self._bycolor.get(k)
+        if p is None:
+            img = self.model.at_ccd(self.x, self.y, color=color)
+            if self.normalize:
+                img = img / img.sum()
+            p = self.__class__(img, model=None)
+            self._bycolor[k] = p
+        return p
+    def __getstate__(self):
+        d = self.__dict__.copy()
+        d['_bycolor'] = {}
+        return d
+
+class NormalizedFpConstantPsf(NormalizedPsf, FpConstantPsf):
+    normalize = True
+    def __str__(self):
+        return 'NormalizedFpConstantPsf'
+
+class FpPixelizedPsf(_FpPsfMixin, PixelizedPsfEx):
+    def __str__(self):
+        return 'FpPixelizedPsf'
+    def constantPsfAt(self, x, y):
+        m = self.psfex
+        return FpConstantPsf(m.at(x, y), model=m, x=x + m.offx, y=y + m.offy, sampling=self.sampling)
+
+class NormalizedFpPixelizedPsf(_FpPsfMixin, NormalizedPsf, PixelizedPsfEx):
+    def __str__(self):
+        return 'NormalizedFpPixelizedPsf'
+    def constantPsfAt(self, x, y):
+        m = self.psfex
+        pix = m.at(x, y)
+        n = pix.sum()
+        if n != 0:
+            pix = pix / n
+        return NormalizedFpConstantPsf(pix, model=m, x=x + m.offx, y=y + m.offy, sampling=self.sampling)
+
+def get_fp_psf(expnum, ccdname, normalizePsf=False, w=2046, h=4094):
+    '''
+    The PSF model of this CCD from the focal-plane calibrations (a tractor
+    PixelizedPSF subclass, still to be shifted to the subimage), or None.
+    '''
+    if not have_fp_calib(expnum, ccdname):
+        return None
+    cal = get_fp_calib(expnum)
+    fw = float(cal.h['QFWHM']) if 'QFWHM' in cal.h else float(cal.h['ANA_FWHM'])
+    model = FpPsfModel(expnum, ccdname, fwhm=fw / cal.pix)
+    cls = NormalizedFpPixelizedPsf if normalizePsf else FpPixelizedPsf
+    psf = cls(None, psfex=model)
+    info('Focal-plane PSF model for expnum %i %s: FWHM %.2f arcsec' % (expnum, ccdname.strip(), fw))
+    return psf

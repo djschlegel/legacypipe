@@ -1,0 +1,306 @@
+"""Render model stars from the calibration files of the focal-plane PSF fit (fp_psf6.py), with numpy, scipy and fitsio only.
+
+    cal = Calib('<prefix>-psf.fits', '<prefix>-astrom.fits')
+    x, y = cal.radec2pix('S10', ra, dec)                   # pixel position (0-indexed) of the model star, all corrections applied
+    r = cal.render('S10', ra, dec, flux, gr=0.6, rz=0.2)   # r['image'] [nanomaggy], stamp centered on pixel (r['ix'], r['iy'])
+
+Inputs per star: RA, Dec at the epoch of the exposure (for Gaia stars with proper motion and parallax applied), the flux,
+and what is known of its SED: g-r and r-z if both exist, else one DECam color, else Gaia BP-RP, else nothing (the
+reference star).  The files say what each number means (header comments of the two files); this module is those formulas.
+
+The model of a star:
+  position   sky -> tangent plane (xi, eta) about the boresight -> per-CCD polynomial -> pixel, plus the static astrometric
+             map (pixels) and the smooth correction of the exposure (zero point, polynomial, turbulence map; mas).
+  SED        12 wavelength bins with photon weights from the star library, looked up by color.
+  PSF        sum over the bins of [analytic profile + small-scale map], each bin displaced by refraction and lateral color
+             relative to a star of the reference color.  The map at the star = field polynomial of the tabulated maps plus
+             second-moment terms (static per CCD, smooth map of the exposure, width versus wavelength).
+  pixels     the PSF is defined on the sky (East, North, arcsec) and already includes the pixel; it is evaluated at
+             J (pixel - star), J = d(East, North)/d(x, y) of the CCD at the star.
+  brighter-fatter   charge moved between pixels, from the model itself, its flux and the sky level.
+"""
+import numpy as np, fitsio
+from scipy.spatial import cKDTree
+from scipy.ndimage import map_coordinates
+from scipy.signal import fftconvolve
+
+RAD2MAS = 180. / np.pi * 3600e3
+BPRP_ZP = 0.357          # observed Gaia BP-RP (Vega) minus library synthetic BP-RP (AB), as in the fitter
+
+def n1_std(lam_nm):
+    """Refractivity n - 1 of standard air at wavelength lam_nm [nm]."""
+    s2 = (1000. / np.asarray(lam_nm, float)) ** 2
+    return (8342.13 + 2406030 / (130 - s2) + 15997 / (38.9 - s2)) * 1e-8
+
+def keys(t):
+    """Keys cubic interpolation kernel (a = -0.5)."""
+    aa = -0.5; t = np.abs(t)
+    return np.where(t < 1, (aa + 2) * t ** 3 - (aa + 3) * t ** 2 + 1, np.where(t < 2, aa * t ** 3 - 5 * aa * t ** 2 + 8 * aa * t - 4 * aa, 0.))
+
+def dkeys(t):
+    """Derivative of the Keys kernel."""
+    aa = -0.5; at = np.abs(t); sg = np.sign(t)
+    return sg * np.where(at < 1, 3 * (aa + 2) * at ** 2 - 2 * (aa + 3) * at, np.where(at < 2, 3 * aa * at ** 2 - 10 * aa * at + 8 * aa, 0.))
+
+def gnomonic(ra, dec, rb, db):
+    """Tangent-plane offsets (xi East, eta North) [deg] of (ra, dec) [deg] from the tangent point (rb, db)."""
+    r_, de_ = np.deg2rad(ra), np.deg2rad(dec); rb_, db_ = np.deg2rad(rb), np.deg2rad(db)
+    cosc = np.sin(db_) * np.sin(de_) + np.cos(db_) * np.cos(de_) * np.cos(r_ - rb_)
+    return (np.rad2deg(np.cos(de_) * np.sin(r_ - rb_) / cosc),
+            np.rad2deg((np.cos(db_) * np.sin(de_) - np.sin(db_) * np.cos(de_) * np.cos(r_ - rb_)) / cosc))
+
+def _grid_interp(img, x, y, step, first=0.):
+    """Bilinear interpolation of img[..., ny, nx] whose node k is on pixel first + k step (constant beyond the outer nodes).
+    x, y scalars or arrays; returns img.shape[:-2] + x.shape."""
+    co = [(np.atleast_1d(np.asarray(y, float)) - first) / step, (np.atleast_1d(np.asarray(x, float)) - first) / step]
+    lead = img.shape[:-2]; flat = img.reshape((-1,) + img.shape[-2:])
+    out = np.array([map_coordinates(p.astype(float), co, order=1, mode='nearest') for p in flat])
+    return out.reshape(lead + np.shape(x))
+
+class Calib(object):
+    def __init__(self, psf_fn, astrom_fn=None, starlib_fn=None, static_fn=None, stage='AFFMAP', calib_dir=None):
+        # calib_dir: a calibration directory whose static/ and starlib/ hold the shared files (by the base names the
+        # astrometry file gives); used when starlib_fn / static_fn are not given and the files exist there
+        h = self.h = fitsio.read_header(psf_fn)
+        self.band = str(h['BAND']).strip(); self.lref = float(h['LREF']); self.pix = float(h['PIXSCALE']) if 'PIXSCALE' in h else 0.262
+        # ---- PSF: analytic profile and tabulated small-scale maps
+        self.prm = tuple(float(h[k]) for k in ('ANA_FWHM', 'ANA_BETA', 'ANA_FW', 'ANA_AW', 'ANA_BW', 'ANA_NORM', 'ANA_CE', 'ANA_CN'))
+        G = fitsio.read(psf_fn, ext='PSF_' + stage).astype(float); gh = fitsio.read_header(psf_fn, ext='PSF_' + stage)
+        self.ng = G.shape[-1]; self.gs = float(gh['CDELT1']); self.rga = (self.ng // 2) * self.gs
+        self.G = G.reshape(G.shape[0], -1)                                  # (terms, NG*NG), already tapered
+        T = fitsio.read(psf_fn, ext='TERMS'); self.ti = T['I'].astype(int); self.tj = T['J'].astype(int)
+        gax = (np.arange(self.ng) - self.ng // 2) * self.gs; gE = np.tile(gax, self.ng); gN = np.repeat(gax, self.ng); GR = np.hypot(gE, gN)
+        rc, tw = float(h['RCORE']), float(h['TAPERW'])
+        self.taper = np.where(GR <= rc - tw, 1., np.where(GR >= rc, 0., 0.5 * (1 + np.cos(np.pi * (GR - (rc - tw)) / tw))))
+        # second derivatives of the field-center PSF on the map grid: the basis of every second-moment term
+        P = (self.ana(gE ** 2 + gN ** 2) + self.G[0]).reshape(self.ng, self.ng)
+        Py, Px = np.gradient(P, self.gs); Pyy, _ = np.gradient(Py, self.gs); Pxy, Pxx = np.gradient(Px, self.gs)
+        self.sbasis = np.array([Pxx.ravel() / 2., Pyy.ravel() / 2., Pxy.ravel()])
+        Ly, Lx = np.gradient(Pxx / 2. + Pyy / 2., self.gs); self.tbasis = np.array([Lx.ravel(), Ly.ravel()])
+        ext = [str(x.get_extname()) for x in fitsio.FITS(psf_fn)[1:]]
+        self.mom = None
+        if 'MOMENT_MAP' in ext and h.get('MOMMAP', False):
+            mh = fitsio.read_header(psf_fn, ext='MOMENT_MAP')
+            self.mom = (fitsio.read(psf_fn, ext='MOMENT_MAP').astype(float), float(mh['CDELT1']), float(mh['CRPIX1']) - 1.)
+        self.cstat = {}
+        if 'CCD_STATIC' in ext:
+            for r in fitsio.read(psf_fn, ext='CCD_STATIC'):
+                self.cstat[str(r['CCDNAME']).strip()] = np.array([[r['%s_%s' % (m, k)] for m in ('SXX', 'SYY', 'SXY')] for k in ('C', 'DX', 'DY')])
+        self.betaw = float(h['BETAW']) if str(h.get('CHROMW', 'off')).strip() != 'off' else 0.
+        self.sig2 = max((self.prm[0] / 2.3548) ** 2 - self.pix ** 2 / 12., 1e-4)
+        self.cw0 = np.array([float(h[k]) if k in h else 0. for k in ('CW_Q0', 'CW_CE0', 'CW_CN0')])
+        # ---- brighter-fatter
+        self.ccds = {}
+        if 'CCDS' in ext:
+            for r in fitsio.read(psf_fn, ext='CCDS'): self.ccds[str(r['CCDNAME']).strip()] = (float(r['EPER']), float(r['GAIN']), float(r['SKY_E']))
+        self.bfamp = {}
+        if 'BF_AMP' in ext and h.get('BF', False):
+            for r in fitsio.read(psf_fn, ext='BF_AMP'): self.bfamp[str(r['CCDNAME']).strip()] = (float(r['A_SER']), float(r['A_PAR']))
+            k = int(h['BF_HALF']) if 'BF_HALF' in h else 8; r0 = float(h['BF_R0']); by, bx = np.mgrid[-k:k + 1, -k:k + 1].astype(float)
+            dxr = bx + 0.5; dyt = by + 0.5
+            self.bfk = (-dxr / (dxr ** 2 + by ** 2 + r0 ** 2) ** 1.5, -dyt / (dyt ** 2 + bx ** 2 + r0 ** 2) ** 1.5, k)
+        # ---- astrometry
+        self.ah = None; files = {}
+        if astrom_fn is not None:
+            ah = self.ah = fitsio.read_header(astrom_fn)
+            W = fitsio.read(astrom_fn, ext='WCS'); self.names = [str(c).strip() for c in W['CCDNAME']]; self.ic = {c: i for i, c in enumerate(self.names)}
+            self.wcs = W; Tw = fitsio.read(astrom_fn, ext='WCS_TERMS'); self.wi = Tw['I'].astype(int); self.wj = Tw['J'].astype(int)
+            self.smooth = fitsio.read(astrom_fn, ext='SMOOTH').astype(float); self.refract = fitsio.read(astrom_fn, ext='REFRACT').astype(float)
+            self.step = float(ah['NODESTEP']); self.wscale = float(ah['WCSSCALE'])
+            self.node0 = float(fitsio.read_header(astrom_fn, ext='SMOOTH')['CRVAL1'])       # pixel of the first node
+            self.rb, self.db = float(ah['RA_BORE']), float(ah['DEC_BORE']); self.sc = float(ah['REFSCALE'])
+            self.lat = (float(ah['LATL1']), float(ah['LATL3']), float(ah['LATL5'])); self.statamp = float(ah['STATAMP'])
+            files = {str(r['ROLE']).strip(): str(r['PATH']).strip() for r in fitsio.read(astrom_fn, ext='FILES')}
+            self.bprp_zp = float(ah['BPRP_ZP']) if 'BPRP_ZP' in ah else BPRP_ZP
+        import os
+        def _local(sub, path):
+            p = None if (calib_dir is None or not path or path == 'none') else os.path.join(calib_dir, sub, os.path.basename(path))
+            return p if (p and os.path.exists(p)) else path
+        self.static_fn = static_fn or (_local('static', files.get('static_map')) if files.get('static_map', 'none') != 'none' else None)
+        self._static = {}
+        # ---- star library: 12 wavelength bins, photon weights and mean wavelengths per template
+        starlib_fn = starlib_fn or _local('starlib', files.get('star_library'))
+        L = fitsio.read(starlib_fn, ext='TEMPLATES')
+        self.lib = dict(gr=L['GR'].astype(float), rz=L['RZ'].astype(float), gz=L['GZ'].astype(float), bprp=L['BPRP_AB'].astype(float) + getattr(self, 'bprp_zp', BPRP_ZP),
+                        W=L['WEIGHT'].astype(float), L=L['LAMBDA'].astype(float))
+        self.kd = cKDTree(np.vstack([self.lib['gr'], self.lib['rz']]).T)
+        self.refcol = (float(h['REFGR']), float(h['REFRZ'])); self.refsed = self.sed()
+
+    # ------------------------------------------------------------------ SED
+    def sed(self, gr=np.nan, rz=np.nan, gz=np.nan, bprp=np.nan):
+        """(weights, wavelengths [nm]) of the 12 bins: mean of the 5 library templates nearest in the colors given."""
+        near = lambda arr, v: np.argsort(np.abs(arr - v))[:5]
+        if np.isfinite(gr) and np.isfinite(rz): idx = self.kd.query([gr, rz], k=5)[1]
+        elif np.isfinite(gr): idx = near(self.lib['gr'], gr)
+        elif np.isfinite(rz): idx = near(self.lib['rz'], rz)
+        elif np.isfinite(gz): idx = near(self.lib['gz'], gz)
+        elif np.isfinite(bprp): idx = near(self.lib['bprp'], bprp)
+        else: idx = self.kd.query(list(self.refcol), k=5)[1]
+        W = self.lib['W'][idx]; Lm = self.lib['L'][idx]
+        return W.mean(axis=0), (W * Lm).sum(axis=0) / np.maximum(W.sum(axis=0), 1e-30)
+
+    # ------------------------------------------------------------------ positions
+    def _wterms(self, ccd, xi, eta):
+        w = self.wcs[self.ic[ccd]]; u = (np.asarray(xi, float) - w['XI0']) / self.wscale; v = (np.asarray(eta, float) - w['ETA0']) / self.wscale
+        return w, u, v
+    def xieta2pix0(self, ccd, xi, eta):
+        """Pixel position (0-indexed) from the polynomial alone (the calibrated WCS of the image)."""
+        w, u, v = self._wterms(ccd, xi, eta); T = np.array([u ** i * v ** j for i, j in zip(self.wi, self.wj)])
+        return np.tensordot(w['CX'], T, axes=1), np.tensordot(w['CY'], T, axes=1)
+    def _dpix_dxieta(self, ccd, xi, eta):
+        """d(x, y)/d(xi, eta) [pixel/deg] of the polynomial at one position."""
+        w, u, v = self._wterms(ccd, xi, eta); i, j = self.wi, self.wj
+        Tu = np.where(i > 0, i * u ** np.maximum(i - 1, 0) * v ** j, 0.) / self.wscale; Tv = np.where(j > 0, j * u ** i * v ** np.maximum(j - 1, 0), 0.) / self.wscale
+        return np.array([[w['CX'] @ Tu, w['CX'] @ Tv], [w['CY'] @ Tu, w['CY'] @ Tv]])
+    def jacobian(self, ccd, ra, dec, dpix=(0., 0.)):
+        """J [arcsec/pixel]: (East, North) = J (dx, dy) at a sky position on the CCD; East = d(RA) cos(Dec).  dpix: evaluate
+        the polynomial dpix pixels away from that position (the fitter takes J at the pixel where the star lands, which the
+        static astrometric map has moved by a fraction of a pixel)."""
+        xi, eta = gnomonic(ra, dec, self.rb, self.db); d = 2e-4
+        if dpix[0] or dpix[1]:
+            sh = np.linalg.solve(self._dpix_dxieta(ccd, xi, eta), np.asarray(dpix, float)); xa, ea = xi + sh[0], eta + sh[1]
+        else: xa, ea = xi, eta
+        c = np.cos(np.deg2rad(dec))                                                         # central differences
+        e1 = gnomonic(ra + d / c, dec, self.rb, self.db); e0 = gnomonic(ra - d / c, dec, self.rb, self.db)
+        n1 = gnomonic(ra, dec + d, self.rb, self.db); n0 = gnomonic(ra, dec - d, self.rb, self.db)
+        B = np.array([[e1[0] - e0[0], n1[0] - n0[0]], [e1[1] - e0[1], n1[1] - n0[1]]]) / (2. * d)     # d(xi, eta)/d(East, North)
+        return np.linalg.inv(self._dpix_dxieta(ccd, xa, ea) @ B) * 3600.
+    def static_shift(self, ccd, x, y):
+        """Static astrometric map [pixel] (dx, dy) at CCD pixel (x, y), times STATAMP."""
+        if self.static_fn is None or not self.statamp: return 0., 0.
+        if ccd not in self._static:
+            try:
+                with fitsio.FITS(self.static_fn) as F:
+                    hd = F['%s-%s' % (ccd, self.band)]; M = hd.read().astype(float); b = float(hd.read_header().get('BINNING', 16))
+                self._static[ccd] = (M, b)
+            except Exception:
+                self._static[ccd] = None
+        if self._static[ccd] is None: return 0., 0.
+        M, b = self._static[ccd]; co = [(np.atleast_1d(y) - (b - 1) / 2.) / b, (np.atleast_1d(x) - (b - 1) / 2.) / b]
+        return (self.statamp * map_coordinates(M[..., 0], co, order=1, mode='nearest')[0], self.statamp * map_coordinates(M[..., 1], co, order=1, mode='nearest')[0])
+    def pixel_geometry(self, ccd, x, y):
+        """Sky and focal-plane position and Jacobian of CCD pixel (x, y) (0-indexed) by the polynomial alone:
+        (xi, eta [deg], ra, dec [deg], J [arcsec/pixel])."""
+        w = self.wcs[self.ic[ccd]]; xi, eta = float(w['XI0']), float(w['ETA0'])
+        for _ in range(5):
+            px, py = self.xieta2pix0(ccd, xi, eta); d = np.linalg.solve(self._dpix_dxieta(ccd, xi, eta), [x - px, y - py]); xi += d[0]; eta += d[1]
+            if abs(d[0]) + abs(d[1]) < 1e-13: break
+        X, Y = np.deg2rad(xi), np.deg2rad(eta); rb_, db_ = np.deg2rad(self.rb), np.deg2rad(self.db)
+        den = np.cos(db_) - Y * np.sin(db_); ra_ = rb_ + np.arctan2(X, den); dec_ = np.arctan(np.cos(ra_ - rb_) * (np.sin(db_) + Y * np.cos(db_)) / den)
+        ra, dec = float(np.rad2deg(ra_)), float(np.rad2deg(dec_))
+        return xi, eta, ra, dec, self.jacobian(ccd, ra, dec)
+    def psf_image(self, ccd, x, y, half=31, sed=None, recenter=True):
+        """Unit PSF image (2 half + 1)^2 for a star centered on the central pixel, with the PSF of CCD pixel (x, y): what a
+        pixelized-PSF model of that position needs.  sed: (weights, wavelengths) from sed(); default the reference star.
+        recenter: the wavelength bins are displaced about their own photon-weighted mean, so the image holds the shape that
+        the SED gives the PSF and not its centroid shift (centroid_scalars() gives that)."""
+        xi, eta, ra, dec, J = self.pixel_geometry(ccd, x, y); sed = self.refsed if sed is None else sed
+        dE, dN = self.displacements(ccd, x, y, xi, eta, sed); m3, lop = self.moments(ccd, x, y, xi, eta, sed, dE, dN)
+        if recenter:
+            w = sed[0] / sed[0].sum(); dE = dE - w @ dE; dN = dN - w @ dN
+        return self.unit_model(0., 0., J, sed[0], dE, dN, self.grid_at(xi, eta, m3, lop), 0, 0, half)
+    def centroid_scalars(self, sed=None):
+        """Two numbers that give the centroid of a star of this SED relative to the reference star: (A [mas], B [nm]).
+        Its shift is A times the refraction vector (HDU REFRACT) plus B (LATL1 + LATL3 rho^2 + LATL5 rho^4) (xi, eta) [mas]."""
+        def ab(s):
+            w = s[0] / s[0].sum(); return float(w @ (self.sc * (n1_std(s[1]) - n1_std(self.lref)) * RAD2MAS)), float(w @ (s[1] - self.lref))
+        a, b = ab(self.refsed if sed is None else sed); a0, b0 = ab(self.refsed)
+        return a - a0, b - b0
+    def locate(self, ccd, ra, dec):
+        """Everything about the position of one star: dict x, y (model star, 0-indexed pixel), xi, eta [deg], J [arcsec/pixel]."""
+        xi, eta = gnomonic(ra, dec, self.rb, self.db); xw, yw = self.xieta2pix0(ccd, xi, eta)
+        sx, sy = self.static_shift(ccd, xw, yw); x = xw + sx; y = yw + sy
+        J = self.jacobian(ccd, ra, dec, (sx, sy))
+        sm = _grid_interp(self.smooth[self.ic[ccd]], x, y, self.step, self.node0)                 # [mas] East, North
+        dp = np.linalg.solve(J, sm / 1000.)
+        return dict(x=float(x + dp[0]), y=float(y + dp[1]), xi=float(xi), eta=float(eta), J=J, smooth=sm, static=(sx, sy), xp=float(x), yp=float(y), xw=float(xw), yw=float(yw))
+    def radec2pix(self, ccd, ra, dec):
+        p = self.locate(ccd, ra, dec); return p['x'], p['y']
+
+    # ------------------------------------------------------------------ PSF
+    def ana(self, r2, deriv=False):
+        """Analytic profile (core plus wing Moffat) at squared radius r2 [arcsec^2], flux fraction per pixel; deriv: also d/d(r2)."""
+        fwhm, beta, fw, aw, bw, norm = self.prm[:6]
+        a2 = (fwhm / (2. * np.sqrt(2. ** (1. / beta) - 1.))) ** 2; w2 = aw ** 2
+        c1 = norm * self.pix ** 2 * (1. - fw) * (beta - 1.) / (np.pi * a2); c2 = norm * self.pix ** 2 * fw * (bw - 1.) / (np.pi * w2)
+        u = 1. + r2 / a2; v = 1. + r2 / w2; val = c1 * u ** (-beta) + c2 * v ** (-bw)
+        if not deriv: return val
+        return val, -c1 * beta / a2 * u ** (-beta - 1.) - c2 * bw / w2 * v ** (-bw - 1.)
+    def displacements(self, ccd, x, y, xi, eta, sed):
+        """Displacement [arcsec] (East, North) of each wavelength bin of the star from the position of the reference star."""
+        tE, tN = _grid_interp(self.refract[self.ic[ccd]], x, y, self.step, self.node0); L1, L3, L5 = self.lat; rho2 = xi ** 2 + eta ** 2
+        def disp(lk):
+            dr = self.sc * (n1_std(lk) - n1_std(self.lref)) * RAD2MAS; lat = (L1 + L3 * rho2 + L5 * rho2 ** 2) * (lk - self.lref)
+            return dr * tE + lat * xi, dr * tN + lat * eta
+        wk, lk = sed; wr, lr = self.refsed; dE, dN = disp(lk); rE, rN = disp(lr)
+        return (dE - np.sum(wr * rE) / wr.sum()) / 1000., (dN - np.sum(wr * rN) / wr.sum()) / 1000.
+    def moments(self, ccd, x, y, xi, eta, sed, dE, dN):
+        """Second moments (SXX, SYY, SXY) [arcsec^2] of the star's extra kernel and the two lopsided coefficients [arcsec^3]."""
+        m3 = np.zeros(3)
+        if ccd in self.cstat:
+            c = self.cstat[ccd]; m3 = m3 + c[0] + (x - 1023.5) / 1024. * c[1] + (y - 2047.5) / 2048. * c[2]
+        if self.mom is not None:
+            img, stp, c0 = self.mom; co = [[eta * 60. / stp + c0], [xi * 60. / stp + c0]]
+            m3 = m3 + np.array([map_coordinates(p, co, order=1, mode='constant')[0] for p in img])
+        lop = np.zeros(2)
+        if self.betaw:
+            wk, lk = sed; w = wk / wk.sum(); q = -2. * np.log(lk / self.lref); Q = w @ q
+            b = np.array([Q, w @ ((q - Q) * (dE - w @ dE)), w @ ((q - Q) * (dN - w @ dN))]) - self.cw0
+            m3 = m3 + self.betaw * self.sig2 * b[0] * np.array([1., 1., 0.]); lop = -self.betaw * self.sig2 * b[1:]
+        return m3, lop
+    def grid_at(self, xi, eta, m3, lop):
+        """Small-scale map at a star (tapered), on the map grid."""
+        ft = (xi / 1.1) ** self.ti * (eta / 1.1) ** self.tj
+        return ft @ self.G + self.taper * (m3 @ self.sbasis + lop @ self.tbasis)
+    def unit_model(self, x, y, J, wk, dE, dN, grid, ix, iy, half, grad=False):
+        """Unit-flux star on the (2 half + 1)^2 stamp centered on pixel (ix, iy): analytic profile plus map, summed over the bins.
+        grad: also the analytic derivatives with respect to the star position x and y [per pixel], at fixed PSF (the change
+        of the PSF itself over a fraction of a pixel is not included)."""
+        py, px = np.mgrid[-half:half + 1, -half:half + 1]; ox = (px - (x - ix)).ravel().astype(float); oy = (py - (y - iy)).ravel().astype(float)
+        keep = wk > 0; w = wk[keep]; dE = dE[keep]; dN = dN[keep]
+        sE = J[0, 0] * ox + J[0, 1] * oy; sN = J[1, 0] * ox + J[1, 1] * oy
+        uE = sE[None, :] - dE[:, None]; uN = sN[None, :] - dN[:, None]
+        aE = uE - self.prm[6]; aN = uN - self.prm[7]
+        if grad:
+            av, dv = self.ana(aE ** 2 + aN ** 2, deriv=True); m = (w[:, None] * av).sum(axis=0); wd = w[:, None] * dv * (-2.)
+            mx = (wd * (aE * J[0, 0] + aN * J[1, 0])).sum(axis=0); my = (wd * (aE * J[0, 1] + aN * J[1, 1])).sum(axis=0)
+        else:
+            m = (w[:, None] * self.ana(aE ** 2 + aN ** 2)).sum(axis=0)
+        ng = self.ng; P2 = grid.reshape(ng, ng); gx = (uE + self.rga) / self.gs; gy = (uN + self.rga) / self.gs; q = np.arange(-1, 3)
+        jx = np.floor(gx).astype(int)[..., None] + q; jy = np.floor(gy).astype(int)[..., None] + q
+        okx = (jx >= 0) & (jx < ng); oky = (jy >= 0) & (jy < ng)
+        Pv = P2[np.clip(jy, 0, ng - 1)[..., :, None], np.clip(jx, 0, ng - 1)[..., None, :]] * (oky[..., :, None] & okx[..., None, :]) * w[:, None, None, None]
+        ty = gy[..., None] - jy; tx = gx[..., None] - jx; wy = keys(ty); wx = keys(tx); sh = (2 * half + 1, 2 * half + 1)
+        m = m + np.einsum('kpyx,kpy,kpx->p', Pv, wy, wx)
+        if not grad: return m.reshape(sh)
+        gX = np.einsum('kpyx,kpy,kpx->p', Pv, wy, dkeys(tx)); gY = np.einsum('kpyx,kpy,kpx->p', Pv, dkeys(ty), wx)
+        mx = mx - (gX * J[0, 0] + gY * J[1, 0]) / self.gs; my = my - (gX * J[0, 1] + gY * J[1, 1]) / self.gs
+        return m.reshape(sh), mx.reshape(sh), my.reshape(sh)
+    def bf(self, ccd, unit, flux, sky=0.):
+        """Brighter-fatter term [nanomaggy] to add to flux x unit: charge moved across pixel boundaries toward the star."""
+        amp = self.bfamp.get(ccd, self.bfamp.get('ALL'))
+        if amp is None or ccd not in self.ccds: return np.zeros_like(unit)
+        eper, gain, skye = self.ccds[ccd]; cv = eper * gain; KR, KT, k = self.bfk; n = unit.shape[0]; P = k + 1
+        se = np.maximum(unit * flux, 0) * cv; Q = np.pad(se, P); E = np.pad(se + skye + max(sky, 0) * cv, P, mode='edge')
+        dR = fftconvolve(Q, KR, mode='same'); dT = fftconvolve(Q, KT, mode='same')
+        tR = dR * 0.5 * (E + np.roll(E, -1, axis=1)); tT = dT * 0.5 * (E + np.roll(E, -1, axis=0))
+        Is = (tR - np.roll(tR, 1, axis=1))[P:P + n, P:P + n]; Ip = (tT - np.roll(tT, 1, axis=0))[P:P + n, P:P + n]
+        return (amp[0] * Is + amp[1] * Ip) / cv
+    def render_at(self, ccd, x, y, xi, eta, J, flux, sed=None, half=15, center=None, sky=0., bf=True, xp=None, yp=None, xw=None, yw=None):
+        """Model star at a given pixel position (x, y) with its focal-plane position and Jacobian already known.  xp, yp: the
+        position before the smooth correction (WCS plus static map), where the per-CCD tables are read; xw, yw: the position
+        from the WCS alone, where the refraction vector is read.  Defaults: x, y."""
+        xp = x if xp is None else xp; yp = y if yp is None else yp; xw = xp if xw is None else xw; yw = yp if yw is None else yw
+        sed = self.refsed if sed is None else sed
+        ix, iy = (int(round(x)), int(round(y))) if center is None else center
+        dE, dN = self.displacements(ccd, xw, yw, xi, eta, sed); m3, lop = self.moments(ccd, xp, yp, xi, eta, sed, dE, dN)
+        unit = self.unit_model(x, y, J, sed[0], dE, dN, self.grid_at(xi, eta, m3, lop), ix, iy, half)
+        img = flux * unit + sky
+        b = self.bf(ccd, unit, flux, sky) if (bf and self.bfamp) else 0.
+        return dict(image=img + b, unit=unit, bf=b, ix=ix, iy=iy, x=x, y=y, moments=m3)
+    def render(self, ccd, ra, dec, flux, gr=np.nan, rz=np.nan, gz=np.nan, bprp=np.nan, half=15, center=None, sky=0., bf=True):
+        """Model star [nanomaggy] from its sky position, flux and colors.  flux multiplies the PSF of the file, which is
+        defined on the sky (column flux_sky of the star table)."""
+        p = self.locate(ccd, ra, dec)
+        r = self.render_at(ccd, p['x'], p['y'], p['xi'], p['eta'], p['J'], flux, self.sed(gr, rz, gz, bprp), half, center, sky, bf, p['xp'], p['yp'], p['xw'], p['yw'])
+        r.update(xi=p['xi'], eta=p['eta'], J=p['J']); return r

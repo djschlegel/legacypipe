@@ -1282,7 +1282,12 @@ class LegacySurveyImage(object):
                         primhdr=None, imghdr=None):
         from legacypipe.survey import LegacySurveyWcs
         from legacypipe.astrom_corr import get_ccd_astrom_corr
-        corr = get_ccd_astrom_corr(self.expnum, self.ccdname, wcs)
+        from legacypipe.fpcalib import get_fp_astrom_corr
+        # focal-plane calibrations ($LEGACYPIPE_FP_CALIB_DIR) if this exposure
+        # has them, else the astrom_corr maps ($LEGACYPIPE_ASTROM_CORR_DIR)
+        corr = get_fp_astrom_corr(self.expnum, self.ccdname)
+        if corr is None:
+            corr = get_ccd_astrom_corr(self.expnum, self.ccdname, wcs)
         twcs = LegacySurveyWcs(wcs, tai, astrom_corr=corr)
         if x0 or y0:
             twcs.setX0Y0(x0,y0)
@@ -1401,6 +1406,25 @@ class LegacySurveyImage(object):
             debug('WARNING: using mock PSF:', psf)
             psf.version = '0'
             psf.plver = ''
+            return psf
+
+        # PSF model from the focal-plane calibrations ($LEGACYPIPE_FP_CALIB_DIR),
+        # if this exposure has them
+        from legacypipe.fpcalib import get_fp_psf
+        psf = get_fp_psf(self.expnum, self.ccdname, normalizePsf=normalizePsf)
+        if psf is not None:
+            psf.version = 'fpcalib'
+            psf.plver = ''
+            psf.procdate = ''
+            psf.plprocid = ''
+            psf.datasum = ''
+            psf.header = None
+            psf.shift(x0, y0)
+            if hybridPsf:
+                from tractor.psf import HybridPixelizedPSF, NCircularGaussianPSF
+                psf = HybridPixelizedPSF(psf, cx=w/2., cy=h/2.,
+                                         gauss=NCircularGaussianPSF([psf.fwhm / 2.35], [1.]))
+            debug('Using PSF model', psf)
             return psf
 
         # spatially varying pixelized PsfEx
