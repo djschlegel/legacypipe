@@ -1408,25 +1408,6 @@ class LegacySurveyImage(object):
             psf.plver = ''
             return psf
 
-        # PSF model from the focal-plane calibrations ($LEGACYPIPE_FP_CALIB_DIR),
-        # if this exposure has them
-        from legacypipe.fpcalib import get_fp_psf
-        psf = get_fp_psf(self.expnum, self.ccdname, normalizePsf=normalizePsf)
-        if psf is not None:
-            psf.version = 'fpcalib'
-            psf.plver = ''
-            psf.procdate = ''
-            psf.plprocid = ''
-            psf.datasum = ''
-            psf.header = None
-            psf.shift(x0, y0)
-            if hybridPsf:
-                from tractor.psf import HybridPixelizedPSF, NCircularGaussianPSF
-                psf = HybridPixelizedPSF(psf, cx=w/2., cy=h/2.,
-                                         gauss=NCircularGaussianPSF([psf.fwhm / 2.35], [1.]))
-            debug('Using PSF model', psf)
-            return psf
-
         # spatially varying pixelized PsfEx
         from tractor import PsfExModel
         tryfns = [self.survey.find_file('psf', img=self),
@@ -1486,6 +1467,17 @@ class LegacySurveyImage(object):
         psf.datasum  = getattr(Ti, 'imgdsum', '')
         psf.fwhm = Ti.psf_fwhm
         psf.header = header
+
+        # PSF model from the focal-plane calibrations ($LEGACYPIPE_FP_CALIB_DIR),
+        # if this exposure has them, in place of the PsfEx model.  (The PsfEx
+        # file is still read: its Moffat fit serves the bright-star halos.)
+        from legacypipe.fpcalib import get_fp_psf
+        fp = get_fp_psf(self.expnum, self.ccdname, normalizePsf=normalizePsf)
+        if fp is not None:
+            for k in ['plver', 'procdate', 'plprocid', 'datasum', 'header']:
+                setattr(fp, k, getattr(psf, k))
+            fp.version = 'fpcalib+' + psf.version
+            psf = fp
 
         psf.shift(x0, y0)
         if hybridPsf:
