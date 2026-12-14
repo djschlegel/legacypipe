@@ -46,6 +46,20 @@ ENV = 'LEGACYPIPE_FP_CALIB_DIR'
 # the reference color for every source).  Needs the tractor hook.
 COLOR_PSF_ENV = 'LEGACYPIPE_FP_COLOR_PSF'
 PSF_HALF = 31      # pixels: 63 x 63 PSF stamps, as the DR11 PsfEx models
+# The PSF stamps go to zero between these radii [arcsec], where the halo model
+# of legacypipe.halos comes in (its inner apodization): the two join without
+# an edge and without counting that light twice.
+HALO_R0, HALO_R1 = 7., 8.
+
+_tapers = {}
+def halo_taper(half, pixscale):
+    '''(2 half + 1)^2 image: 1 inside HALO_R0, 0 outside HALO_R1, linear between.'''
+    key = (int(half), float(pixscale))
+    if key not in _tapers:
+        yy, xx = np.mgrid[-half:half + 1, -half:half + 1]
+        rr = np.hypot(xx, yy) * pixscale
+        _tapers[key] = np.clip((HALO_R1 - rr) / (HALO_R1 - HALO_R0), 0., 1.)
+    return _tapers[key]
 
 _calibs = {}
 
@@ -258,7 +272,8 @@ class FpPsfModel(object):
     def at_ccd(self, x, y, color=None):
         cal = get_fp_calib(self.expnum)
         sed = None if color is None else cal.sed(*sed_inputs(color))
-        return cal.psf_image(self.ccdname, float(x), float(y), half=self.half, sed=sed)
+        img = cal.psf_image(self.ccdname, float(x), float(y), half=self.half, sed=sed)
+        return img * halo_taper(self.half, cal.pix)
 
     def at(self, x, y):
         return self.at_ccd(x + self.offx, y + self.offy)

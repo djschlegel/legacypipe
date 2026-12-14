@@ -64,6 +64,7 @@ class Calib(object):
         h = self.h = fitsio.read_header(psf_fn)
         self.band = str(h['BAND']).strip(); self.lref = float(h['LREF']); self.pix = float(h['PIXSCALE']) if 'PIXSCALE' in h else 0.262
         # ---- PSF: analytic profile and tabulated small-scale maps
+        self.wing = None                                                    # wing table (HDU WING), read below
         self.prm = tuple(float(h[k]) for k in ('ANA_FWHM', 'ANA_BETA', 'ANA_FW', 'ANA_AW', 'ANA_BW', 'ANA_NORM', 'ANA_CE', 'ANA_CN'))
         G = fitsio.read(psf_fn, ext='PSF_' + stage).astype(float); gh = fitsio.read_header(psf_fn, ext='PSF_' + stage)
         self.ng = G.shape[-1]; self.gs = float(gh['CDELT1']); self.rga = (self.ng // 2) * self.gs
@@ -78,6 +79,9 @@ class Calib(object):
         self.sbasis = np.array([Pxx.ravel() / 2., Pyy.ravel() / 2., Pxy.ravel()])
         Ly, Lx = np.gradient(Pxx / 2. + Pyy / 2., self.gs); self.tbasis = np.array([Lx.ravel(), Ly.ravel()])
         ext = [str(x.get_extname()) for x in fitsio.FITS(psf_fn)[1:]]
+        if 'WING' in ext and h.get('WINGTAB', False):
+            # radial table added to the analytic profile; not part of the second-derivative bases above, which stay as the fitter had them
+            self.wing = (fitsio.read(psf_fn, ext='WING')['DPROF'].astype(float), float(fitsio.read_header(psf_fn, ext='WING')['RSTEP']))
         self.mom = None
         if 'MOMENT_MAP' in ext and h.get('MOMMAP', False):
             mh = fitsio.read_header(psf_fn, ext='MOMENT_MAP')
@@ -224,8 +228,21 @@ class Calib(object):
         a2 = (fwhm / (2. * np.sqrt(2. ** (1. / beta) - 1.))) ** 2; w2 = aw ** 2
         c1 = norm * self.pix ** 2 * (1. - fw) * (beta - 1.) / (np.pi * a2); c2 = norm * self.pix ** 2 * fw * (bw - 1.) / (np.pi * w2)
         u = 1. + r2 / a2; v = 1. + r2 / w2; val = c1 * u ** (-beta) + c2 * v ** (-bw)
-        if not deriv: return val
-        return val, -c1 * beta / a2 * u ** (-beta - 1.) - c2 * bw / w2 * v ** (-bw - 1.)
+        dv = (-c1 * beta / a2 * u ** (-beta - 1.) - c2 * bw / w2 * v ** (-bw - 1.)) if deriv else None
+        if self.wing is not None:
+            wv, wd = self.wing_at(r2, deriv); val = val + wv
+            if deriv: dv = dv + wd
+        return (val, dv) if deriv else val
+    def wing_at(self, r2, deriv=False):
+        """Wing table at squared radius r2 [arcsec^2]: cubic (Keys) interpolation in radius; beyond the last row it falls as
+        radius^-2.  deriv: also d/d(r2)."""
+        tab, step = self.wing; n = len(tab); r2 = np.asarray(r2, float); r = np.sqrt(r2); rend = (n - 1) * step
+        t = np.minimum(r, rend) / step; j = np.floor(t).astype(int)[..., None] + np.arange(-1, 3); tx = t[..., None] - j
+        tv = tab[np.clip(j, 0, n - 1)]; val = np.sum(tv * keys(tx), axis=-1); out = r > rend
+        val = np.where(out, tab[-1] * rend ** 2 / np.maximum(r2, 1e-30), val)
+        if not deriv: return val, None
+        dr = np.sum(tv * dkeys(tx), axis=-1) / step
+        return val, np.where(out, -tab[-1] * rend ** 2 / np.maximum(r2, 1e-30) ** 2, np.where(r > 1e-9, dr / (2. * np.maximum(r, 1e-9)), 0.))
     def displacements(self, ccd, x, y, xi, eta, sed):
         """Displacement [arcsec] (East, North) of each wavelength bin of the star from the position of the reference star."""
         tE, tN = _grid_interp(self.refract[self.ic[ccd]], x, y, self.step, self.node0); L1, L3, L5 = self.lat; rho2 = xi ** 2 + eta ** 2
