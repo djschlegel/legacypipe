@@ -82,6 +82,12 @@ class Calib(object):
         if 'WING' in ext and h.get('WINGTAB', False):
             # radial table added to the analytic profile; not part of the second-derivative bases above, which stay as the fitter had them
             self.wing = (fitsio.read(psf_fn, ext='WING')['DPROF'].astype(float), float(fitsio.read_header(psf_fn, ext='WING')['RSTEP']))
+        self.wingq = None
+        if 'WINGQ' in ext and h.get('WINGQ', False):
+            # quadrupole of the wing, qc(r) cos 2 phi + qs(r) sin 2 phi, phi the position angle from East towards North, each a
+            # table in radius with a linear term in xi and eta [per deg]; integrates to zero around every radius
+            Q = fitsio.read(psf_fn, ext='WINGQ')
+            self.wingq = (np.array([Q[k].astype(float) for k in ('QC0', 'QCXI', 'QCETA', 'QS0', 'QSXI', 'QSETA')]), float(fitsio.read_header(psf_fn, ext='WINGQ')['RSTEP']))
         self.mom = None
         if 'MOMENT_MAP' in ext and h.get('MOMMAP', False):
             mh = fitsio.read_header(psf_fn, ext='MOMENT_MAP')
@@ -202,7 +208,7 @@ class Calib(object):
         dE, dN = self.displacements(ccd, x, y, xi, eta, sed); m3, lop = self.moments(ccd, x, y, xi, eta, sed, dE, dN)
         if recenter:
             w = sed[0] / sed[0].sum(); dE = dE - w @ dE; dN = dN - w @ dN
-        return self.unit_model(0., 0., J, sed[0], dE, dN, self.grid_at(xi, eta, m3, lop), 0, 0, half)
+        return self.unit_model(0., 0., J, sed[0], dE, dN, self.grid_at(xi, eta, m3, lop), 0, 0, half, quad=self.quad_tables(xi, eta))
     def centroid_scalars(self, sed=None):
         """Two numbers that give the centroid of a star of this SED relative to the reference star: (A [mas], B [nm]).
         Its shift is A times the refraction vector (HDU REFRACT) plus B (LATL1 + LATL3 rho^2 + LATL5 rho^4) (xi, eta) [mas]."""
@@ -243,6 +249,29 @@ class Calib(object):
         if not deriv: return val, None
         dr = np.sum(tv * dkeys(tx), axis=-1) / step
         return val, np.where(out, -tab[-1] * rend ** 2 / np.maximum(r2, 1e-30) ** 2, np.where(r > 1e-9, dr / (2. * np.maximum(r, 1e-9)), 0.))
+    def quad_tables(self, xi, eta):
+        """The two quadrupole tables (cos 2 phi, sin 2 phi) at a focal-plane position, or None without a WINGQ HDU."""
+        if self.wingq is None: return None
+        T, step = self.wingq; return (T[0] + T[1] * xi + T[2] * eta, T[3] + T[4] * xi + T[5] * eta, step)
+    @staticmethod
+    def _tab_at(tab, step, r2, deriv):
+        """A radial table at squared radius r2: Keys interpolation in radius, radius^-2 beyond the last row; also d/d(r2)."""
+        n = len(tab); r = np.sqrt(r2); rend = (n - 1) * step
+        t = np.minimum(r, rend) / step; j = np.floor(t).astype(int)[..., None] + np.arange(-1, 3); tx = t[..., None] - j
+        tv = tab[np.clip(j, 0, n - 1)]; out = r > rend
+        val = np.where(out, tab[-1] * rend ** 2 / np.maximum(r2, 1e-30), np.sum(tv * keys(tx), axis=-1))
+        if not deriv: return val, None
+        dr = np.sum(tv * dkeys(tx), axis=-1) / step
+        return val, np.where(out, -tab[-1] * rend ** 2 / np.maximum(r2, 1e-30) ** 2, np.where(r > 1e-9, dr / (2. * np.maximum(r, 1e-9)), 0.))
+    def quad_term(self, quad, aE, aN, deriv=False):
+        """Wing quadrupole [flux fraction per pixel] at sky offsets (aE, aN) [arcsec]; deriv: also d/d(aE) and d/d(aN)."""
+        qct, qst, step = quad; r2 = np.maximum(aE ** 2 + aN ** 2, 1e-12)
+        qc, dqc = self._tab_at(qct, step, r2, deriv); qs, dqs = self._tab_at(qst, step, r2, deriv)
+        c = (aE ** 2 - aN ** 2) / r2; s = 2. * aE * aN / r2; f = qc * c + qs * s
+        if not deriv: return f
+        fE = 2. * aE * (dqc * c + dqs * s) + qc * 4. * aE * aN ** 2 / r2 ** 2 + qs * 2. * aN * (aN ** 2 - aE ** 2) / r2 ** 2
+        fN = 2. * aN * (dqc * c + dqs * s) - qc * 4. * aN * aE ** 2 / r2 ** 2 + qs * 2. * aE * (aE ** 2 - aN ** 2) / r2 ** 2
+        return f, fE, fN
     def displacements(self, ccd, x, y, xi, eta, sed):
         """Displacement [arcsec] (East, North) of each wavelength bin of the star from the position of the reference star."""
         tE, tN = _grid_interp(self.refract[self.ic[ccd]], x, y, self.step, self.node0); L1, L3, L5 = self.lat; rho2 = xi ** 2 + eta ** 2
@@ -269,10 +298,10 @@ class Calib(object):
         """Small-scale map at a star (tapered), on the map grid."""
         ft = (xi / 1.1) ** self.ti * (eta / 1.1) ** self.tj
         return ft @ self.G + self.taper * (m3 @ self.sbasis + lop @ self.tbasis)
-    def unit_model(self, x, y, J, wk, dE, dN, grid, ix, iy, half, grad=False):
+    def unit_model(self, x, y, J, wk, dE, dN, grid, ix, iy, half, grad=False, quad=None):
         """Unit-flux star on the (2 half + 1)^2 stamp centered on pixel (ix, iy): analytic profile plus map, summed over the bins.
         grad: also the analytic derivatives with respect to the star position x and y [per pixel], at fixed PSF (the change
-        of the PSF itself over a fraction of a pixel is not included)."""
+        of the PSF itself over a fraction of a pixel is not included).  quad: the wing quadrupole tables (quad_tables)."""
         py, px = np.mgrid[-half:half + 1, -half:half + 1]; ox = (px - (x - ix)).ravel().astype(float); oy = (py - (y - iy)).ravel().astype(float)
         keep = wk > 0; w = wk[keep]; dE = dE[keep]; dN = dN[keep]
         sE = J[0, 0] * ox + J[0, 1] * oy; sN = J[1, 0] * ox + J[1, 1] * oy
@@ -283,6 +312,14 @@ class Calib(object):
             mx = (wd * (aE * J[0, 0] + aN * J[1, 0])).sum(axis=0); my = (wd * (aE * J[0, 1] + aN * J[1, 1])).sum(axis=0)
         else:
             m = (w[:, None] * self.ana(aE ** 2 + aN ** 2)).sum(axis=0)
+        if quad is not None:
+            # a wing feature: evaluated once, at the SED-weighted mean displacement (the bins differ by milliarcseconds)
+            ws = w.sum(); qE = sE - (w @ dE) / ws - self.prm[6]; qN = sN - (w @ dN) / ws - self.prm[7]
+            if grad:
+                f, fE, fN = self.quad_term(quad, qE, qN, deriv=True); m = m + ws * f
+                mx = mx - ws * (fE * J[0, 0] + fN * J[1, 0]); my = my - ws * (fE * J[0, 1] + fN * J[1, 1])
+            else:
+                m = m + ws * self.quad_term(quad, qE, qN)
         ng = self.ng; P2 = grid.reshape(ng, ng); gx = (uE + self.rga) / self.gs; gy = (uN + self.rga) / self.gs; q = np.arange(-1, 3)
         jx = np.floor(gx).astype(int)[..., None] + q; jy = np.floor(gy).astype(int)[..., None] + q
         okx = (jx >= 0) & (jx < ng); oky = (jy >= 0) & (jy < ng)
@@ -311,7 +348,7 @@ class Calib(object):
         sed = self.refsed if sed is None else sed
         ix, iy = (int(round(x)), int(round(y))) if center is None else center
         dE, dN = self.displacements(ccd, xw, yw, xi, eta, sed); m3, lop = self.moments(ccd, xp, yp, xi, eta, sed, dE, dN)
-        unit = self.unit_model(x, y, J, sed[0], dE, dN, self.grid_at(xi, eta, m3, lop), ix, iy, half)
+        unit = self.unit_model(x, y, J, sed[0], dE, dN, self.grid_at(xi, eta, m3, lop), ix, iy, half, quad=self.quad_tables(xi, eta))
         img = flux * unit + sky
         b = self.bf(ccd, unit, flux, sky) if (bf and self.bfamp) else 0.
         return dict(image=img + b, unit=unit, bf=b, ix=ix, iy=iy, x=x, y=y, moments=m3)

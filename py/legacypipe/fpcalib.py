@@ -21,6 +21,13 @@ A CCD whose exposure has both files gets
     correction of the exposure, and the centroid shift of a source of known
     color through LegacySurveyWcs.positionToPixel).
 
+By default the PSF also gives point sources the charge moved by the
+brighter-fatter effect at their flux (tractor PointSource hook chargeTerm;
+$LEGACYPIPE_FP_BF=0 turns it off): a stopgap, one source at a time on its
+own stamp.  The proper
+place for brighter-fatter is the detector model applied to the total charge
+of all sources and sky, in the forward model to raw pixels.
+
 A CCD without them keeps the PsfEx model and the plain WCS (or the
 legacypipe.astrom_corr correction, if that is enabled).  Sky models and all
 other calibrations are untouched.
@@ -45,6 +52,12 @@ ENV = 'LEGACYPIPE_FP_CALIB_DIR'
 # Use the PSF of each source's own color for point sources (else the PSF of
 # the reference color for every source).  Needs the tractor hook.
 COLOR_PSF_ENV = 'LEGACYPIPE_FP_COLOR_PSF'
+# Brighter-fatter term for point sources (stopgap; see above), with the fixed
+# amplitudes of the PSF file; on unless $LEGACYPIPE_FP_BF is 0, off, no or
+# false; skipped when the brightest pixel of the source holds fewer than
+# BF_MIN_E electrons.
+BF_ENV = 'LEGACYPIPE_FP_BF'
+BF_MIN_E = 300.
 PSF_HALF = 31      # pixels: 63 x 63 PSF stamps, as the DR11 PsfEx models
 # The PSF stamps go to zero between these radii [arcsec], where the halo model
 # of legacypipe.halos comes in (its inner apodization): the two join without
@@ -62,6 +75,42 @@ def halo_taper(half, pixscale):
     return _tapers[key]
 
 _calibs = {}
+
+def bf_enabled():
+    return os.environ.get(BF_ENV, '').strip().lower() not in ('0', 'off', 'no', 'false')
+
+def bf_charge_term(model, unit, counts):
+    '''
+    Brighter-fatter term [image units, nanomaggies] to add to counts x unit for
+    a point source on the CCD of FpPsfModel model: fprender.Calib.bf on a
+    stamp of any shape (the charge is the source's own plus the sky of the
+    CCD; other sources are not included).  None when off or negligible.
+    '''
+    if model is None or not counts > 0 or not bf_enabled():
+        return None
+    cal = get_fp_calib(model.expnum)
+    ccd = model.ccdname
+    amp = cal.bfamp.get(ccd, cal.bfamp.get('ALL'))
+    if amp is None or ccd not in cal.ccds:
+        return None
+    eper, gain, skye = cal.ccds[ccd]
+    cv = eper * gain
+    if counts * float(np.max(unit)) * cv < BF_MIN_E:
+        return None
+    from scipy.signal import fftconvolve
+    KR, KT, k = cal.bfk
+    P = k + 1
+    h, w = unit.shape
+    se = np.maximum(unit * counts, 0) * cv
+    Q = np.pad(se, P)
+    E = np.pad(se + skye, P, mode='edge')
+    dR = fftconvolve(Q, KR, mode='same')
+    dT = fftconvolve(Q, KT, mode='same')
+    tR = dR * 0.5 * (E + np.roll(E, -1, axis=1))
+    tT = dT * 0.5 * (E + np.roll(E, -1, axis=0))
+    Is = (tR - np.roll(tR, 1, axis=1))[P:P + h, P:P + w]
+    Ip = (tT - np.roll(tT, 1, axis=0))[P:P + h, P:P + w]
+    return (amp[0] * Is + amp[1] * Ip) / cv
 
 def get_fp_calib(expnum):
     '''The fprender.Calib of an exposure, or None (not enabled, or no files).'''
@@ -308,6 +357,9 @@ class _FpPsfMixin(object):
         m = self.psfex
         return ('FpPixelizedPsf', m.expnum, m.ccdname, m.offx, m.offy)
 
+    def chargeTerm(self, unit, counts):
+        return bf_charge_term(self.psfex, unit, counts)
+
 from tractor.psfex import PixelizedPsfEx
 from tractor.psf import PixelizedPSF
 from legacypipe.image import NormalizedPsf
@@ -326,6 +378,8 @@ class FpConstantPsf(PixelizedPSF):
         self._bycolor = {}
     def __str__(self):
         return 'FpConstantPsf'
+    def chargeTerm(self, unit, counts):
+        return bf_charge_term(self.model, unit, counts)
     def copy(self):
         return self.__class__(self.img.copy(), model=self.model, x=self.x, y=self.y)
     def getPsfForSource(self, src):
