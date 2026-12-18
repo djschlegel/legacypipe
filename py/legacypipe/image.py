@@ -1287,7 +1287,7 @@ class LegacySurveyImage(object):
         # has them, else the astrom_corr maps ($LEGACYPIPE_ASTROM_CORR_DIR)
         corr = get_fp_astrom_corr(self.expnum, self.ccdname)
         if corr is None:
-            corr = get_ccd_astrom_corr(self.expnum, self.ccdname, wcs)
+            corr = get_ccd_astrom_corr(self.expnum, self.ccdname, wcs, primhdr=primhdr)
         twcs = LegacySurveyWcs(wcs, tai, astrom_corr=corr)
         if x0 or y0:
             twcs.setX0Y0(x0,y0)

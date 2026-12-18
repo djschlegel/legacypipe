@@ -12,8 +12,18 @@ CCD's WCS) is corrected by, in mas of (East, North):
             CCD-level astrometric error), fitted from Gaia stars.
   c       : source color minus the reference color (Gaia BP-RP - CREF).
             Sources with no color get c = 0, i.e. no color correction.
-  D       : atmospheric DCR coefficient for the band;  zhat: unit vector
-            toward the zenith;  tan(z) from the airmass.
+  D       : atmospheric DCR coefficient for the band.
+  tan(z), zhat : tan of the zenith distance and the unit vector toward the
+            zenith (East, North) AT THE SOURCE, from its own hour angle and
+            declination (the boresight hour angle HA_BORE at mid-exposure plus
+            RA_BORE - RA).  Across the 2.2-deg DECam field tan(z) changes by
+            about 8% and the zenith direction by 1-4 deg.  The hour angle comes
+            from the shutter time (MJD_OBS + EXPTIME/2) and the sidereal time,
+            not from the header HA, which is written up to a minute before the
+            shutter opens (0.2-0.25 deg early in 2015-2019 exposures).  Files
+            without HA_BORE take MJD-OBS and EXPTIME from the image header;
+            without those, the boresight values TANZ, ZHAT_E, ZHAT_N are used
+            for every source (old behavior).
   K, L1, L3 : lateral color of the optics, radial about the boresight;
             r, rhat: offset of the source from the boresight (deg).
 
@@ -22,8 +32,9 @@ where Tractor renders models; it does not change the WCS used for resampling
 (coadds, detection, outlier masks).
 
 Files: $LEGACYPIPE_ASTROM_CORR_DIR/astrom-corr-EXPNUM.fits
-  ext EXPOSURE: header BAND, TANZ, ZHAT_E, ZHAT_N, RA_BORE, DEC_BORE, CREF,
-                COEF_D, COEF_KE, COEF_KN, COEF_L1, COEF_L3
+  ext EXPOSURE: header BAND, HA_BORE, SITELAT, TANZ, ZHAT_E, ZHAT_N, RA_BORE,
+                DEC_BORE, CREF, COEF_D, COEF_KE, COEF_KN, COEF_L1, COEF_L3
+                (TANZ, ZHAT_*: at the boresight; used only without HA_BORE)
   ext CCDS    : one row per CCD: CCDNAME, GX0, GY0, GDX, GDY (grid origin and
                 spacing in full-CCD 0-indexed pixels), MAP_E, MAP_N (mas,
                 shape [NGY, NGX]), NSTAR
@@ -51,11 +62,62 @@ def focal_plane(ra, dec, ra_bore, dec_bore):
     eta = np.rad2deg((np.cos(d0) * np.sin(dec) - np.sin(d0) * np.cos(dec) * np.cos(ra - r0)) / cosc)
     return xi, eta
 
+SITE_LAT = -30.16527778     # [deg] CTIO Blanco
+SITE_LON = -70.81489        # [deg] East longitude of CTIO Blanco (header OBS-LONG, given West)
+
+def zenith_at(ra, dec, ha_bore, ra_bore, lat=SITE_LAT):
+    '''tan(zenith distance) and unit vector toward the zenith (East, North) at
+    a source (ra, dec) [deg], in an exposure whose boresight (RA ra_bore) has
+    hour angle ha_bore [deg] at mid-exposure.'''
+    h = np.deg2rad(ha_bore + ((ra_bore - ra + 180.) % 360. - 180.))
+    d, p = np.deg2rad(dec), np.deg2rad(lat)
+    cz = np.sin(p) * np.sin(d) + np.cos(p) * np.cos(d) * np.cos(h)
+    tz = np.sqrt(max(1. - cz ** 2, 0.)) / cz
+    # parallactic angle, from North through East: direction of the zenith
+    pa = np.arctan2(np.sin(h), np.tan(p) * np.cos(d) - np.sin(d) * np.cos(h))
+    return float(tz), (float(np.sin(pa)), float(np.cos(pa)))
+
+def gmst_deg(mjd):
+    '''Greenwich mean sidereal time [deg] at UTC MJD (UT1 - UTC < 0.9 s is
+    ignored: 0.004 deg of hour angle).'''
+    d = np.asarray(mjd, float) + 2400000.5 - 2451545.0
+    t = d / 36525.
+    return (280.46061837 + 360.98564736629 * d + 0.000387933 * t ** 2 - t ** 3 / 38710000.) % 360.
+
+def hour_angle_bore(mjd_mid, ra_bore, lon=SITE_LON):
+    '''Hour angle [deg, -180..180] of the boresight at UTC MJD mjd_mid.'''
+    return float((gmst_deg(mjd_mid) + lon - ra_bore + 180.) % 360. - 180.)
+
+def hour_angle_from_header(primhdr, ra_bore):
+    '''Hour angle [deg] at mid-exposure of the boresight (RA ra_bore [deg])
+    from a DECam primary header: MJD-OBS (shutter open) plus half of EXPTIME,
+    and the sidereal time; None without MJD-OBS.'''
+    if primhdr is None:
+        return None
+    try:
+        mjd = float(primhdr.get('MJD-OBS'))
+        return hour_angle_bore(mjd + 0.5 * float(primhdr.get('EXPTIME', 0.)) / 86400., ra_bore)
+    except (ValueError, TypeError):
+        return None
+
+class ZenithGeometry(object):
+    '''tan(z) and the zenith direction at any source of one exposure; with no
+    hour angle, the boresight values for every source.'''
+    def __init__(self, ha_bore, ra_bore, tanz0, zhat0, lat=SITE_LAT):
+        self.ha_bore = None if ha_bore is None else float(ha_bore)
+        self.ra_bore = float(ra_bore)
+        self.lat = float(lat)
+        self.tanz0 = float(tanz0)
+        self.zhat0 = (float(zhat0[0]), float(zhat0[1]))
+    def at(self, ra, dec):
+        if self.ha_bore is None or ra is None or dec is None:
+            return self.tanz0, self.zhat0
+        return zenith_at(ra, dec, self.ha_bore, self.ra_bore, self.lat)
+
 class ChromaticCentroidModel(object):
     '''Color-dependent centroid shift for one exposure (mas, East/North).'''
-    def __init__(self, tanz, zhat, ra_bore, dec_bore, cref, D, K, L1, L3):
-        self.tanz = float(tanz)
-        self.zhat = np.array(zhat, float)
+    def __init__(self, geom, ra_bore, dec_bore, cref, D, K, L1, L3):
+        self.geom = geom
         self.ra_bore = float(ra_bore)
         self.dec_bore = float(dec_bore)
         self.cref = float(cref)
@@ -78,8 +140,9 @@ class ChromaticCentroidModel(object):
             re, rn = xi / r, eta / r
         else:
             re, rn = 0., 0.
-        de = c * (self.D * self.tanz * self.zhat[0] + self.K[0] + f * re)
-        dn = c * (self.D * self.tanz * self.zhat[1] + self.K[1] + f * rn)
+        tanz, zhat = self.geom.at(ra, dec)
+        de = c * (self.D * tanz * zhat[0] + self.K[0] + f * re)
+        dn = c * (self.D * tanz * zhat[1] + self.K[1] + f * rn)
         return de, dn
 
 COLOR_MODEL_ENV = 'LEGACYPIPE_ASTROM_COLOR_MODEL'
@@ -113,7 +176,8 @@ class ColorModel(object):
 
       shift = sum_k x^k [ D_k tan(z) zhat + (L1_k + L3_k r^2) (xi, eta) ]   [mas]
 
-    (xi, eta): offset from the boresight (deg), r = |(xi, eta)|.
+    (xi, eta): offset from the boresight (deg), r = |(xi, eta)|; tan(z) and
+    zhat at the source (ZenithGeometry).
     A color term constant across exposures is not included: it only moves
     the mean position, which is then the position at the reference color.
     '''
@@ -144,11 +208,10 @@ def get_color_model():
     return _color_model[fn]
 
 class ExposureChromaticModel(object):
-    '''ColorModel evaluated for one exposure (band, airmass, parallactic angle, boresight).'''
-    def __init__(self, model, band, tanz, zhat, ra_bore, dec_bore):
+    '''ColorModel evaluated for one exposure (band, zenith geometry, boresight).'''
+    def __init__(self, model, band, geom, ra_bore, dec_bore):
         self.p = model.bands.get(band)
-        self.tanz = float(tanz)
-        self.zhat = np.array(zhat, float)
+        self.geom = geom
         self.ra_bore = float(ra_bore)
         self.dec_bore = float(dec_bore)
 
@@ -161,10 +224,11 @@ class ExposureChromaticModel(object):
             return 0., 0.
         x = np.clip(c, p['lo'], p['hi']) - p['cref']
         xk = x ** np.arange(1, len(p['D']) + 1)
-        dcr = np.dot(p['D'], xk) * self.tanz
+        tanz, zhat = self.geom.at(ra, dec)
+        dcr = np.dot(p['D'], xk) * tanz
         xi, eta = focal_plane(ra, dec, self.ra_bore, self.dec_bore)
         f = np.dot(p['L1'], xk) + np.dot(p['L3'], xk) * (xi ** 2 + eta ** 2)
-        return dcr * self.zhat[0] + f * xi, dcr * self.zhat[1] + f * eta
+        return dcr * zhat[0] + f * xi, dcr * zhat[1] + f * eta
 
 class CCDAstromCorr(object):
     '''
@@ -219,11 +283,12 @@ def jacobian_mas_per_pix(wcs, x, y):
 
 _cache = {}
 
-def get_ccd_astrom_corr(expnum, ccdname, wcs):
+def get_ccd_astrom_corr(expnum, ccdname, wcs, primhdr=None):
     '''
     Return a CCDAstromCorr for this CCD, or None if corrections are not
     enabled ($LEGACYPIPE_ASTROM_CORR_DIR unset) or not available.
-    *wcs* is the full-CCD astrometry.net WCS used by the tim.
+    *wcs* is the full-CCD astrometry.net WCS used by the tim; *primhdr* the
+    image's primary header (hour angle for files written without HA_BORE).
     '''
     d = os.environ.get(ENV)
     if not d:
@@ -247,22 +312,30 @@ def get_ccd_astrom_corr(expnum, ccdname, wcs):
         debug('No astrometric correction for', expnum, ccdname)
         return None
     row = T[I[0]]
+    if 'HA_BORE' in hdr:
+        ha, src = float(hdr['HA_BORE']), 'file'
+    else:
+        ha = hour_angle_from_header(primhdr, float(hdr['RA_BORE']))
+        src = 'image header' if ha is not None else None
+    if src is None:
+        info('Astrometric correction for expnum %i: no hour angle; boresight tan z and zenith direction used for every source' % expnum)
+    geom = ZenithGeometry(ha, hdr['RA_BORE'], hdr['TANZ'], (hdr['ZHAT_E'], hdr['ZHAT_N']),
+                          lat=hdr.get('SITELAT', SITE_LAT))
     cmodel = get_color_model()
     if cmodel is not None:
-        chrom = ExposureChromaticModel(cmodel, hdr['BAND'].strip(), hdr['TANZ'],
-                                       (hdr['ZHAT_E'], hdr['ZHAT_N']),
+        chrom = ExposureChromaticModel(cmodel, hdr['BAND'].strip(), geom,
                                        hdr['RA_BORE'], hdr['DEC_BORE'])
     else:
-        chrom = ChromaticCentroidModel(hdr['TANZ'], (hdr['ZHAT_E'], hdr['ZHAT_N']),
-                                       hdr['RA_BORE'], hdr['DEC_BORE'], hdr['CREF'],
+        chrom = ChromaticCentroidModel(geom, hdr['RA_BORE'], hdr['DEC_BORE'], hdr['CREF'],
                                        hdr['COEF_D'], (hdr['COEF_KE'], hdr['COEF_KN']),
                                        hdr['COEF_L1'], hdr['COEF_L3'])
     W, H = wcs.get_width(), wcs.get_height()
     J = jacobian_mas_per_pix(wcs, W / 2., H / 2.)
     corr = CCDAstromCorr(row['GX0'], row['GY0'], row['GDX'], row['GDY'],
                          row['MAP_E'], row['MAP_N'], chrom, np.linalg.inv(J))
-    info('Astrometric correction for expnum %i %s: map rms %.1f mas, %i stars' %
-         (expnum, ccdname, np.sqrt(np.mean(row['MAP_E'] ** 2 + row['MAP_N'] ** 2) / 2), row['NSTAR']))
+    info('Astrometric correction for expnum %i %s: map rms %.1f mas, %i stars; hour angle %s' %
+         (expnum, ccdname, np.sqrt(np.mean(row['MAP_E'] ** 2 + row['MAP_N'] ** 2) / 2), row['NSTAR'],
+          ('%.3f deg (%s)' % (ha, src)) if src else 'none'))
     return corr
 
 # ---------------------------------------------------------------------------
@@ -289,25 +362,33 @@ def half_of(source_id):
 
 def build_exposure_corr(T, expnum, outfn, ra_bore, dec_bore, ccd_sizes,
                         coefs=DEFAULT_COEFS, sigma_pix=229., grid=128,
-                        prior_nstar=2., use=None, color_model=None, src_colors=None):
+                        prior_nstar=2., use=None, color_model=None, src_colors=None,
+                        ha_bore=None):
     '''
     T: star table (one exposure); use: boolean mask of stars allowed to
-    constrain the map (e.g. one half of the Gaia stars).
+    constrain the map (e.g. one half of the Gaia stars); ha_bore: hour angle
+    [deg] of the boresight at mid-exposure (tan z and the zenith direction are
+    then evaluated at each star; without it, from the table's airmass and
+    parallactic angle, one value for the exposure).
     '''
     import fitsio
     st = lambda v: np.array([s.strip() if isinstance(s, str) else s.decode().strip() for s in v])
     band = st(T['band'])[0]
     ccd = st(T['ccdname'])
     P = coefs[band]
-    tanz = np.sqrt(max(float(T['airmass'][0]) ** 2 - 1, 0.))
-    pa = np.deg2rad(float(T['parang'][0]))
-    zhat = (np.sin(pa), np.cos(pa))
+    if ha_bore is not None:
+        tanz, zhat = zenith_at(ra_bore, dec_bore, ha_bore, ra_bore)
+    else:
+        tanz = np.sqrt(max(float(T['airmass'][0]) ** 2 - 1, 0.))
+        pa = np.deg2rad(float(T['parang'][0]))
+        zhat = (np.sin(pa), np.cos(pa))
+    geom = ZenithGeometry(ha_bore, ra_bore, tanz, zhat)
     if color_model is not None:
-        chrom = ExposureChromaticModel(color_model, band, tanz, zhat, ra_bore, dec_bore)
+        chrom = ExposureChromaticModel(color_model, band, geom, ra_bore, dec_bore)
         ok = np.array([c is not None for c in src_colors])
         cols = src_colors
     else:
-        chrom = ChromaticCentroidModel(tanz, zhat, ra_bore, dec_bore, CREF,
+        chrom = ChromaticCentroidModel(geom, ra_bore, dec_bore, CREF,
                                        P['D'], P['K'], P['L1'], P['L3'])
         ok = np.isfinite(T['bp_rp']) & (T['bp_rp'] > -0.5) & (T['bp_rp'] < 4)
         cols = T['bp_rp']
@@ -352,17 +433,23 @@ def build_exposure_corr(T, expnum, outfn, ra_bore, dec_bore, ccd_sizes,
                 NSTAR=np.array([r[7] for r in rows], np.int32))
     hdr = dict(CMODEL=os.path.basename(color_model.fn) if color_model is not None else 'BP-RP',
                EXPNUM=int(expnum), BAND=band, TANZ=tanz, ZHAT_E=zhat[0], ZHAT_N=zhat[1],
+               SITELAT=SITE_LAT,
                RA_BORE=float(ra_bore), DEC_BORE=float(dec_bore), CREF=CREF,
                COEF_D=P['D'], COEF_KE=P['K'][0], COEF_KN=P['K'][1],
                COEF_L1=P['L1'], COEF_L3=P['L3'], SIGMAPIX=sigma_pix, GRID=grid)
+    if ha_bore is not None:
+        hdr['HA_BORE'] = float(ha_bore)
     units = dict(CCDNAME='', GX0='pixel', GY0='pixel', GDX='pixel', GDY='pixel', MAP_E='mas', MAP_N='mas', NSTAR='')
     comm = dict(CCDNAME='CCD name', GX0='x of the first map node (0-indexed CCD pixel)',
                 GY0='y of the first map node (0-indexed CCD pixel)', GDX='map node spacing in x',
                 GDY='map node spacing in y', MAP_E='correction toward East, rows = y nodes',
                 MAP_N='correction toward North, rows = y nodes', NSTAR='stars used for this CCD')
     hcom = dict(CMODEL='chromatic model: color-model file or BP-RP', EXPNUM='DECam exposure', BAND='filter',
-                TANZ='tan(zenith distance)', ZHAT_E='unit vector toward zenith, East',
-                ZHAT_N='unit vector toward zenith, North', RA_BORE='[deg] boresight RA',
+                TANZ='tan(zenith distance) at the boresight (sources: their own)',
+                ZHAT_E='unit vector toward zenith at the boresight, East',
+                ZHAT_N='unit vector toward zenith at the boresight, North',
+                HA_BORE='[deg] boresight hour angle at mid-exposure',
+                SITELAT='[deg] latitude of the telescope', RA_BORE='[deg] boresight RA',
                 DEC_BORE='[deg] boresight Dec', CREF='[mag] BP-RP reference color',
                 COEF_D='[mas/mag per tan z] BP-RP model refraction', COEF_KE='[mas/mag] BP-RP model const East',
                 COEF_KN='[mas/mag] BP-RP model const North', COEF_L1='[mas/mag/deg] BP-RP lateral color',
@@ -386,8 +473,11 @@ def main():
     import fitsio
     p = argparse.ArgumentParser(description='Build per-exposure astrometric correction files '
                                 'from Gaia-star centroid offsets.')
-    p.add_argument('offsets')
-    p.add_argument('outdir')
+    p.add_argument('offsets', nargs='?')
+    p.add_argument('outdir', nargs='?')
+    p.add_argument('--add-ha', default=None, metavar='DIR',
+                   help='Only add HA_BORE and SITELAT (from survey-ccds MJD_OBS, EXPTIME, RA_BORE) '
+                   'to the existing astrom-corr-*.fits files in DIR that lack them')
     p.add_argument('--survey-ccds', default='/global/cfs/cdirs/cosmo/data/legacysurvey/dr11/survey-ccds-decam-dr11.fits.gz')
     p.add_argument('--half', type=int, default=None,
                    help='Use only Gaia stars in this half (0 or 1) to build the maps')
@@ -398,9 +488,28 @@ def main():
     p.add_argument('--colors', default=None, help='FITS table ref_id, flux_g/r/i/z, flux_ivar_*: DECam '
                    'photometry of the Gaia stars (required with --color-model)')
     a = p.parse_args()
+    C = fitsio.read(a.survey_ccds, columns=['expnum', 'ccdname', 'ra_bore', 'dec_bore', 'width', 'height',
+                                            'mjd_obs', 'exptime'])
+    def ha_of(e):
+        c = C[C['expnum'] == e]
+        return hour_angle_bore(c['mjd_obs'][0] + 0.5 * c['exptime'][0] / 86400., c['ra_bore'][0])
+    if a.add_ha:
+        import glob
+        for fn in sorted(glob.glob(os.path.join(a.add_ha, 'astrom-corr-*.fits'))):
+            with fitsio.FITS(fn, 'rw') as F:
+                h = F['EXPOSURE'].read_header()
+                if 'HA_BORE' in h:
+                    continue
+                e = int(h['EXPNUM'])
+                if not np.any(C['expnum'] == e):
+                    print('not in survey-ccds:', fn)
+                    continue
+                F['EXPOSURE'].write_key('HA_BORE', ha_of(e), comment='[deg] boresight hour angle at mid-exposure')
+                F['EXPOSURE'].write_key('SITELAT', SITE_LAT, comment='[deg] latitude of the telescope')
+            print('added HA_BORE to', fn)
+        return
     os.makedirs(a.outdir, exist_ok=True)
     T = fitsio.read(a.offsets)
-    C = fitsio.read(a.survey_ccds, columns=['expnum', 'ccdname', 'ra_bore', 'dec_bore', 'width', 'height'])
     use = np.ones(len(T), bool)
     if a.half is not None:
         use = half_of(T['source_id']) == a.half
@@ -434,7 +543,7 @@ def main():
         fn = os.path.join(a.outdir, 'astrom-corr-%i.fits' % e)
         build_exposure_corr(T[s], e, fn, c['ra_bore'][0], c['dec_bore'][0], sizes, coefs=coefs,
                             sigma_pix=a.sigma_arcmin * 60. / 0.262, use=use[s],
-                            color_model=cmodel, src_colors=src_colors[s])
+                            color_model=cmodel, src_colors=src_colors[s], ha_bore=ha_of(e))
         print('wrote', fn, 'stars used for map:', int((use[s]).sum()))
 
 if __name__ == '__main__':
