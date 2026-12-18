@@ -119,8 +119,16 @@ def get_fp_calib(expnum):
         return None
     key = (d, int(expnum))
     if key not in _calibs:
-        pf = os.path.join(d, 'psf', 'psf-%i.fits' % expnum)
-        af = os.path.join(d, 'astrom', 'astrom-%i.fits' % expnum)
+        def _find(kind):
+            # flat (psf/psf-<expnum>.fits) or by night (psf/<night>/psf-<expnum>.fits), as in $FP_CALIB_DIR/<camera>/<run>
+            p = os.path.join(d, kind, '%s-%i.fits' % (kind, expnum))
+            if os.path.exists(p):
+                return p
+            import glob
+            g = sorted(glob.glob(os.path.join(d, kind, '[0-9]*', '%s-%i.fits' % (kind, expnum))))
+            return g[0] if g else p
+        pf = _find('psf')
+        af = _find('astrom')
         if os.path.exists(pf) and os.path.exists(af):
             from legacypipe import fprender
             _calibs[key] = fprender.Calib(pf, af, calib_dir=d)

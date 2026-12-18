@@ -72,6 +72,7 @@ class Calib(object):
         T = fitsio.read(psf_fn, ext='TERMS'); self.ti = T['I'].astype(int); self.tj = T['J'].astype(int)
         gax = (np.arange(self.ng) - self.ng // 2) * self.gs; gE = np.tile(gax, self.ng); gN = np.repeat(gax, self.ng); GR = np.hypot(gE, gN)
         rc, tw = float(h['RCORE']), float(h['TAPERW'])
+        self.rcore, self.taperw = rc, tw
         self.taper = np.where(GR <= rc - tw, 1., np.where(GR >= rc, 0., 0.5 * (1 + np.cos(np.pi * (GR - (rc - tw)) / tw))))
         # second derivatives of the field-center PSF on the map grid: the basis of every second-moment term
         P = (self.ana(gE ** 2 + gN ** 2) + self.G[0]).reshape(self.ng, self.ng)
@@ -88,6 +89,23 @@ class Calib(object):
             # table in radius with a linear term in xi and eta [per deg]; integrates to zero around every radius
             Q = fitsio.read(psf_fn, ext='WINGQ')
             self.wingq = (np.array([Q[k].astype(float) for k in ('QC0', 'QCXI', 'QCETA', 'QS0', 'QSXI', 'QSETA')]), float(fitsio.read_header(psf_fn, ext='WINGQ')['RSTEP']))
+        self.outer = None
+        if 'OUTERMAP' in ext and h.get('OUTERMAP', False):
+            # TEST (not a default): a pixelized outer PSF to about 8 arcsec, M0 + MXI xi + META eta on a grid of sky offsets,
+            # coming in with the complement of the small-scale map's taper; it replaces the wing table and the quadrupole
+            O = fitsio.read(psf_fn, ext='OUTERMAP').astype(float); oh = fitsio.read_header(psf_fn, ext='OUTERMAP')
+            self.outer = (O, float(oh['CDELT1']), float(oh['CRPIX1']) - 1.)
+            self.wing = None; self.wingq = None
+        self.pca = None
+        if 'WINGPCA' in ext and h.get('WINGPCA', False):
+            # TEST (not a default): the light beyond the core as sum_k c_k (core * U_k): U_k seeing-free maps of the band (file
+            # BASISFN, HDU U), c_k = C0 + CXI xi + CETA eta per exposure, the core this PSF's own inner profile at the star (its
+            # color, its position) out to KHALF nodes; it replaces the wing table, the quadrupole and an outer map, and the analytic
+            # profile is tapered out where it comes in
+            P = fitsio.read(psf_fn, ext='WINGPCA'); ph = fitsio.read_header(psf_fn, ext='WINGPCA'); bfn = str(ph['BASISFN']).strip()
+            Ub = fitsio.read(bfn, ext='U').astype(float); uh = fitsio.read_header(bfn, ext='U')
+            self.pca = (np.array([P['C0'], P['CXI'], P['CETA']], float).T, Ub[:len(P)], float(uh['CDELT1']), int(round(float(uh['CRPIX1']))) - 1, int(ph.get('KHALF', 9)))
+            self.wing = None; self.wingq = None; self.outer = None
         self.mom = None
         if 'MOMENT_MAP' in ext and h.get('MOMMAP', False):
             mh = fitsio.read_header(psf_fn, ext='MOMENT_MAP')
@@ -123,9 +141,18 @@ class Calib(object):
             files = {str(r['ROLE']).strip(): str(r['PATH']).strip() for r in fitsio.read(astrom_fn, ext='FILES')}
             self.bprp_zp = float(ah['BPRP_ZP']) if 'BPRP_ZP' in ah else BPRP_ZP
         import os
+        def _resolve(path):
+            # a path stored in the astrometry file: absolute, or relative to the calibration root ($FP_CALIB_DIR, or the
+            # root that holds the astrometry file itself: ROOT/<camera>/<run>/astrom/<night>/astrom-<expnum>.fits)
+            if not path or path == 'none' or os.path.isabs(path): return path
+            roots = [os.environ.get('FP_CALIB_DIR')]; r = os.path.abspath(astrom_fn) if astrom_fn else None
+            for _ in range(5): r = os.path.dirname(r) if r else None
+            for rt in roots + [r]:
+                if rt and os.path.exists(os.path.join(rt, path)): return os.path.join(rt, path)
+            return path
         def _local(sub, path):
             p = None if (calib_dir is None or not path or path == 'none') else os.path.join(calib_dir, sub, os.path.basename(path))
-            return p if (p and os.path.exists(p)) else path
+            return p if (p and os.path.exists(p)) else _resolve(path)
         self.static_fn = static_fn or (_local('static', files.get('static_map')) if files.get('static_map', 'none') != 'none' else None)
         self._static = {}
         # ---- star library: 12 wavelength bins, photon weights and mean wavelengths per template
@@ -208,7 +235,10 @@ class Calib(object):
         dE, dN = self.displacements(ccd, x, y, xi, eta, sed); m3, lop = self.moments(ccd, x, y, xi, eta, sed, dE, dN)
         if recenter:
             w = sed[0] / sed[0].sum(); dE = dE - w @ dE; dN = dN - w @ dN
-        return self.unit_model(0., 0., J, sed[0], dE, dN, self.grid_at(xi, eta, m3, lop), 0, 0, half, quad=self.quad_tables(xi, eta))
+        g = self.grid_at(xi, eta, m3, lop)
+        if self.pca is not None:
+            return self.unit_model(0., 0., J, sed[0], dE, dN, g, 0, 0, half, outer=self.pca_outer(xi, eta, sed[0], dE, dN, g), base_taper=True)
+        return self.unit_model(0., 0., J, sed[0], dE, dN, g, 0, 0, half, quad=self.quad_tables(xi, eta), outer=self.outer_map(xi, eta))
     def centroid_scalars(self, sed=None):
         """Two numbers that give the centroid of a star of this SED relative to the reference star: (A [mas], B [nm]).
         Its shift is A times the refraction vector (HDU REFRACT) plus B (LATL1 + LATL3 rho^2 + LATL5 rho^4) (xi, eta) [mas]."""
@@ -272,6 +302,46 @@ class Calib(object):
         fE = 2. * aE * (dqc * c + dqs * s) + qc * 4. * aE * aN ** 2 / r2 ** 2 + qs * 2. * aN * (aN ** 2 - aE ** 2) / r2 ** 2
         fN = 2. * aN * (dqc * c + dqs * s) - qc * 4. * aN * aE ** 2 / r2 ** 2 + qs * 2. * aE * (aE ** 2 - aN ** 2) / r2 ** 2
         return f, fE, fN
+    def outer_map(self, xi, eta):
+        """The outer map at a focal-plane position, or None without an OUTERMAP HDU (test)."""
+        if self.outer is None: return None
+        O, st, c0 = self.outer; return (O[0] + O[1] * xi + O[2] * eta, st, c0)
+    def outer_basis(self, qE, qN, step, c0, n, deriv=False):
+        """Bilinear weights of the outer-map nodes at sky offsets (qE, qN) [arcsec], times the complement of the small-scale
+        map's taper: flat node indices (..., 4) and weights (..., 4); deriv: also d(weights)/d(qE), d/d(qN)."""
+        gx = qE / step + c0; gy = qN / step + c0; ix = np.floor(gx).astype(int); iy = np.floor(gy).astype(int)
+        fx = gx - ix; fy = gy - iy; ok = (ix >= 0) & (iy >= 0) & (ix < n - 1) & (iy < n - 1)
+        ix = np.clip(ix, 0, n - 2); iy = np.clip(iy, 0, n - 2)
+        r = np.sqrt(qE ** 2 + qN ** 2); r0 = self.rcore - self.taperw; t = np.clip((r - r0) / self.taperw, 0., 1.)
+        c = 0.5 * (1. - np.cos(np.pi * t)) * ok
+        idx = np.stack([iy * n + ix, iy * n + ix + 1, (iy + 1) * n + ix, (iy + 1) * n + ix + 1], axis=-1)
+        bw = np.stack([(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy], axis=-1)
+        if not deriv: return idx, bw * c[..., None]
+        dc = np.where((t > 0) & (t < 1), 0.5 * np.pi / self.taperw * np.sin(np.pi * t), 0.) * ok / np.maximum(r, 1e-9)
+        dbx = np.stack([-(1 - fy), (1 - fy), -fy, fy], axis=-1) / step; dby = np.stack([-(1 - fx), -fx, (1 - fx), fx], axis=-1) / step
+        return idx, bw * c[..., None], bw * (dc * qE)[..., None] + dbx * c[..., None], bw * (dc * qN)[..., None] + dby * c[..., None]
+    def outer_term(self, om, qE, qN, deriv=False):
+        """Outer map [flux fraction per pixel] at sky offsets (qE, qN); deriv: also d/d(qE), d/d(qN)."""
+        M, st, c0 = om; Mf = M.ravel()
+        if not deriv:
+            idx, w = self.outer_basis(qE, qN, st, c0, M.shape[0]); return np.sum(Mf[idx] * w, axis=-1)
+        idx, w, wE, wN = self.outer_basis(qE, qN, st, c0, M.shape[0], deriv=True); v = Mf[idx]
+        return np.sum(v * w, axis=-1), np.sum(v * wE, axis=-1), np.sum(v * wN, axis=-1)
+    def pca_outer(self, xi, eta, wk, dE, dN, grid, coefs=None):
+        """The 3-component outer light at a star, as an outer map (63 x 63 on the basis grid) for outer_term: sum_k c_k (core * U_k),
+        the core this PSF's inner profile (analytic + small-scale map, the star's SED) on a sky-aligned grid at the basis spacing,
+        normalized to sum 1.  coefs: (K, 3) in place of the file's (for fitting)."""
+        C, U, st, c0, kh = self.pca; C = C if coefs is None else coefs
+        c = C[:, 0] + C[:, 1] * xi + C[:, 2] * eta; Uc = np.tensordot(c, U, axes=1)
+        ker = self.unit_model(0., 0., np.array([[st, 0.], [0., st]]), wk, dE, dN, grid, 0, 0, kh); ker = ker / ker.sum()
+        M = fftconvolve(Uc, ker, mode='same'); h = 31
+        return (M[c0 - h:c0 + h + 1, c0 - h:c0 + h + 1], st, float(h))
+    def star_offsets(self, x, y, J, wk, dE, dN, ix, iy, half):
+        """Sky offsets [arcsec] (East, North) of the stamp pixels from the star's SED-weighted mean position, as unit_model uses
+        them for the wing quadrupole and the outer map; arrays (2 half + 1, 2 half + 1)."""
+        py, px = np.mgrid[-half:half + 1, -half:half + 1]; ox = px - (x - ix); oy = py - (y - iy)
+        keep = wk > 0; w = wk[keep]; ws = w.sum()
+        return (J[0, 0] * ox + J[0, 1] * oy - (w @ dE[keep]) / ws - self.prm[6], J[1, 0] * ox + J[1, 1] * oy - (w @ dN[keep]) / ws - self.prm[7])
     def displacements(self, ccd, x, y, xi, eta, sed):
         """Displacement [arcsec] (East, North) of each wavelength bin of the star from the position of the reference star."""
         tE, tN = _grid_interp(self.refract[self.ic[ccd]], x, y, self.step, self.node0); L1, L3, L5 = self.lat; rho2 = xi ** 2 + eta ** 2
@@ -298,7 +368,7 @@ class Calib(object):
         """Small-scale map at a star (tapered), on the map grid."""
         ft = (xi / 1.1) ** self.ti * (eta / 1.1) ** self.tj
         return ft @ self.G + self.taper * (m3 @ self.sbasis + lop @ self.tbasis)
-    def unit_model(self, x, y, J, wk, dE, dN, grid, ix, iy, half, grad=False, quad=None):
+    def unit_model(self, x, y, J, wk, dE, dN, grid, ix, iy, half, grad=False, quad=None, outer=None, base_taper=False):
         """Unit-flux star on the (2 half + 1)^2 stamp centered on pixel (ix, iy): analytic profile plus map, summed over the bins.
         grad: also the analytic derivatives with respect to the star position x and y [per pixel], at fixed PSF (the change
         of the PSF itself over a fraction of a pixel is not included).  quad: the wing quadrupole tables (quad_tables)."""
@@ -312,9 +382,23 @@ class Calib(object):
             mx = (wd * (aE * J[0, 0] + aN * J[1, 0])).sum(axis=0); my = (wd * (aE * J[0, 1] + aN * J[1, 1])).sum(axis=0)
         else:
             m = (w[:, None] * self.ana(aE ** 2 + aN ** 2)).sum(axis=0)
-        if quad is not None:
-            # a wing feature: evaluated once, at the SED-weighted mean displacement (the bins differ by milliarcseconds)
+        if quad is not None or outer is not None:
+            # wing features: evaluated once, at the SED-weighted mean displacement (the bins differ by milliarcseconds)
             ws = w.sum(); qE = sE - (w @ dE) / ws - self.prm[6]; qN = sN - (w @ dN) / ws - self.prm[7]
+        if base_taper and outer is not None:
+            # the analytic profile goes out with the small-scale map's taper where the outer light comes in
+            rq = np.sqrt(qE ** 2 + qN ** 2); tq = np.clip((rq - (self.rcore - self.taperw)) / self.taperw, 0., 1.); Tq = 0.5 * (1. + np.cos(np.pi * tq))
+            if grad:
+                dT = np.where((tq > 0) & (tq < 1), -0.5 * np.pi / self.taperw * np.sin(np.pi * tq), 0.) / np.maximum(rq, 1e-9)
+                mx = mx * Tq + m * dT * (-qE * J[0, 0] - qN * J[1, 0]); my = my * Tq + m * dT * (-qE * J[0, 1] - qN * J[1, 1])
+            m = m * Tq
+        if outer is not None:
+            if grad:
+                f, fE, fN = self.outer_term(outer, qE, qN, deriv=True); m = m + ws * f
+                mx = mx - ws * (fE * J[0, 0] + fN * J[1, 0]); my = my - ws * (fE * J[0, 1] + fN * J[1, 1])
+            else:
+                m = m + ws * self.outer_term(outer, qE, qN)
+        if quad is not None:
             if grad:
                 f, fE, fN = self.quad_term(quad, qE, qN, deriv=True); m = m + ws * f
                 mx = mx - ws * (fE * J[0, 0] + fN * J[1, 0]); my = my - ws * (fE * J[0, 1] + fN * J[1, 1])
@@ -340,7 +424,7 @@ class Calib(object):
         tR = dR * 0.5 * (E + np.roll(E, -1, axis=1)); tT = dT * 0.5 * (E + np.roll(E, -1, axis=0))
         Is = (tR - np.roll(tR, 1, axis=1))[P:P + n, P:P + n]; Ip = (tT - np.roll(tT, 1, axis=0))[P:P + n, P:P + n]
         return (amp[0] * Is + amp[1] * Ip) / cv
-    def render_at(self, ccd, x, y, xi, eta, J, flux, sed=None, half=15, center=None, sky=0., bf=True, xp=None, yp=None, xw=None, yw=None):
+    def render_at(self, ccd, x, y, xi, eta, J, flux, sed=None, half=15, center=None, sky=0., bf=True, xp=None, yp=None, xw=None, yw=None, pca_coefs=None):
         """Model star at a given pixel position (x, y) with its focal-plane position and Jacobian already known.  xp, yp: the
         position before the smooth correction (WCS plus static map), where the per-CCD tables are read; xw, yw: the position
         from the WCS alone, where the refraction vector is read.  Defaults: x, y."""
@@ -348,13 +432,18 @@ class Calib(object):
         sed = self.refsed if sed is None else sed
         ix, iy = (int(round(x)), int(round(y))) if center is None else center
         dE, dN = self.displacements(ccd, xw, yw, xi, eta, sed); m3, lop = self.moments(ccd, xp, yp, xi, eta, sed, dE, dN)
-        unit = self.unit_model(x, y, J, sed[0], dE, dN, self.grid_at(xi, eta, m3, lop), ix, iy, half, quad=self.quad_tables(xi, eta))
+        g = self.grid_at(xi, eta, m3, lop)
+        if self.pca is not None:
+            unit = self.unit_model(x, y, J, sed[0], dE, dN, g, ix, iy, half, outer=self.pca_outer(xi, eta, sed[0], dE, dN, g, coefs=pca_coefs), base_taper=True)
+        else:
+            unit = self.unit_model(x, y, J, sed[0], dE, dN, g, ix, iy, half, quad=self.quad_tables(xi, eta), outer=self.outer_map(xi, eta))
         img = flux * unit + sky
         b = self.bf(ccd, unit, flux, sky) if (bf and self.bfamp) else 0.
-        return dict(image=img + b, unit=unit, bf=b, ix=ix, iy=iy, x=x, y=y, moments=m3)
-    def render(self, ccd, ra, dec, flux, gr=np.nan, rz=np.nan, gz=np.nan, bprp=np.nan, half=15, center=None, sky=0., bf=True):
+        qE, qN = self.star_offsets(x, y, J, sed[0], dE, dN, ix, iy, half)
+        return dict(image=img + b, unit=unit, bf=b, ix=ix, iy=iy, x=x, y=y, moments=m3, qE=qE, qN=qN)
+    def render(self, ccd, ra, dec, flux, gr=np.nan, rz=np.nan, gz=np.nan, bprp=np.nan, half=15, center=None, sky=0., bf=True, pca_coefs=None):
         """Model star [nanomaggy] from its sky position, flux and colors.  flux multiplies the PSF of the file, which is
         defined on the sky (column flux_sky of the star table)."""
         p = self.locate(ccd, ra, dec)
-        r = self.render_at(ccd, p['x'], p['y'], p['xi'], p['eta'], p['J'], flux, self.sed(gr, rz, gz, bprp), half, center, sky, bf, p['xp'], p['yp'], p['xw'], p['yw'])
+        r = self.render_at(ccd, p['x'], p['y'], p['xi'], p['eta'], p['J'], flux, self.sed(gr, rz, gz, bprp), half, center, sky, bf, p['xp'], p['yp'], p['xw'], p['yw'], pca_coefs=pca_coefs)
         r.update(xi=p['xi'], eta=p['eta'], J=p['J']); return r
