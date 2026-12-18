@@ -10,10 +10,10 @@ Rubin Observatory LSSTCam single-visit images (Data Preview 2 "visit_image").
 The pixels are read from the per-visit zip of the per-CCD FITS files (one stored
 member per CCD; byte offset and size from the image-calibration file of the
 visit), and everything else comes from our own calibration files in the run
-directory $LEGACYPIPE_FP_CALIB_DIR (= $FP_CALIB_DIR/lsstcam/<run>):
+directory $FORWARD_CALIB_DIR/lsstcam/<run> ($LEGACYPIPE_FORWARD_RUN=lsstcam=<run>):
 
   imcal/<night>/imcal-<visit>.fits    where the pixels are, the flux scale, electrons
-                                      per image unit, mask bits (legacypipe.fpcalib.ImCal)
+                                      per image unit, mask bits (legacypipe.forward.fpcalib.ImCal)
   psf/<night>/psf-<visit>.fits        focal-plane PSF model
   astrom/<night>/astrom-<visit>.fits  astrometry on top of the image-header WCS
 
@@ -85,7 +85,12 @@ class LsstCamImage(LegacySurveyImage):
         self.old_single_psffn = None
         self.old_single_skyfn = None
         cal = self.imcal()
-        root = os.environ.get('FP_DATA_DIR', '/dvs_ro/cfs/cdirs/m3592/data')
+        # the image paths of the imcal file are relative to the directory named
+        # by the environment variable in its IMGROOT keyword
+        rootvar = str(cal.h.get('IMGROOT', 'FORWARD_DATA_DIR')).strip()
+        root = os.environ.get(rootvar)
+        if not root:
+            raise RuntimeError('LSSTCam images: environment variable %s is not set' % rootvar)
         row = cal.row(self.ccdname)
         self.imgfn = os.path.join(root, str(row['IMGPATH']).strip())
         self.dqfn = self.imgfn
@@ -94,10 +99,10 @@ class LsstCamImage(LegacySurveyImage):
         self.print_imgpath = '/'.join(self.imgfn.split('/')[-3:]) + ' ' + self.ccdname
 
     def imcal(self):
-        from legacypipe.fpcalib import get_imcal
+        from legacypipe.forward.fpcalib import get_imcal
         cal = get_imcal(self.expnum)
         if cal is None:
-            raise RuntimeError('No image-calibration file (imcal) for LSSTCam visit %i in $LEGACYPIPE_FP_CALIB_DIR' % self.expnum)
+            raise RuntimeError('No image-calibration file (imcal) for LSSTCam visit %i in the run directories of $LEGACYPIPE_FORWARD_RUN' % self.expnum)
         return cal
 
     def __getstate__(self):
@@ -186,7 +191,7 @@ class LsstCamImage(LegacySurveyImage):
 
     def get_wcs(self, hdr=None):
         '''The TAN-SIP WCS of the image header (the FITS approximation of Rubin's WCS); our astrometry
-        (legacypipe.fpcalib.FpAstromCorr) is applied on top of it in get_tractor_wcs.'''
+        (legacypipe.forward.fpcalib.FpAstromCorr) is applied on top of it in get_tractor_wcs.'''
         from astrometry.util.util import Sip
         from astropy.io import fits
         from legacypipe.survey import create_temp
@@ -233,10 +238,10 @@ class LsstCamImage(LegacySurveyImage):
             psf.version = '0'
             psf.plver = ''
             return psf
-        from legacypipe.fpcalib import get_fp_psf
+        from legacypipe.forward.fpcalib import get_fp_psf
         psf = get_fp_psf(self.expnum, self.ccdname, normalizePsf=normalizePsf, w=self.width, h=self.height)
         if psf is None:
-            raise RuntimeError('No focal-plane PSF for LSSTCam visit %i %s in $LEGACYPIPE_FP_CALIB_DIR' % (self.expnum, self.ccdname))
+            raise RuntimeError('No focal-plane PSF for LSSTCam visit %i %s in the run directories of $LEGACYPIPE_FORWARD_RUN' % (self.expnum, self.ccdname))
         psf.version = 'fpcalib'
         psf.plver = ''
         psf.procdate = ''

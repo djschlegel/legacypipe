@@ -1,15 +1,28 @@
 '''
 Per-exposure PSF and astrometry calibrations from the focal-plane forward
-model (piff-psf project: fp_psf6.py writes them; legacypipe.fprender reads
+model (legacypipe.forward.fp_psf6 writes them; legacypipe.forward.fprender reads
 and renders them), for use in place of the PsfEx models and on top of the
 calibrated WCS.
 
-$LEGACYPIPE_FP_CALIB_DIR = calibration directory:
+Which calibrations are used is set by one of
 
-    psf/psf-<expnum>.fits        PSF model of the exposure
-    astrom/astrom-<expnum>.fits  astrometry of the exposure
-    static/, starlib/            shared files the astrometry files name
-                                 (static astrometric map, star library)
+    $LEGACYPIPE_FORWARD_RUN        camera=run pairs, e.g. "decam=dr11-v1" or
+                                   "decam=dr11-v1,lsstcam=dp2-v1": the run directories
+                                   $FORWARD_CALIB_DIR/<camera>/<run> (layout: fppaths.py)
+    $LEGACYPIPE_FORWARD_CALIB_DIR  one run directory given outright (test sets;
+                                   takes precedence)
+
+A run directory holds
+
+    psf/<night>/psf-<expnum>.fits        PSF model of the exposure
+    astrom/<night>/astrom-<expnum>.fits  astrometry of the exposure
+    imcal/<night>/imcal-<expnum>.fits    image calibration (ImCal below)
+
+(or the same files without the night directories), and the astrometry files
+name the shared files they need (static astrometric map, star library) by
+paths relative to $FORWARD_CALIB_DIR.  With neither variable set nothing here
+is used.  An exposure number is looked for in every listed run directory, so
+two cameras whose exposure numbers could coincide must not be listed together.
 
 A CCD whose exposure has both files gets
 
@@ -23,7 +36,7 @@ A CCD whose exposure has both files gets
 
 By default the PSF also gives point sources the charge moved by the
 brighter-fatter effect at their flux (tractor PointSource hook chargeTerm;
-$LEGACYPIPE_FP_BF=0 turns it off): a stopgap, one source at a time on its
+$LEGACYPIPE_FORWARD_BF=0 turns it off): a stopgap, one source at a time on its
 own stamp.  The proper
 place for brighter-fatter is the detector model applied to the total charge
 of all sources and sky, in the forward model to raw pixels.
@@ -40,7 +53,7 @@ import math
 import numpy as np
 
 import logging
-logger = logging.getLogger('legacypipe.fpcalib')
+logger = logging.getLogger('legacypipe.forward.fpcalib')
 def info(*args):
     from legacypipe.utils import log_info
     log_info(logger, args)
@@ -48,15 +61,46 @@ def debug(*args):
     from legacypipe.utils import log_debug
     log_debug(logger, args)
 
-ENV = 'LEGACYPIPE_FP_CALIB_DIR'
+ENV = 'LEGACYPIPE_FORWARD_CALIB_DIR'
+RUN_ENV = 'LEGACYPIPE_FORWARD_RUN'
+def run_dirs():
+    '''Run directories searched for the files of an exposure (see the module
+    docstring); empty when the focal-plane calibrations are not enabled.'''
+    d = os.environ.get(ENV)
+    if d:
+        return [d]
+    runs = [r.strip() for r in os.environ.get(RUN_ENV, '').split(',') if r.strip()]
+    if not runs:
+        return []
+    root = os.environ.get('FORWARD_CALIB_DIR')
+    if not root:
+        raise RuntimeError('$%s is set but $FORWARD_CALIB_DIR is not' % RUN_ENV)
+    out = []
+    for r in runs:
+        cam, eq, run = r.partition('=')
+        if not eq or not cam.strip() or not run.strip():
+            raise RuntimeError('$%s: expected camera=run[,camera=run], got "%s"' % (RUN_ENV, r))
+        out.append(os.path.join(root, cam.strip(), run.strip()))
+    return out
+def _find_in_runs(kind, expnum):
+    '''(run directory, file) of one kind of file of an exposure, or (None, None).'''
+    import glob
+    for d in run_dirs():
+        p = os.path.join(d, kind, '%s-%i.fits' % (kind, expnum))
+        if os.path.exists(p):
+            return d, p
+        g = sorted(glob.glob(os.path.join(d, kind, '[0-9]*', '%s-%i.fits' % (kind, expnum))))
+        if g:
+            return d, g[0]
+    return None, None
 # Use the PSF of each source's own color for point sources (else the PSF of
 # the reference color for every source).  Needs the tractor hook.
-COLOR_PSF_ENV = 'LEGACYPIPE_FP_COLOR_PSF'
+COLOR_PSF_ENV = 'LEGACYPIPE_FORWARD_COLOR_PSF'
 # Brighter-fatter term for point sources (stopgap; see above), with the fixed
-# amplitudes of the PSF file; on unless $LEGACYPIPE_FP_BF is 0, off, no or
+# amplitudes of the PSF file; on unless $LEGACYPIPE_FORWARD_BF is 0, off, no or
 # false; skipped when the brightest pixel of the source holds fewer than
 # BF_MIN_E electrons.
-BF_ENV = 'LEGACYPIPE_FP_BF'
+BF_ENV = 'LEGACYPIPE_FORWARD_BF'
 BF_MIN_E = 300.
 PSF_HALF = 31      # pixels: 63 x 63 PSF stamps, as the DR11 PsfEx models
 # The PSF stamps go to zero between these radii [arcsec], where the halo model
@@ -114,28 +158,27 @@ def bf_charge_term(model, unit, counts):
 
 def get_fp_calib(expnum):
     '''The fprender.Calib of an exposure, or None (not enabled, or no files).'''
-    d = os.environ.get(ENV)
-    if not d:
+    dirs = run_dirs()
+    if not dirs:
         return None
-    key = (d, int(expnum))
+    key = (tuple(dirs), int(expnum))
     if key not in _calibs:
-        def _find(kind):
-            # flat (psf/psf-<expnum>.fits) or by night (psf/<night>/psf-<expnum>.fits), as in $FP_CALIB_DIR/<camera>/<run>
-            p = os.path.join(d, kind, '%s-%i.fits' % (kind, expnum))
-            if os.path.exists(p):
-                return p
+        d, pf = _find_in_runs('psf', expnum)
+        af = None
+        if d is not None:
+            # the astrometry file of the same run directory
             import glob
-            g = sorted(glob.glob(os.path.join(d, kind, '[0-9]*', '%s-%i.fits' % (kind, expnum))))
-            return g[0] if g else p
-        pf = _find('psf')
-        af = _find('astrom')
-        if os.path.exists(pf) and os.path.exists(af):
-            from legacypipe import fprender
+            af = os.path.join(d, 'astrom', 'astrom-%i.fits' % expnum)
+            if not os.path.exists(af):
+                g = sorted(glob.glob(os.path.join(d, 'astrom', '[0-9]*', 'astrom-%i.fits' % expnum)))
+                af = g[0] if g else None
+        if pf is not None and af is not None:
+            from legacypipe.forward import fprender
             _calibs[key] = fprender.Calib(pf, af, calib_dir=d)
             debug('Read focal-plane calibrations for expnum', expnum, 'from', d)
         else:
             _calibs[key] = None
-            debug('No focal-plane calibrations for expnum', expnum, 'in', d)
+            debug('No focal-plane calibrations for expnum', expnum, 'in', dirs)
     return _calibs[key]
 
 def have_fp_calib(expnum, ccdname):
@@ -217,7 +260,7 @@ class FpAstromCorr(object):
             xs = self.f0 + np.arange(fx) * b
             ys = self.f0 + np.arange(fy) * b
             XX, YY = np.meshgrid(xs, ys)
-            from legacypipe.fprender import _grid_interp
+            from legacypipe.forward.fprender import _grid_interp
             cs = _grid_interp(np.array([dxs, dys]), XX, YY, self.cstep, self.c0)
             self.tot = np.array([cal.statamp * M[..., 0] + cs[0], cal.statamp * M[..., 1] + cs[1]], np.float32)
         else:
@@ -503,14 +546,12 @@ class ImCal(object):
         return Wy.dot(P).dot(Wx.T)
 
 def get_imcal(expnum):
-    '''The ImCal of an exposure from $LEGACYPIPE_FP_CALIB_DIR (imcal/imcal-<expnum>.fits or imcal/<night>/...), or None.'''
-    d = os.environ.get(ENV)
-    if not d:
+    '''The ImCal of an exposure (imcal/<night>/imcal-<expnum>.fits of a run directory, see run_dirs), or None.'''
+    dirs = run_dirs()
+    if not dirs:
         return None
-    key = (d, int(expnum))
+    key = (tuple(dirs), int(expnum))
     if key not in _imcals:
-        import glob
-        p = os.path.join(d, 'imcal', 'imcal-%i.fits' % expnum)
-        g = [p] if os.path.exists(p) else sorted(glob.glob(os.path.join(d, 'imcal', '[0-9]*', 'imcal-%i.fits' % expnum)))
-        _imcals[key] = ImCal(g[0]) if g else None
+        d, p = _find_in_runs('imcal', expnum)
+        _imcals[key] = ImCal(p) if p else None
     return _imcals[key]

@@ -142,10 +142,10 @@ class Calib(object):
             self.bprp_zp = float(ah['BPRP_ZP']) if 'BPRP_ZP' in ah else BPRP_ZP
         import os
         def _resolve(path):
-            # a path stored in the astrometry file: absolute, or relative to the calibration root ($FP_CALIB_DIR, or the
+            # a path stored in the astrometry file: absolute, or relative to the calibration root ($FORWARD_CALIB_DIR, or the
             # root that holds the astrometry file itself: ROOT/<camera>/<run>/astrom/<night>/astrom-<expnum>.fits)
             if not path or path == 'none' or os.path.isabs(path): return path
-            roots = [os.environ.get('FP_CALIB_DIR')]; r = os.path.abspath(astrom_fn) if astrom_fn else None
+            roots = [os.environ.get('FORWARD_CALIB_DIR')]; r = os.path.abspath(astrom_fn) if astrom_fn else None
             for _ in range(5): r = os.path.dirname(r) if r else None
             for rt in roots + [r]:
                 if rt and os.path.exists(os.path.join(rt, path)): return os.path.join(rt, path)

@@ -1282,8 +1282,8 @@ class LegacySurveyImage(object):
                         primhdr=None, imghdr=None):
         from legacypipe.survey import LegacySurveyWcs
         from legacypipe.astrom_corr import get_ccd_astrom_corr
-        from legacypipe.fpcalib import get_fp_astrom_corr
-        # focal-plane calibrations ($LEGACYPIPE_FP_CALIB_DIR) if this exposure
+        from legacypipe.forward.fpcalib import get_fp_astrom_corr
+        # focal-plane calibrations ($LEGACYPIPE_FORWARD_RUN) if this exposure
         # has them, else the astrom_corr maps ($LEGACYPIPE_ASTROM_CORR_DIR)
         corr = get_fp_astrom_corr(self.expnum, self.ccdname)
         if corr is None:
@@ -1468,10 +1468,10 @@ class LegacySurveyImage(object):
         psf.fwhm = Ti.psf_fwhm
         psf.header = header
 
-        # PSF model from the focal-plane calibrations ($LEGACYPIPE_FP_CALIB_DIR),
+        # PSF model from the focal-plane calibrations ($LEGACYPIPE_FORWARD_RUN),
         # if this exposure has them, in place of the PsfEx model.  (The PsfEx
         # file is still read: its Moffat fit serves the bright-star halos.)
-        from legacypipe.fpcalib import get_fp_psf
+        from legacypipe.forward.fpcalib import get_fp_psf
         fp = get_fp_psf(self.expnum, self.ccdname, normalizePsf=normalizePsf)
         if fp is not None:
             for k in ['plver', 'procdate', 'plprocid', 'datasum', 'header']:
