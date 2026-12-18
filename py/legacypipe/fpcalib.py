@@ -447,3 +447,70 @@ def get_fp_psf(expnum, ccdname, normalizePsf=False, w=2046, h=4094):
     psf = cls(None, psfex=model)
     info('Focal-plane PSF model for expnum %i %s: FWHM %.2f arcsec' % (expnum, ccdname.strip(), fw))
     return psf
+
+# ---------------------------------------------------------------------------
+# Image-calibration file (imcal): where the pixels of each CCD are, flux scale, electrons per image unit, sky, mask bits
+
+_imcals = {}
+
+class ImCal(object):
+    '''
+    imcal-<expnum>.fits of one exposure (HDUs by name: CCDS, AMPS, FLUXMAP, ELECMAP, SKYMAP, MASKBITS, PROCESSING, FILES).
+    Maps are cubes (CCD, y, x), plane i for row i of CCDS, with BINNING = B pixels: bin j of an axis of n pixels is
+    centered on pixel min(B j + (B-1)/2, n-1); bilinear between bin centers, constant beyond the outer ones.
+    '''
+    def __init__(self, fn):
+        import fitsio
+        F = fitsio.FITS(fn)
+        self.fn = fn
+        self.h = F[0].read_header()
+        self.ccds = F['CCDS'].read()
+        self.ic = dict((str(n).strip(), i) for i, n in enumerate(self.ccds['CCDNAME']))
+        self.maps = {}
+        for k in ['FLUXMAP', 'ELECMAP', 'SKYMAP']:
+            self.maps[k] = (F[k].read(), int(F[k].read_header()['BINNING']))
+        self.maskbits = F['MASKBITS'].read()
+
+    def row(self, ccdname):
+        return self.ccds[self.ic[ccdname.strip()]]
+
+    def reject_bits(self):
+        return [(int(r['BIT']), str(r['NAME']).strip()) for r in self.maskbits if r['REJECT']]
+
+    @staticmethod
+    def _weights(n, b, p0, npix, nb):
+        '''(npix, nb) bilinear weights of the bins of one axis for pixels p0 .. p0 + npix - 1.'''
+        c = np.minimum(b * np.arange(int(np.ceil(n / float(b)))) + (b - 1) / 2., n - 1.)
+        p = np.arange(p0, p0 + npix, dtype=float)
+        W = np.zeros((npix, nb))
+        if len(c) == 1:
+            W[:, 0] = 1.
+            return W
+        j = np.clip(np.searchsorted(c, p) - 1, 0, len(c) - 2)
+        t = np.clip((p - c[j]) / (c[j + 1] - c[j]), 0., 1.)
+        W[np.arange(npix), j] = 1. - t
+        W[np.arange(npix), j + 1] += t
+        return W
+
+    def map_on_grid(self, name, ccdname, x0, w, y0, h):
+        '''The map on the pixels x0 .. x0 + w - 1, y0 .. y0 + h - 1 of a CCD: (h, w) array.'''
+        M, b = self.maps[name]
+        i = self.ic[ccdname.strip()]
+        r = self.ccds[i]
+        P = M[i].astype(float)
+        Wy = self._weights(int(r['NY']), b, y0, h, P.shape[0])
+        Wx = self._weights(int(r['NX']), b, x0, w, P.shape[1])
+        return Wy.dot(P).dot(Wx.T)
+
+def get_imcal(expnum):
+    '''The ImCal of an exposure from $LEGACYPIPE_FP_CALIB_DIR (imcal/imcal-<expnum>.fits or imcal/<night>/...), or None.'''
+    d = os.environ.get(ENV)
+    if not d:
+        return None
+    key = (d, int(expnum))
+    if key not in _imcals:
+        import glob
+        p = os.path.join(d, 'imcal', 'imcal-%i.fits' % expnum)
+        g = [p] if os.path.exists(p) else sorted(glob.glob(os.path.join(d, 'imcal', '[0-9]*', 'imcal-%i.fits' % expnum)))
+        _imcals[key] = ImCal(g[0]) if g else None
+    return _imcals[key]

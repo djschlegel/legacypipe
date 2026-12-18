@@ -1044,6 +1044,7 @@ class LegacySurveyData(object):
         from legacypipe.panstarrs import PanStarrsImage
         from legacypipe.wiro   import WiroImage
         from legacypipe.suprime import SuprimeImage
+        from legacypipe.lsstcam import LsstCamImage
         from collections import OrderedDict
         from legacypipe.bits import MASKBITS, MASKBITS_DESCRIPTIONS
 
@@ -1098,6 +1099,7 @@ class LegacySurveyData(object):
             'panstarrs' : PanStarrsImage,
             'wiro'   : WiroImage,
             'suprimecam': SuprimeImage,
+            'lsstcam': LsstCamImage,
             }
 
         self.allbands = allbands
