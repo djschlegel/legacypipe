@@ -2,7 +2,8 @@
 $FORWARD_CALIB_DIR/<camera>/<run>/astrom/<night>/astrom-<expnum>.fits.  Each file holds what turns the static model of the
 filter (distortion-<band>.fits) into the positions of that exposure: the sky position of the focal-plane origin, the 2x2
 matrix, the offset, the polynomial of the exposure, and every value the solution used (time, pressure, temperature), so that
-nothing has to be read from an image header.  Files that exist are not replaced.
+nothing has to be read from an image header.  Files of this format (ASTROMV = 2) are replaced; files of an older format
+are kept.
 usage: python -m legacypipe.forward.fp_distort_export FIT.fits STARDIR RUN [STATIC.fits]"""
 import sys, os, hashlib, numpy as np
 from astropy.io import fits
@@ -15,23 +16,28 @@ def main():
     static = '%s/static/distortion/distortion-%s.fits' % (cam, band); root = os.environ['FORWARD_CALIB_DIR']; sp = sys.argv[4] if len(sys.argv) > 4 else os.path.join(root, static)
     md5 = hashlib.md5(open(sp, 'rb').read()).hexdigest() if os.path.exists(sp) else ''
     st = F['INTERVALS'].data['NIGHT_END'][:-1] if 'INTERVALS' in F else np.zeros(0, int); mjd = np.asarray(X['MJD'], float); nmj = np.floor(mjd - 0.7).astype(int)
-    night = Time(mjd - 0.5, format='mjd').strftime('%Y%m%d'); nw = ns = nk = 0
+    night = Time(mjd - 0.5, format='mjd').strftime('%Y%m%d'); nw = ns = nk = 0; cn = X.columns.names
+    Pe = X['PRESSURE'] if 'PRESSURE' in cn else np.full(len(X), h['PRESSURE']); Te = X['TEMPER'] if 'TEMPER' in cn else np.full(len(X), h['TEMPER']); ms = X['MEASURED'] if 'MEASURED' in cn else np.zeros(len(X), bool)
     for i in range(len(X)):
         if X['NSTAR'][i] <= 0 or not np.isfinite(X['RA_CEN'][i]): ns += 1; continue
         d = '%s/%s/%s/astrom/%s' % (root, cam, run, night[i]); out = '%s/astrom-%d.fits' % (d, X[key][i])
-        if os.path.exists(out): nk += 1; continue
+        if os.path.exists(out):
+            try: old = fits.getheader(out).get('ASTROMV', 0)
+            except Exception: old = 2
+            if old != 2: nk += 1; continue
         os.makedirs(d, exist_ok=True); p = fits.Header(); A = X['A'][i]
         for k, v, c in (('ASTROMV', 2, 'format: our own solution on the static model'), ('CAMERA', cam, ''), (key, int(X[key][i]), ''), ('BAND', band, ''), ('NIGHT', night[i], 'evening date of the night'),
-                        ('NIGHTMJD', int(nmj[i]), 'floor(MJD - 0.7): row key of NIGHTS in the static file'), ('INTERVAL', int(np.searchsorted(st, nmj[i], side='right')), 'row of INTERVALS in the static file'),
+                        ('NIGHTMJD', int(nmj[i]), 'floor(MJD - 0.7): key of NIGHTS (static file)'), ('INTERVAL', int(np.searchsorted(st, nmj[i], side='right')), 'row of INTERVALS in the static file'),
                         ('MJD', float(mjd[i]), '[d] mid-exposure (%s)' % ('TAI' if cam == 'lsstcam' else 'UTC')), ('EXPTIME', float(E['exptime'][i]), '[s]'), ('AIRMASS', float(E['airmass'][i]), ''),
                         ('RA_CEN', float(X['RA_CEN'][i]), '[deg] ICRS position of the focal-plane origin'), ('DEC_CEN', float(X['DEC_CEN'][i]), '[deg]'),
                         ('AZ0', float(X['AZ0'][i]), '[rad] tangent point, apparent azimuth'), ('ALT0', float(X['ALT0'][i]), '[rad] tangent point, refracted altitude'),
                         ('A11', float(A[0]), 'matrix A: focal plane to tangent plane'), ('A12', float(A[1]), ''), ('A21', float(A[2]), ''), ('A22', float(A[3]), ''),
                         ('B1', float(X['B'][i, 0]), '[arcsec] offset left after the fit'), ('B2', float(X['B'][i, 1]), '[arcsec]'), ('EXPDEG', h.get('EXPDEG', 0), 'degree of the polynomial EXPOLY'),
-                        ('RFIELD', h.get('RFIELD', 1.), '[arcsec] EXPOLY: terms (fx/RFIELD)^I (fy/RFIELD)^J'), ('LAMBDA', h['LAMBDA'], '[um] wavelength of the refraction'),
-                        ('PRESSURE', h['PRESSURE'], '[hPa] used for the refraction'), ('TEMPER', h['TEMPER'], '[C] used for the refraction'), ('PTSOURCE', h.get('PTSOURCE', 'nominal'), 'where PRESSURE and TEMPER come from'),
+                        ('RFIELD', h.get('RFIELD', 1.), '[arcsec] EXPOLY: (fx/RFIELD)^I (fy/RFIELD)^J'), ('LAMBDA', h['LAMBDA'], '[um] wavelength of the refraction'),
+                        ('PRESSURE', float(Pe[i]), '[hPa] used for the refraction'), ('TEMPER', float(Te[i]), '[C] used for the refraction'), ('PTSOURCE', 'header' if ms[i] else 'nominal', 'header: measured; nominal: assumed'),
+                        ('PRESS0', h['PRESSURE'], '[hPa] reference of the color refraction'), ('TEMPER0', h['TEMPER'], '[C] reference of the color refraction'),
                         ('NSTAR', int(X['NSTAR'][i]), 'Gaia stars in the solution'), ('RMS', float(X['RMS'][i]), '[mas] rms residual per star'), ('USED', bool(X['USED'][i]), 'exposure kept in the static fit'),
-                        ('STATIC', static, 'static model, under FORWARD_CALIB_DIR'), ('STATMD5', md5, 'md5 of that file'), ('CENTROID', 'catalog', 'star positions: pipeline catalog centroids'),
+                        ('STATIC', static, 'in FORWARD_CALIB_DIR'), ('STATMD5', md5, 'md5 of that file'), ('CENTROID', 'catalog', 'star positions: pipeline catalog centroids'),
                         ('PIXZERO', 0, 'pixel (0, 0) is the center of the first pixel')):
             p[k] = (v, c)
         hd = [fits.PrimaryHDU(header=p)]
@@ -41,6 +47,6 @@ def main():
                                                  fits.Column('NSTAR', 'J', array=CE[i, :, 2].astype(int))], name='CCDS'))
         fits.HDUList(hd).writeto(out + '.part', overwrite=True); os.rename(out + '.part', out); os.chmod(out, 0o640); nw += 1
         if nw % 2000 == 0: print(band, nw, flush=True)
-    print('%s %s: wrote %d files, kept %d existing files, skipped %d exposures without a solution' % (cam, band, nw, nk, ns)); print('EXPORTDONE')
+    print('%s %s: wrote %d files, kept %d files of an older format, skipped %d exposures without a solution' % (cam, band, nw, nk, ns)); print('EXPORTDONE')
 
 if __name__ == '__main__': main()

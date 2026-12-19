@@ -4,7 +4,7 @@
                                                                MAP: what G misses, binned per CCD (HDU MAP), bilinear
 This is the structure of the FITS TPV convention: one set of PV coefficients for every CCD of a filter (columns PV1, PV2 of
 FUNCTION, for coordinates in degrees), a CRPIX and CD matrix per CCD.  The per-interval and per-night terms of each CCD and
-the color terms are copied from the fit.  usage: python -m legacypipe.forward.fp_distort_tpv FIT.fits OUT.fits [DEGREE]"""
+the color terms (HDU COLOR) are copied from the fit.  usage: python -m legacypipe.forward.fp_distort_tpv FIT.fits OUT.fits [DEGREE]"""
 import sys, os, numpy as np
 from astropy.io import fits
 TPV = [(0, 0), (1, 0), (0, 1), None, (2, 0), (1, 1), (0, 2), (3, 0), (2, 1), (1, 2), (0, 3), None, (4, 0), (3, 1), (2, 2), (1, 3), (0, 4), (5, 0), (4, 1), (3, 2), (2, 3), (1, 4), (0, 5), None,
@@ -52,7 +52,7 @@ def main():
         print('   TPV header of %s read with astropy against q + G(q): rms %.4f mas, max %.4f mas' % (T['CCDNAME'][c].strip(), rms(d), np.abs(d).max()), flush=True)
     except Exception as ex: print('   TPV check not run:', repr(ex)[:120])
     ho = fits.Header()
-    for k in ('CAMERA', 'BAND', 'XC', 'XS', 'YC', 'YS', 'SCALE', 'KDCR', 'KLAT1', 'KLAT3', 'COLREF', 'LAMBDA', 'PRESSURE', 'TEMPER', 'NEXP', 'NSTAR', 'GMAX', 'EXPDEG', 'RFIELD', 'RMSX', 'RMSY', 'ORIGINX', 'ORIGINY', 'ORIGCCD', 'ORIGPX', 'ORIGPY', 'PTSOURCE'):
+    for k in ('CAMERA', 'BAND', 'XC', 'XS', 'YC', 'YS', 'SCALE', 'STRETCH1', 'STRETCH2', 'STRETCH3', 'KDCR', 'KTAN3', 'KLAT1', 'KLAT3', 'COLREF', 'LAMBDA', 'PRESSURE', 'TEMPER', 'NWEATHER', 'NEXP', 'NSTAR', 'GMAX', 'EXPDEG', 'RFIELD', 'RMSX', 'RMSY', 'ORIGINX', 'ORIGINY', 'ORIGCCD', 'ORIGPX', 'ORIGPY', 'PTSOURCE'):
         if k in h: ho[k] = (h[k], h.comments[k])
     ho['FDEGREE'] = (n, 'degree of the distortion function G'); ho['RSCALE'] = (RS, '[arcsec] G: terms (qx/RSCALE)^I (qy/RSCALE)^J'); ho['BINNING'] = (nb, '[pixel] bins of MAP')
     ho['PIXZERO'] = (0, 'pixel coordinates count from 0 (tractor convention)'); ho['SOURCE'] = os.path.basename(fn)
@@ -67,7 +67,7 @@ def main():
           fits.ImageHDU(MAP.reshape(nc, nby, nbx, 2).transpose(0, 3, 1, 2).astype('f4'), name='MAP'), fits.ImageHDU(RN, name='MAPN')]
     hd[2].header['COMMENT'] = 'TPV coefficients PV1_K, PV2_K for coordinates in degrees (same for every CCD)'; hd[3].header['COMMENT'] = 'CD: CD1_1, CD1_2, CD2_1, CD2_2; CRPIX counted from 0 (add 1 for a FITS header)'
     hd[4].header['BUNIT'] = 'mas'; hd[4].header['COMMENT'] = '(CCD, axis, ybin, xbin): added to q + G(q); zero where MAPN < 20'
-    for nm in ('INTERVALS', 'CCDINTERVAL', 'NIGHTS', 'CCDNIGHT'):
+    for nm in ('INTERVALS', 'CCDINTERVAL', 'NIGHTS', 'CCDNIGHT', 'COLOR'):
         if nm in F: hd.append(F[nm].copy())
     fits.HDUList(hd).writeto(out, overwrite=True); os.chmod(out, 0o640); print('   wrote', os.path.basename(out))
 

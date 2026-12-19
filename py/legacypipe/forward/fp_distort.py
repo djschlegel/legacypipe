@@ -13,8 +13,12 @@ Model, per star i on CCD c of exposure e:    t_i = A_e [ f_i + H_e(f_i) ] + b_e,
         distortion changes from exposure to exposure with the state of the optics (LSSTCam: 30 to 40 mas, mostly degree 2;
         DECam: about 10 mas).  Fitted to the mean residuals in cells of 1024 pixels; its mean over the exposures is zero,
         so the mean distortion stays in P_c.
-  C_i   color terms, linear in (BP-RP minus its median): refraction along the zenith direction, KDCR tan z, and lateral
-        color along the focal-plane radius, (KLAT1 + KLAT3 rho^2) rho, rho in degrees.
+  C_i   color terms, functions of c = BP-RP minus its median, each a table at knots of c (--cstep; linear interpolation;
+        zero at c = 0; stars outside --crange are not used): refraction along the zenith direction,
+        D(c) tan z (1 + KTAN3 tan^2 z) (P/P0) (T0/T), and lateral color along the focal-plane radius,
+        (L1(c) + L3(c) rho^2) rho, rho in degrees.  P, T: pressure and temperature [K] of the exposure; P0, T0: the
+        nominal values of the star list.  KTAN3 (one number per filter): the catalog centroids follow the refraction
+        less than linearly in tan z.
   d_(c,night)   offset of each CCD in each night (--night 1, the default), for nights with --nightmin stars or more on the
         CCD: detector positions move in steps and drift over the years.  Per night the offsets carry no affine function of
         the CCD position (that belongs to A_e, b_e), and per CCD their star-weighted mean over the nights is zero.
@@ -22,8 +26,12 @@ Model, per star i on CCD c of exposure e:    t_i = A_e [ f_i + H_e(f_i) ] + b_e,
         (u, v) per CCD in each interval between steps: position, rotation and scale of a CCD change at a step.  Per
         interval these carry no common linear term and no affine trend of the offsets across the CCDs; per CCD their
         star-weighted mean over the intervals is zero.
-Gauge: the mean over CCDs of the Jacobian of P_c at the CCD centers is a scalar times the identity (focal-plane axes along
-the pixel axes).  The focal-plane origin is the same for every filter of a camera: a fixed pixel position on one CCD,
+Weather: the star lists hold the refracted altitude for the nominal pressure and temperature of meta.json.  If STARDIR
+holds weather.ecsv (fp_distort_weather.py), that refraction is replaced, star by star, by the refraction at the measured
+pressure and temperature of the exposure (--weather 0: keep the nominal).  The values used are columns of EXPOSURES.
+Gauge: the mean over CCDs of the Jacobian of P_c at the CCD centers is a scalar times STRETCH, a symmetric matrix of
+unit determinant chosen so that the median over the exposures of (A_e^T A_e)^(1/2) is a scalar times the identity: a
+stretch common to all exposures belongs to the camera (--stretch 0: STRETCH = identity).  The focal-plane origin is the same for every filter of a camera: a fixed pixel position on one CCD,
 carried to the focal plane by the affine map of that CCD (DECam: pixel (-358, 2022) of N4, the mean of the fitted centers
 of the cubic distortion term in five filters; --origin CCD,x,y).  The tangent point of an exposure is the sky position
 of that origin (RA_CEN, DEC_CEN in the output).
@@ -87,6 +95,10 @@ def basis(u, v, deg):
     for k in range(deg): pu.append(pu[-1] * u); pv.append(pv[-1] * v)
     return np.stack([pu[i] * pv[j] for i, j in terms(deg)], 1)
 
+def sqrtm_sym(S):
+    """Square root of symmetric positive 2x2 matrices, shape (n, 2, 2)."""
+    ev, V = np.linalg.eigh(S); return np.einsum('eik,ek,ejk->eij', V, np.sqrt(np.abs(ev)), V)
+
 def mad(a): return 1.4826 * np.median(np.abs(a - np.median(a))) if len(a) else np.nan
 
 def main():
@@ -94,6 +106,7 @@ def main():
     ap.add_argument('--deg', type=int, default=7); ap.add_argument('--iters', type=int, default=8); ap.add_argument('--half', type=int, default=-1)
     ap.add_argument('--gmax', type=float, default=19.); ap.add_argument('--bin', type=int, default=64); ap.add_argument('--maxexp', type=int, default=0); ap.add_argument('--threads', type=int, default=1)
     ap.add_argument('--mjd', default=''); ap.add_argument('--origin', default=''); ap.add_argument('--steps', default=''); ap.add_argument('--expdeg', type=int, default=4); ap.add_argument('--night', type=int, default=1); ap.add_argument('--nightmin', type=int, default=200)
+    ap.add_argument('--weather', type=int, default=1); ap.add_argument('--stretch', type=int, default=1); ap.add_argument('--crange', default='-1.0,2.4'); ap.add_argument('--cstep', type=float, default=0.2); ap.add_argument('--ktan3', type=int, default=1)
     a = ap.parse_args(); t0 = time.time(); D = a.stardir
     from astropy.table import Table
     from astropy.io import fits
@@ -107,6 +120,18 @@ def main():
     az = np.asarray(L('az'))[idx]; alt = np.asarray(L('alt'))[idx]; col = np.asarray(L('col'))[idx].astype(float); col -= np.median(col)
     cp = os.path.exists(D + '/dxr.npy'); n = len(e); ne = len(E); nc = len(M['ccdnames']); deg = a.deg; nt = len(terms(deg))
     cs = np.searchsorted(c, np.arange(nc + 1)); u = (x - M['xc']) / M['xs']; v = (y - M['yc']) / M['ys']
+    Pn, Tn = float(M['pressure']), float(M['temperature']); Pe = np.full(ne, Pn); Te = np.full(ne, Tn); wsrc = np.zeros(ne, bool); Tm = np.full(ne, np.nan)
+    if os.path.exists(D + '/weather.ecsv'):                               # measured pressure and temperature of each exposure
+        Wt = Table.read(D + '/weather.ecsv'); assert (np.asarray(Wt[M['expkey']]) == np.asarray(E[M['expkey']])).all()
+        p_ = np.asarray(Wt['pressure'], dtype=float); t_ = np.asarray(Wt['temperature'], dtype=float); ms_ = np.asarray(Wt['measured'], dtype=bool) & np.isfinite(t_); Tm[ms_] = t_[ms_]
+        if a.weather:                                                     # the refraction of the star list (nominal) is replaced by that of the exposure
+            wsrc = ms_; Te[wsrc] = t_[wsrc]; Pe[wsrc & np.isfinite(p_)] = p_[wsrc & np.isfinite(p_)]; n1_ = n1_air(M['lam'], Pn, Tn); be_ = 0.001254 * (Tn + 273.15) / 273.15
+            for s0 in range(0, n, 20000000):                              # take out the nominal refraction (formula in the observed zenith distance), put in the measured one
+                sl = slice(s0, min(s0 + 20000000, n)); tz_ = 1. / np.tan(alt[sl]); at_ = alt[sl] - (n1_ * (1. - be_) * tz_ - n1_ * (be_ - 0.5 * n1_) * tz_ ** 3)
+                alt[sl] = at_ + refraction(0.5 * np.pi - at_, M['lam'], Pe[e[sl]], Te[e[sl]])
+            del tz_, at_
+            print('weather: %d of %d exposures with measured temperature (pressure where measured); their refraction relative to nominal: rms %.2f%%' % (wsrc.sum(), ne, 100 * np.std(Pe[wsrc] / Pn * (Tn + 273.15) / (Te[wsrc] + 273.15) - 1.) if wsrc.any() else 0.), flush=True)
+    se = ((Pe / Pn) * (Tn + 273.15) / (Te + 273.15))[e]                    # refraction of the exposure relative to nominal, per star
     print('%s %s: %d stars, %d exposures, %d CCDs, degree %d (%d terms per axis), half %d' % (M['camera'], M['band'], n, ne, nc, deg, nt, a.half), flush=True)
     S = lambda w_, q=None: np.bincount(e, weights=w_ if q is None else w_ * q, minlength=ne)
     # tangent point per exposure: mean direction of its stars
@@ -121,7 +146,10 @@ def main():
         if len(m) < 30: continue
         B = basis(u[m], v[m], deg)[:, t2]; P[ci][:, t2] = np.linalg.lstsq(B, np.stack([xi[m], eta[m]], 1), rcond=None)[0].T; have[ci] = True
     print('start from exposure %s (%d stars, %d CCDs)' % (E[M['expkey']][er], cnt[er].sum(), have.sum()), flush=True)
-    w = np.ones(n); px = np.zeros(n); py = np.zeros(n); ctx = np.zeros(n); cty = np.zeros(n); kc = np.zeros(3); okc = have[c]
+    cr0, cr1 = [float(v_) for v_ in a.crange.split(',')]; kn0 = int(np.floor(cr0 / a.cstep + 1e-9)); knots = a.cstep * np.arange(kn0, int(np.ceil(cr1 / a.cstep - 1e-9)) + 1); nk = len(knots); k0 = -kn0      # knot k0: c = 0
+    okr = (col >= knots[0]) & (col <= knots[-1]); cj = np.clip(np.floor((col - knots[0]) / a.cstep).astype(np.int64), 0, nk - 2); cf = np.clip((col - knots[cj]) / a.cstep, 0., 1.)
+    CT = np.zeros((3, nk)); gam = 0.; STR = np.eye(2); cstride = max(1, n // 20000000); csub = (np.arange(n) % cstride).astype(np.int8)        # tables D, L1, L3 at the knots; KTAN3; camera stretch
+    w = okr.astype(float); px = np.zeros(n); py = np.zeros(n); ctx = np.zeros(n); cty = np.zeros(n); kc = np.zeros(3); okc = have[c]
     nights, ni = np.unique(np.floor(np.asarray(E['mjd'], dtype=float) - 0.7).astype(int), return_inverse=True); nn = len(nights); kn = ni[e] * nc + c
     DN = np.zeros((nn, nc, 3)); dnx = np.zeros(n); dny = np.zeros(n)
     if a.steps:
@@ -165,7 +193,7 @@ def main():
         qx = Ai[e, 0, 0] * dx + Ai[e, 0, 1] * dy; qy = Ai[e, 1, 0] * dx + Ai[e, 1, 1] * dy; del dx, dy
         # exposures to use: enough stars and a scatter within 2.5 times the median
         rx, ry = skyres(A, b); wg = w * okc; r2 = S(wg, rx * rx + ry * ry) / np.maximum(S(wg), 1.); med = np.median(r2[oke])
-        use = oke & (r2 < 6.25 * med); ue = use[e]
+        use = oke & (r2 < 6.25 * med); ue = use[e] & okr
         def ccd_fit(ci):                                                  # static polynomial per CCD
             sl = slice(cs[ci], cs[ci + 1]); m = ue[sl]
             if m.sum() < 20 * nt: have[ci] = False; return
@@ -179,7 +207,10 @@ def main():
         # gauge
         k10 = terms(deg).index((1, 0)); k01 = terms(deg).index((0, 1)); k00 = terms(deg).index((0, 0))
         J = np.mean([[[P[ci, 0, k10] / M['xs'], P[ci, 0, k01] / M['ys']], [P[ci, 1, k10] / M['xs'], P[ci, 1, k01] / M['ys']]] for ci in np.flatnonzero(have)], 0)
-        sc = np.sqrt(abs(np.linalg.det(J))); G = sc * np.linalg.inv(J); P = np.einsum('ab,cbt->cat', G, P)
+        sc = np.sqrt(abs(np.linalg.det(J)))
+        if a.stretch and it >= 1:                                         # stretch common to the exposures: into the static model
+            Nb = np.median(sqrtm_sym(np.einsum('eji,ejk->eik', A[use], A[use])), 0); Nb = 0.5 * (Nb + Nb.T); STR = Nb @ STR / np.sqrt(np.linalg.det(Nb)); STR = 0.5 * (STR + STR.T); STR /= np.sqrt(np.linalg.det(STR))
+        G = sc * STR @ np.linalg.inv(J); P = np.einsum('ab,cbt->cat', G, P)
         if it == 0: o0 = P[have][:, :, k00].mean(0)
         elif it in (1, 2): o0, krad, RSc = radial_center(np.bincount(kcell[w > 0], minlength=NC)); dcen = dcen + o0      # origin fixed after two passes; the tangent points follow at it = 3
         else: o0 = np.zeros(2)
@@ -188,10 +219,29 @@ def main():
         # color terms from the focal-plane residuals
         Ai = np.linalg.inv(A); dx, dy = xi - b[e, 0], eta - b[e, 1]; qx = Ai[e, 0, 0] * dx + Ai[e, 0, 1] * dy; qy = Ai[e, 1, 0] * dx + Ai[e, 1, 1] * dy
         gd = (w > 0) & okc & use[e]; rho2 = (px * px + py * py) / 3600. ** 2
-        Dx = [col * tanz * Ai[e, 0, 1], col * px / 3600., col * rho2 * px / 3600.]; Dy = [col * tanz * Ai[e, 1, 1], col * py / 3600., col * rho2 * py / 3600.]
-        rx = (qx - px - dnx - hx)[gd]; ry = (qy - py - dny - hy)[gd]; NN = np.array([[np.sum(Dx[i][gd] * Dx[j][gd]) + np.sum(Dy[i][gd] * Dy[j][gd]) for j in range(3)] for i in range(3)])
-        kc = np.linalg.solve(NN, np.array([np.sum(Dx[i][gd] * rx) + np.sum(Dy[i][gd] * ry) for i in range(3)]))
-        ctx = kc[0] * Dx[0] + kc[1] * Dx[1] + kc[2] * Dx[2]; cty = kc[0] * Dy[0] + kc[1] * Dy[1] + kc[2] * Dy[2]; del Dx, Dy, dx, dy
+        # tables at the knots of c: D (refraction, along the zenith direction in the focal plane, times tan z and the weather), L1, L3 (lateral color); KTAN3 with D of the last pass
+        tzs = tanz * se; Fx = [tzs * Ai[e, 0, 1], px / 3600., rho2 * px / 3600.]; Fy = [tzs * Ai[e, 1, 1], py / 3600., rho2 * py / 3600.]; del tzs
+        tab = lambda i_: CT[i_][cj] * (1. - cf) + CT[i_][cj + 1] * cf; t3 = tanz ** 2 * tab(0)
+        gs = gd & (csub == it % cstride) if cstride > 1 else gd; jg = cj[gs]; hw = [1. - cf[gs], cf[gs]]; nu = 3 * nk + 1; NN = np.zeros((nu, nu)); RR = np.zeros(nu); bc = lambda wt: np.bincount(jg, weights=wt, minlength=nk - 1)
+        fxg = [f_[gs] for f_ in Fx]; fyg = [f_[gs] for f_ in Fy]; rxg = (qx - px - dnx - hx)[gs]; ryg = (qy - py - dny - hy)[gs]; gxg = t3[gs] * fxg[0]; gyg = t3[gs] * fyg[0]; ar = np.arange(nk - 1)
+        NN[-1, -1] = np.sum(gxg * gxg + gyg * gyg); RR[-1] = np.sum(gxg * rxg + gyg * ryg)
+        for i in range(3):
+            for a_ in (0, 1):
+                ia = i * nk + a_ + ar; RR[ia] += bc(hw[a_] * (fxg[i] * rxg + fyg[i] * ryg)); v_ = bc(hw[a_] * (fxg[i] * gxg + fyg[i] * gyg)); NN[ia, -1] += v_; NN[-1, ia] += v_
+                for i2 in range(i, 3):
+                    for b_ in (0, 1):
+                        if i2 == i and b_ < a_: continue
+                        ib = i2 * nk + b_ + ar; v_ = bc(hw[a_] * hw[b_] * (fxg[i] * fxg[i2] + fyg[i] * fyg[i2])); NN[ia, ib] += v_
+                        if not (i2 == i and b_ == a_): NN[ib, ia] += v_
+        D2 = np.diff(np.eye(nk), 2, axis=0); D2 = D2.T @ D2
+        for i in range(3):                                                # a weak second-difference prior carries the tables over knots without stars
+            dg_ = np.diag(NN)[i * nk:(i + 1) * nk]; NN[i * nk:(i + 1) * nk, i * nk:(i + 1) * nk] += 1e-2 * (dg_[dg_ > 0].min() if (dg_ > 0).any() else 1.) * D2
+        fr = np.ones(nu, bool)
+        if not a.ktan3 or NN[-1, -1] <= 0: fr[-1] = False
+        sol_ = np.zeros(nu); sol_[fr] = np.linalg.solve(NN[np.ix_(fr, fr)], RR[fr]); CT = sol_[:3 * nk].reshape(3, nk); CT = CT - CT[:, k0:k0 + 1]; gam = sol_[-1]       # zero at c = 0: the constants go to b_e, A_e and P_c at the next solves
+        kc = (CT[:, k0 + 1] - CT[:, k0 - 1]) / (2. * a.cstep)
+        ctx = tab(0) * (1. + gam * tanz ** 2) * Fx[0] + tab(1) * Fx[1] + tab(2) * Fx[2]; cty = tab(0) * (1. + gam * tanz ** 2) * Fy[0] + tab(1) * Fy[1] + tab(2) * Fy[2]
+        del Fx, Fy, dx, dy, fxg, fyg, rxg, ryg, gxg, gyg, hw, jg, gs, t3
         if a.night:                                                       # offset of each CCD in each night
             eax = np.zeros(n); eay = np.zeros(n)
             if nint:                                                      # affine per CCD in each interval between steps
@@ -233,10 +283,19 @@ def main():
         if it in (1, 3):                                                  # tangent point to the sky position of the focal-plane origin
             az0, alt0 = tangent_inv(b[:, 0], b[:, 1], az0, alt0); xi, eta = tangent(az, alt, az0[e], alt0[e])
         A, b, oke = solve_exp(w * okc); use &= oke; rx, ry = skyres(A, b); gd = (w > 0) & okc & use[e]
-        print('iter %d: %d exposures and %d CCDs used, %.1f%% of stars clipped, scatter %.2f / %.2f mas, scale %.5f arcsec/pixel, KDCR %.2f mas, KLAT1 %.2f KLAT3 %.2f mas/deg(^3), %.0f s'
-              % (it, use.sum(), have.sum(), 100 * (1 - gd.mean()), 1e3 * mad(rx[gd]), 1e3 * mad(ry[gd]), sc, 1e3 * kc[0], 1e3 * kc[1], 1e3 * kc[2], time.time() - t0), flush=True)
+        print('iter %d: %d exposures and %d CCDs used, %.1f%% of stars clipped, scatter %.2f / %.2f mas, scale %.5f arcsec/pixel, KDCR %.2f mas, KTAN3 %+.4f, KLAT1 %.2f KLAT3 %.2f mas/deg(^3), stretch y-x %+.2e, %.0f s'
+              % (it, use.sum(), have.sum(), 100 * (1 - gd.mean()), 1e3 * mad(rx[gd]), 1e3 * mad(ry[gd]), sc, 1e3 * kc[0], gam, 1e3 * kc[1], 1e3 * kc[2], STR[1, 1] - STR[0, 0], time.time() - t0), flush=True)
     # products
     gd = (w > 0) & okc & use[e]; Ai = np.linalg.inv(A); dx, dy = xi - b[e, 0], eta - b[e, 1]
+    mdl = (CT[0][cj] * (1. - cf) + CT[0][cj + 1] * cf) * (1. + gam * tanz ** 2) * tanz * se                 # color refraction toward the zenith [arcsec]
+    print('color refraction D at the knots %.1f..%.1f [mas at tan z = 1]: %s' % (knots[0], knots[-1], ' '.join('%.1f' % (1e3 * v_) for v_ in CT[0])), flush=True)
+    for nm_, q_, ed_ in (('tan z', tanz, (0., 0.4, 0.7, 1.0, 1.4, 9.)), ('measured temperature [C]', Tm[e], (-30., 6., 10., 14., 50.))):
+        o_ = []
+        for lo_, hi_ in zip(ed_[:-1], ed_[1:]):
+            m_ = gd & (q_ >= lo_) & (q_ < hi_)
+            if m_.sum() > 1000: o_.append('%g..%g: %+.2f%%' % (lo_, hi_, 100 * np.sum(ry[m_] * mdl[m_]) / max(np.sum(mdl[m_] ** 2), 1e-30)))
+        print('fraction of the color refraction left in the zenith residual, bins of %s: %s' % (nm_, ', '.join(o_)), flush=True)
+    del mdl
     fx = 1e3 * (Ai[e, 0, 0] * dx + Ai[e, 0, 1] * dy - px - ctx - dnx - hx); fy = 1e3 * (Ai[e, 1, 0] * dx + Ai[e, 1, 1] * dy - py - cty - dny - hy)     # focal-plane residual [mas]
     for lo, hi in ((0, 15), (15, 16), (16, 17), (17, 18), (18, 19), (19, 30)):
         m = gd & (g >= lo) & (g < hi)
@@ -267,7 +326,7 @@ def main():
     from astropy.utils import iers
     import astropy.units as au
     iers.conf.auto_download = False; iers.conf.iers_degraded_accuracy = 'ignore'
-    azc, altc = tangent_inv(b[:, 0], b[:, 1], az0, alt0); n1 = n1_air(M['lam'], M['pressure'], M['temperature']); be_ = 0.001254 * (M['temperature'] + 273.15) / 273.15
+    azc, altc = tangent_inv(b[:, 0], b[:, 1], az0, alt0); n1 = n1_air(M['lam'], Pe, Te); be_ = 0.001254 * (Te + 273.15) / 273.15
     tz_ = np.tan(0.5 * np.pi - altc); altt = altc - (n1 * (1. - be_) * tz_ - n1 * (be_ - 0.5 * n1) * tz_ ** 3)            # remove the refraction (formula in the observed zenith distance)
     vg_ = np.isfinite(azc) & np.isfinite(altt) & (np.abs(altt) < 1.57) & (nst > 0); racen = np.full(ne, np.nan); deccen = np.full(ne, np.nan)        # exposures with stars in this fit
     sc_ = SkyCoord(AltAz(az=azc[vg_] * au.rad, alt=altt[vg_] * au.rad, obstime=Time(np.asarray(E['mjd'], dtype=float)[vg_], format='mjd', scale='tai' if M['camera'] == 'lsstcam' else 'utc'),
@@ -281,24 +340,25 @@ def main():
         print('after removing the mean per CCD and exposure: pipeline %.2f / %.2f mas, ours %.2f / %.2f' % (mad(demean(cx)), mad(demean(cy)), mad(demean(fx)), mad(demean(fy))), flush=True)
     h = fits.Header(); h['CAMERA'] = M['camera']; h['BAND'] = M['band']; h['DEGREE'] = (deg, 'total degree of the polynomial per CCD')
     for k_, v_, c_ in (('XC', M['xc'], '[pixel] u = (x - XC) / XS'), ('XS', M['xs'], '[pixel]'), ('YC', M['yc'], '[pixel] v = (y - YC) / YS'), ('YS', M['ys'], '[pixel]'),
-                       ('SCALE', sc, '[arcsec/pixel] mean scale at the CCD centers'), ('KDCR', 1e3 * kc[0], '[mas per mag of BP-RP] times tan z, to zenith'),
-                       ('KLAT1', 1e3 * kc[1], '[mas/deg per mag of BP-RP] lateral color, radial'), ('KLAT3', 1e3 * kc[2], '[mas/deg^3 per mag of BP-RP]'),
+                       ('SCALE', sc, '[arcsec/pixel] mean scale at the CCD centers'), ('KDCR', 1e3 * kc[0], '[mas per mag of BP-RP] slope of COLOR.DCR at c = 0'), ('KTAN3', gam, 'color refraction times (1 + KTAN3 tan^2 z)'),
+                       ('KLAT1', 1e3 * kc[1], '[mas/deg per mag of BP-RP] slope of COLOR.LAT1 at c = 0'), ('KLAT3', 1e3 * kc[2], '[mas/deg^3 per mag of BP-RP] slope of COLOR.LAT3'),
                        ('COLREF', float(np.median(np.asarray(L('col'))[idx])), '[mag] BP-RP at which the color terms are zero'), ('LAMBDA', M['lam'], '[um] wavelength of the refraction'),
-                       ('PRESSURE', M['pressure'], '[hPa] assumed'), ('TEMPER', M['temperature'], '[C] assumed'), ('NEXP', int(use.sum()), 'exposures used'),
+                       ('PRESSURE', M['pressure'], '[hPa] nominal: star lists, reference of COLOR.DCR'), ('TEMPER', M['temperature'], '[C] nominal'), ('NWEATHER', int((wsrc & use).sum()), 'exposures used with measured weather'),
+                       ('STRETCH1', STR[0, 0], 'camera stretch in the mean Jacobian: xx'), ('STRETCH2', STR[0, 1], 'xy'), ('STRETCH3', STR[1, 1], 'yy'), ('NEXP', int(use.sum()), 'exposures used'),
                        ('NSTAR', int(gd.sum()), 'stars used'), ('GMAX', a.gmax, '[mag] faintest Gaia G used'), ('HALF', a.half, 'exposure half fitted (-1: all)'),
                        ('EXPDEG', a.expdeg, 'degree of the polynomial per exposure'), ('RFIELD', Rf, '[arcsec] H: terms (fx/RFIELD)^HU (fy/RFIELD)^HV'),
                        ('ORIGINX', float(dcen[0]), '[arcsec] origin minus mean CCD center'), ('ORIGINY', float(dcen[1]), '[arcsec]'), ('ORIGCCD', oname, 'the origin is pixel (ORIGPX, ORIGPY) of this CCD'),
-                       ('ORIGPX', opx, '[pixel] counted from 0, under the affine map of that CCD'), ('ORIGPY', opy, '[pixel]'), ('PTSOURCE', M.get('ptsource', 'nominal'), 'where PRESSURE and TEMPER come from'),
+                       ('ORIGPX', opx, '[pixel] counted from 0, under the affine map of that CCD'), ('ORIGPY', opy, '[pixel]'), ('PTSOURCE', 'header' if wsrc.any() else 'nominal', 'pressure, temperature per exposure: EXPOSURES'),
                        ('RMSX', mad(fx[gd]), '[mas] robust scatter per star, focal x'), ('RMSY', mad(fy[gd]), '[mas] robust scatter per star, focal y'), ('BINNING', nb, '[pixel] bins of RESMAP')):
         h[k_] = (v_, c_)
-    for s_ in __doc__.split('\n')[5:34]: h['COMMENT'] = s_[:72]
+    for s_ in __doc__.split('\n')[5:42]: h['COMMENT'] = s_[:72]
     h['COMMENT'] = 'POLY: focal x = sum_k COEFX[k] u^PU[k] v^PV[k], same for y [arcsec]'
     tm = terms(deg); pc = [fits.Column('CCDNAME', '12A', array=np.array(M['ccdnames'])), fits.Column('USED', 'L', array=have), fits.Column('NSTAR', 'J', array=np.diff(cs)),
           fits.Column('COEFX', '%dD' % nt, unit='arcsec', array=P[:, 0]), fits.Column('COEFY', '%dD' % nt, unit='arcsec', array=P[:, 1])]
     ec = [fits.Column(M['expkey'].upper(), 'K', array=np.asarray(E[M['expkey']])), fits.Column('USED', 'L', array=use), fits.Column('NSTAR', 'J', array=S((gd).astype(float)).astype(int)),
           fits.Column('A', '4D', array=A.reshape(ne, 4)), fits.Column('B', '2D', unit='arcsec', array=b), fits.Column('AZ0', 'D', unit='rad', array=az0), fits.Column('ALT0', 'D', unit='rad', array=alt0), fits.Column('RA_CEN', 'D', unit='deg', array=racen), fits.Column('DEC_CEN', 'D', unit='deg', array=deccen),
           fits.Column('MJD', 'D', unit='d', array=np.asarray(E['mjd'], dtype=float)),
-          fits.Column('RMS', 'E', unit='mas', array=1e3 * np.sqrt(r2))]
+          fits.Column('RMS', 'E', unit='mas', array=1e3 * np.sqrt(r2)), fits.Column('PRESSURE', 'E', unit='hPa', array=Pe), fits.Column('TEMPER', 'E', unit='deg_C', array=Te), fits.Column('MEASURED', 'L', array=wsrc)]
     if nh: ec.append(fits.Column('H', '%dD' % (2 * nh), unit='arcsec', dim='(2,%d)' % nh, array=H))
     hd = [fits.PrimaryHDU(header=h), fits.BinTableHDU.from_columns(pc, name='POLY'),
           fits.BinTableHDU.from_columns([fits.Column('PU', 'J', array=np.array([t[0] for t in tm])), fits.Column('PV', 'J', array=np.array([t[1] for t in tm]))], name='TERMS'),
@@ -317,6 +377,10 @@ def main():
         hd[-1].header['COMMENT'] = 'interval k holds the nights NIGHT_FIRST <= floor(MJD - 0.7) < NIGHT_END'
         EO = np.concatenate([1e3 * EA.reshape(nint, nc, 6), EN[:, :, None]], 2).astype('f4'); hd.append(fits.ImageHDU(EO, name='CCDINTERVAL'))
         hd[-1].header['COMMENT'] = '(interval, CCD, [x: 1, u, v; y: 1, u, v in mas; number of stars]): affine of each CCD'
+    hd.append(fits.BinTableHDU.from_columns([fits.Column('C', 'D', unit='mag', array=knots), fits.Column('DCR', 'D', unit='mas', array=1e3 * CT[0]), fits.Column('LAT1', 'D', unit='mas/deg', array=1e3 * CT[1]),
+                                             fits.Column('LAT3', 'D', unit='mas/deg^3', array=1e3 * CT[2]), fits.Column('NSTAR', 'K', array=np.bincount(np.clip(np.rint((col[gd] - knots[0]) / a.cstep).astype(np.int64), 0, nk - 1), minlength=nk))], name='COLOR'))
+    hd[-1].header['COMMENT'] = 'Color terms at C = BP-RP - COLREF, linear interpolation, ends held outside.'; hd[-1].header['COMMENT'] = 'to zenith: DCR tan z (1 + KTAN3 tan^2 z) (P/PRESSURE) (TEMPER+273.15)/(T+273.15)'
+    hd[-1].header['COMMENT'] = 'radial: (LAT1 + LAT3 rho^2) rho, rho [deg] the focal-plane radius'
     fits.HDUList(hd).writeto(a.out, overwrite=True); os.chmod(a.out, 0o640); print('wrote %s  (%.0f s)' % (os.path.basename(a.out), time.time() - t0)); print('DISTORTDONE')
 
 if __name__ == '__main__': main()
