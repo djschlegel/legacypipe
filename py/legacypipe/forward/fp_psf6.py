@@ -168,6 +168,11 @@ p.add_argument('--astro-map', default='gp', choices=['mean', 'gp'],
                help='per-exposure astrometric map: mean (Gaussian-weighted mean of the fitting stars offsets; --astro-sigma) or '
                     'gp (default since 2026-12-13; Gaussian-process interpolation with the two-dimensional correlation function of the offsets measured '
                     'in this exposure as kernel, E and N separately, after a cubic polynomial over the field; Gomes, Bernstein & Hebert 2025)')
+p.add_argument('--ccd-astro', default='off', choices=['off', 'affine'],
+               help='(test) per-CCD astrometric term fitted to the Gaia fitting stars before the Gaussian-process map (--astro-map gp only): '
+                    'affine = an offset and a linear term per CCD, on what the cubic polynomial over the field leaves, shrunk toward zero '
+                    'by the scatter of the terms over the CCDs beyond their errors; a term more than 5 sigma from zero is kept whole '
+                    '(a CCD whose WCS is off).  The terms go into the SMOOTH grids of the astrometry file')
 p.add_argument('--model-var', action='store_true',
                help='test: variance of each pixel = background (the CP variance at the stamp edge) + model flux / (gain x zeropoint), '
                     'i.e. the source Poisson term from the model instead of from the data as in the CP weights; updated every iteration')
@@ -217,6 +222,7 @@ p.add_argument('--instrument', default='decam', choices=['decam', 'lsst'],
                     'the exposure number is the visit)')
 p.add_argument('--image-dir', default=None, help='lsst: a directory of loose per-CCD visit_image files (default: the per-visit zips under $FORWARD_DATA_DIR)')
 a = p.parse_args()
+if a.ccd_astro != 'off' and a.astro_map != 'gp': sys.exit('--ccd-astro needs --astro-map gp')
 INSTR = a.instrument; PIX0 = 0.262
 from legacypipe.forward import fppaths
 if a.calib_run: os.umask(0o027)          # products: group may read, others not
@@ -890,7 +896,7 @@ def ccd_geometry(wcs, H, W, x0, y0, rb, db, ha_b):
                 node_xi=nxi.reshape(ny, nx), node_eta=neta.reshape(ny, nx),
                 refr=np.array([(tz * np.sin(pa)).reshape(ny, nx), (tz * np.cos(pa)).reshape(ny, nx)]))
 
-def astro_map_at(xi, eta):
+def astro_map_at(xi, eta, ccd=None):
     """(n, 2) [mas] East, North: the per-exposure astrometric map at focal-plane positions [deg], as it applies to a star
     that was not used to build it (Gaussian process: polynomial plus kernel times the solved weights of all training stars;
     mean map: kernel-weighted mean of all map stars)."""
@@ -903,6 +909,8 @@ def astro_map_at(xi, eta):
             for i0 in range(0, len(xi), 2000):
                 sl = slice(i0, i0 + 2000)
                 out[sl, k] = P[sl] @ c + kfun(xi[sl, None] - xy[None, :, 0], eta[sl, None] - xy[None, :, 1]) @ al
+        ca = CTX.get('ccdast', {}).get(ccd) if ccd is not None else None          # --ccd-astro: offset and linear term of this CCD
+        if ca is not None: out += np.c_[np.ones(len(xi)), (xi - ca[0][0]) / CCDAST_U, (eta - ca[0][1]) / CCDAST_U] @ ca[1].T
         return out
     xy, w, off, sig, w0, cpoly = m[1:]; kd = cKDTree(xy); q = np.c_[xi, eta] * 60.
     for i, qi in enumerate(q):
@@ -2177,7 +2185,7 @@ def gp_iso_kernel(xy, v):
     xi_ = sm[ok] / cnt[ok]; rr = sr[ok] / cnt[ok]; w = cnt[ok]; best = (np.inf, 0., 1., 1.)
     for L in np.geomspace(0.3, 40., 36):
         for g in (0.5, 0.75, 1.0, 1.25, 1.5, 2.0):
-            f = np.exp(-(rr / L) ** g); A = max(np.sum(w * xi_ * f) / np.sum(w * f * f), 0.); c2 = np.sum(w * (xi_ - A * f) ** 2)
+            f = np.exp(-(rr / L) ** g); A = min(max(np.sum(w * xi_ * f) / np.sum(w * f * f), 0.), sg * sg); c2 = np.sum(w * (xi_ - A * f) ** 2)          # A: never more than the total variance
             if c2 < best[0]: best = (c2, A, L, g)
     return best[1], best[2] / 60., best[3]
 
@@ -2206,6 +2214,33 @@ def gp_iso2_kernel(xy, v):
                 if c2 < best[0]: best = (c2, A1, L1, g, A2, L2)
     return best[1], best[2] / 60., best[3], best[4], best[5] / 60.
 
+CCDAST_MIN = 10        # Gaia fitting stars a CCD needs for its own astrometric term
+CCDAST_U = 0.1         # [deg] unit of the position relative to the CCD center in the per-CCD linear term
+def ccd_astro_fit(res, ci, uv, sel, nccd):
+    """--ccd-astro affine, one axis.  Per CCD: least squares of res [mas] on (1, u, v) over the stars sel of that CCD (u, v:
+    position relative to the CCD center in units of CCDAST_U; residuals clipped at 5 robust sigma about the CCD median).
+    The coefficients are then shrunk toward zero: each keeps the fraction t2 / (t2 + its variance) of its value, with t2
+    the variance of that coefficient over the CCDs beyond their errors (robust), so that terms within the noise are not
+    applied; a coefficient more than 5 sigma from zero is kept whole (a CCD whose WCS is off).
+    Returns the applied coefficients (nccd, 3), t2 (3), and the raw coefficients and their variances."""
+    C = np.zeros((nccd, 3)); V = np.full((nccd, 3), np.inf)
+    for c in range(nccd):
+        q = sel & (ci == c)
+        if q.sum() < CCDAST_MIN: continue
+        md = np.median(res[q]); rs = max(1.4826 * np.median(np.abs(res[q] - md)), 0.1); y = md + np.clip(res[q] - md, -5 * rs, 5 * rs)
+        D = np.c_[np.ones(q.sum()), uv[q]]
+        try: Ni = np.linalg.inv(D.T @ D)
+        except np.linalg.LinAlgError: continue
+        C[c] = Ni @ (D.T @ y); r = y - D @ C[c]; V[c] = np.sum(r ** 2) / max(q.sum() - 3, 1) * np.diag(Ni)
+    ok = np.isfinite(V[:, 0]); out = np.zeros((nccd, 3)); t2 = np.zeros(3)
+    for j in range(3):
+        if ok.sum() >= 5:
+            sd = 1.4826 * np.median(np.abs(C[ok, j] - np.median(C[ok, j]))); t2[j] = max(sd ** 2 - np.median(V[ok, j]), 0.)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            z = np.abs(C[:, j]) / np.sqrt(t2[j] + V[:, j]); sh = np.where(z > 5., 1., t2[j] / (t2[j] + V[:, j]))
+        out[ok, j] = (C[:, j] * sh)[ok]
+    return out, t2, C, V
+
 def apply_gp_map(stars, tag, nfold=5):
     """--astro-map gp.  Training stars: the Gaia fitting stars brighter than 19.5 (as for the mean map).  Their offsets,
     less a cubic polynomial over the field, define the kernel and are interpolated to every Gaia star: to the training
@@ -2224,8 +2259,16 @@ def apply_gp_map(stars, tag, nfold=5):
     ina = np.array([ida.get(id(s), -1) for s in G]); rest = ina < 0
     fold = np.argsort(np.argsort((xy[:, 0] * 7919.13 + xy[:, 1] * 104729.7) % 1.)) * nfold // n_
     pred = np.zeros((len(G), 2)); info = []; kpar = []; kpar2 = []; gpsol = []
+    CA = a.ccd_astro == 'affine'; CTX['ccdast'] = {}
+    if CA:
+        cn_ = sorted({s['ccd'] for s in A}); cix = {c_: i for i, c_ in enumerate(cn_)}; ci = np.array([cix[s['ccd']] for s in A])
+        cen = np.array([xy[ci == i].mean(axis=0) for i in range(len(cn_))]); uv = (xy - cen[ci]) / CCDAST_U; DA = np.c_[np.ones(n_), uv]
+        gi = np.array([cix.get(s['ccd'], -1) for s in G]); gj = np.maximum(gi, 0); DG = np.c_[np.ones(len(G)), (xg - cen[gj]) / CCDAST_U] * (gi >= 0)[:, None]
+        cstore = []
     for k in range(2):
         c = np.linalg.lstsq(PA, off[:, k], rcond=None)[0]; res = off[:, k] - PA @ c
+        if CA:          # per-CCD offset and linear term on what the field polynomial leaves; the kernel and the map see the rest
+            cc, t2_, craw, cvar = ccd_astro_fit(res, ci, uv, np.ones(n_, bool), len(cn_)); res = res - np.sum(DA * cc[ci], axis=1); cstore.append((cc, t2_, craw, cvar))
         if a.gp_kernel == 'iso':
             A_, L_, g_ = gp_iso_kernel(xy, res); k0 = A_; rs_ = 1.4826 * np.median(np.abs(res - np.median(res)))
             kfun = lambda dx, dy, A_=A_, L_=L_, g_=g_: A_ * np.exp(-(np.hypot(dx, dy) / L_) ** g_)
@@ -2248,13 +2291,15 @@ def apply_gp_map(stars, tag, nfold=5):
         if rest.any():
             Kra = kfun(xg[rest, 0][:, None] - xy[:, 0][None, :], xg[rest, 1][:, None] - xy[:, 1][None, :])
             pred[rest, k] = PG[rest] @ c + Kra @ al
+            if CA: pred[rest, k] += np.sum(DG * cc[gj], axis=1)[rest]
         # training stars: each fifth from the others, polynomial refitted without it
         pa = np.zeros(n_)
         for f in range(nfold):
             tr = fold != f; te = ~tr
-            cf = np.linalg.lstsq(PA[tr], off[tr, k], rcond=None)[0]
-            af = sla.solve(Kaa[np.ix_(tr, tr)] + np.diag(nv[tr]), wins(off[tr, k] - PA[tr] @ cf), assume_a='pos', check_finite=False)
-            pa[te] = PA[te] @ cf + Kaa[np.ix_(te, tr)] @ af
+            cf = np.linalg.lstsq(PA[tr], off[tr, k], rcond=None)[0]; rf = off[:, k] - PA @ cf
+            ctf = np.sum(DA * ccd_astro_fit(rf, ci, uv, tr, len(cn_))[0][ci], axis=1) if CA else np.zeros(n_)      # per-CCD terms without this fifth
+            af = sla.solve(Kaa[np.ix_(tr, tr)] + np.diag(nv[tr]), wins((rf - ctf)[tr]), assume_a='pos', check_finite=False)
+            pa[te] = PA[te] @ cf + ctf[te] + Kaa[np.ix_(te, tr)] @ af
         pred[~rest, k] = pa[ina[~rest]]
         info.append((np.sqrt(max(k0, 0.)), np.sqrt(np.median(nv)), np.std(PA @ c)))
     for s in stars:
@@ -2269,6 +2314,17 @@ def apply_gp_map(stars, tag, nfold=5):
           (n_, info[0][0], info[1][0], info[0][1], info[1][1], info[0][2], info[1][2], *np.std(pred, axis=0)), flush=True)
     CTX['gp_info'] = (info[0][0], info[1][0], kpar[0][1] if kpar else 0., kpar[1][1] if kpar else 0.)
     CTX['amap'] = ('gp', xy, gpsol); CTX['amap_ids'] = {id(s) for s in A}
+    if CA:
+        CTX['ccdast'] = {c_: (cen[i], np.array([cstore[0][0][i], cstore[1][0][i]])) for i, c_ in enumerate(cn_)}
+        ap = np.array([[cstore[k][0][:, 0] for k in range(2)]]).reshape(2, -1); nfit = int(np.isfinite(cstore[0][3][:, 0]).sum())
+        whole = []
+        for i, c_ in enumerate(cn_):
+            zz = max(np.abs(cstore[k][2][i, j]) / np.sqrt(cstore[k][1][j] + cstore[k][3][i, j]) for k in range(2) for j in range(3))
+            if np.isfinite(zz) and zz > 5.: whole.append('%s (offset %+.1f %+.1f mas, largest term %.0f sigma)' % (c_, cstore[0][2][i, 0], cstore[1][2][i, 0], zz))
+        print('per-CCD astrometric terms (offset and linear), %i of %i CCDs with %i or more stars: scatter over CCDs beyond the errors, offset %.2f (E) %.2f (N) mas, '
+              'slopes %.2f, %.2f (E) %.2f, %.2f (N) mas per %.1f deg; applied offsets rms %.2f (E) %.2f (N) mas; kept whole (> 5 sigma): %s' %
+              (nfit, len(cn_), CCDAST_MIN, np.sqrt(cstore[0][1][0]), np.sqrt(cstore[1][1][0]), np.sqrt(cstore[0][1][1]), np.sqrt(cstore[0][1][2]), np.sqrt(cstore[1][1][1]), np.sqrt(cstore[1][1][2]),
+               CCDAST_U, np.std(ap[0]), np.std(ap[1]), '; '.join(whole[:8]) + (' and %i more' % (len(whole) - 8) if len(whole) > 8 else '') if whole else 'none'), flush=True)
     if kpar2: print('    short component A1 exp(-(r/L1)^g): E amplitude %.1f mas, L1 %.2f arcmin, g %.1f; N amplitude %.1f mas, L1 %.2f arcmin, g %.1f; the long component follows' % (*kpar2[0], *kpar2[1]), flush=True)
     if kpar: print('    fitted kernel A exp(-(r/L)^g): E amplitude %.1f mas, L %.1f arcmin, g %.2f; N amplitude %.1f mas, L %.1f arcmin, g %.2f' % (*kpar[0], *kpar[1]), flush=True)
 
@@ -2359,7 +2415,7 @@ def final_pass(stars, Pt, tag):
     apoly = CTX['astpoly'] + np.outer(np.eye(NT)[0], CTX['astro_zp']); CTX['smooth_grid'] = {}
     for c_ in sorted(CTX['geo']):
         g_ = CTX['geo'][c_]; xi_, eta_ = g_['node_xi'].ravel(), g_['node_eta'].ravel()
-        CTX['smooth_grid'][c_] = (fp_terms(xi_, eta_, a.deg).T @ apoly + astro_map_at(xi_, eta_)).T.reshape(2, *g_['node_xi'].shape)
+        CTX['smooth_grid'][c_] = (fp_terms(xi_, eta_, a.deg).T @ apoly + astro_map_at(xi_, eta_, c_)).T.reshape(2, *g_['node_xi'].shape)
     ids = CTX.get('amap_ids', set())
     for s in stars:
         if s['half'] >= 2 or id(s) in ids or s['ccd'] not in CTX['smooth_grid']: continue      # Gaia stars outside the map's training set
@@ -2831,7 +2887,7 @@ if __name__ == '__main__':
     for c_ in gn_:
         g_ = CTX['geo'][c_]; xi_, eta_ = g_['node_xi'].ravel(), g_['node_eta'].ravel()
         if c_ in CTX.get('smooth_grid', {}): smooth_.append(CTX['smooth_grid'][c_]); continue
-        v_ = fp_terms(xi_, eta_, a.deg).T @ apoly_ + astro_map_at(xi_, eta_)
+        v_ = fp_terms(xi_, eta_, a.deg).T @ apoly_ + astro_map_at(xi_, eta_, c_)
         smooth_.append(v_.T.reshape(2, *g_['node_xi'].shape))
     ahdr = dict(INSTRUME=('LSSTCam' if INSTR == 'lsst' else 'DECam', 'camera'), EXPNUM=(a.expnum, 'exposure number (LSSTCam: visit)'), BAND=(band, 'filter'), MJD=(float(G0_['mjd']), 'mid-exposure'),
                 RA_BORE=(float(G0_['rb']), '[deg] tangent point of (xi, eta): the boresight'), DEC_BORE=(float(G0_['db']), '[deg] tangent point'),
@@ -2848,6 +2904,7 @@ if __name__ == '__main__':
                 ASTROMAP=(a.astro_map, 'per-exposure map in SMOOTH: gp or mean'), GPKERN=(a.gp_kernel if a.astro_map == 'gp' else 'none', 'kernel of the Gaussian process'),
                 BPRP_ZP=(BPRP_ZP, '[mag] added to the library BP-RP (AB) to match Gaia BP-RP'),
                 PIXSCALE=(PIX, '[arcsec] nominal pixel'), DATE=(datetime.date.today().isoformat(), 'written'), CODE=('fp_psf6.py', 'fitter, legacypipe.forward'))
+    ahdr['CCDAST'] = (a.ccd_astro, 'per-CCD offset and linear terms in SMOOTH: off, affine')
     fpio.write_astrom(outfile('astrom'), ahdr, gn_, [CTX['geo'][c_] for c_ in gn_], smooth_, WDEG,
                       files=[('static_map', fppaths.relpath(a.static_map) if a.static_map else 'none'), ('star_library', fppaths.relpath(starlib_file(band))),
                              ('psf', fppaths.relpath(os.path.abspath(outfile('psf'))))])
