@@ -69,6 +69,32 @@ def apparent_altaz(ra, dec, mjd, scale, site, lam_um, P_hPa, T_C):
     az = aa.az.rad; alt = aa.alt.rad
     return az, alt + refraction(0.5 * np.pi - alt, lam_um, P_hPa, T_C)
 
+def gaia_release():
+    """Name of the Gaia release in GAIA_CAT_DIR, from GAIA_CAT_VER (both set by forward_env.sh): 'DR4', 'DR3'."""
+    return 'DR' + os.environ.get('GAIA_CAT_VER', '3')
+
+def gaia_astrom_ok(pmra, pmdec, parallax, params=None, unreliable=None):
+    """Gaia stars usable as astrometric references: a proper motion and a parallax (a missing value is 0 or NaN in the
+    catalog files) and, where the catalog has the columns (DR4), a single-star solution with five or six parameters
+    (astrometric_params 31 or 95: the solutions with an acceleration or an orbit do not move on a straight line) that is
+    not flagged unreliable_astrometry."""
+    ok = np.isfinite(pmra) & np.isfinite(pmdec) & np.isfinite(parallax) & ((pmra != 0) | (pmdec != 0))
+    if params is not None: ok &= (params == 31) | (params == 95)
+    if unreliable is not None: ok &= np.char.strip(np.asarray(unreliable).astype(str)) != 'True'
+    return ok
+
+GAIA_EXTRA = ('ASTROMETRIC_PARAMS', 'UNRELIABLE_ASTROMETRY')        # DR4 only
+def gaia_read_pix(p, cols, gmax, color=False):
+    """Reference stars of one HEALPix pixel (nside 32, nested; $GAIA_CAT_DIR/healpix-<NNNNN>.fits) with G < gmax that pass
+    gaia_astrom_ok; with color=True only stars that have a BP-RP.  Returns the columns `cols` (upper-case names)."""
+    import fitsio
+    F = fitsio.FITS('%s/healpix-%05d.fits' % (os.environ['GAIA_CAT_DIR'], p))[1]; have = F.get_colnames(); x = [c for c in GAIA_EXTRA if c in have]
+    G = F.read(columns=list(dict.fromkeys(list(cols) + ['PHOT_G_MEAN_MAG', 'PMRA', 'PMDEC', 'PARALLAX'] + (['BP_RP'] if color else []) + x)))
+    ok = (G['PHOT_G_MEAN_MAG'] < gmax) & (G['PHOT_G_MEAN_MAG'] > 0) & gaia_astrom_ok(G['PMRA'], G['PMDEC'], G['PARALLAX'], G['ASTROMETRIC_PARAMS'] if 'ASTROMETRIC_PARAMS' in x else None,
+                                                                                   G['UNRELIABLE_ASTROMETRY'] if 'UNRELIABLE_ASTROMETRY' in x else None)
+    if color: ok &= np.isfinite(G['BP_RP']) & (G['BP_RP'] != 0)
+    return G[ok][list(cols)]
+
 def gaia_epoch(ra, dec, pmra, pmdec, parallax, ref_epoch, mjd_tdb):
     """Gaia positions [deg] at mjd_tdb: proper motion [mas/yr], and parallax [mas] with the barycentric position of Earth."""
     from astropy.coordinates import get_body_barycentric
@@ -345,7 +371,7 @@ def main():
                        ('COLREF', float(np.median(np.asarray(L('col'))[idx])), '[mag] BP-RP at which the color terms are zero'), ('LAMBDA', M['lam'], '[um] wavelength of the refraction'),
                        ('PRESSURE', M['pressure'], '[hPa] nominal: star lists, reference of COLOR.DCR'), ('TEMPER', M['temperature'], '[C] nominal'), ('NWEATHER', int((wsrc & use).sum()), 'exposures used with measured weather'),
                        ('STRETCH1', STR[0, 0], 'camera stretch in the mean Jacobian: xx'), ('STRETCH2', STR[0, 1], 'xy'), ('STRETCH3', STR[1, 1], 'yy'), ('NEXP', int(use.sum()), 'exposures used'),
-                       ('NSTAR', int(gd.sum()), 'stars used'), ('GMAX', a.gmax, '[mag] faintest Gaia G used'), ('HALF', a.half, 'exposure half fitted (-1: all)'),
+                       ('NSTAR', int(gd.sum()), 'stars used'), ('GMAX', a.gmax, '[mag] faintest Gaia G used'), ('GAIADR', M.get('gaia', 'DR3'), 'Gaia release of the reference positions'), ('HALF', a.half, 'exposure half fitted (-1: all)'),
                        ('EXPDEG', a.expdeg, 'degree of the polynomial per exposure'), ('RFIELD', Rf, '[arcsec] H: terms (fx/RFIELD)^HU (fy/RFIELD)^HV'),
                        ('ORIGINX', float(dcen[0]), '[arcsec] origin minus mean CCD center'), ('ORIGINY', float(dcen[1]), '[arcsec]'), ('ORIGCCD', oname, 'the origin is pixel (ORIGPX, ORIGPY) of this CCD'),
                        ('ORIGPX', opx, '[pixel] counted from 0, under the affine map of that CCD'), ('ORIGPY', opy, '[pixel]'), ('PTSOURCE', 'header' if wsrc.any() else 'nominal', 'pressure, temperature per exposure: EXPOSURES'),

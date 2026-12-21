@@ -9,6 +9,8 @@ The top-level directories come only from environment variables; the layout below
   FORWARD_REFCAT_DIR   Tractor catalogs of a previous reduction (<AAA>/tractor-<brick>.fits below it): the input star
                        colors and the neighbors of the PSF stars
   FORWARD_WORK_DIR     outputs that are not calibrations: fit diagnostics, test-brick runs, logs, download staging
+  GAIA_CAT_DIR         Gaia catalog by HEALPix pixel (healpix-<NNNNN>.fits, nside 32, nested), with GAIA_CAT_VER the release (4);
+                       forward_env.sh sets both from FORWARD_GAIA_DIR (the release directory: healpix/ below it) and FORWARD_GAIA_VER
 optional
   FORWARD_DATA_WRITE_DIR   FORWARD_DATA_DIR through a mount that allows writing (ingest of new images); default FORWARD_DATA_DIR
   FORWARD_CALIB_ALIASES    other names of FORWARD_CALIB_DIR (other mounts), colon-separated: recognized when a path is

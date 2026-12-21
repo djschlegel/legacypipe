@@ -37,7 +37,7 @@ def main():
                         ('PRESSURE', float(Pe[i]), '[hPa] used for the refraction'), ('TEMPER', float(Te[i]), '[C] used for the refraction'), ('PTSOURCE', 'header' if ms[i] else 'nominal', 'header: measured; nominal: assumed'),
                         ('PRESS0', h['PRESSURE'], '[hPa] reference of the color refraction'), ('TEMPER0', h['TEMPER'], '[C] reference of the color refraction'),
                         ('NSTAR', int(X['NSTAR'][i]), 'Gaia stars in the solution'), ('RMS', float(X['RMS'][i]), '[mas] rms residual per star'), ('USED', bool(X['USED'][i]), 'exposure kept in the static fit'),
-                        ('STATIC', static, 'in FORWARD_CALIB_DIR'), ('STATMD5', md5, 'md5 of that file'), ('CENTROID', 'catalog', 'star positions: pipeline catalog centroids'),
+                        ('GAIADR', h.get('GAIADR', 'DR3'), 'Gaia release of the reference positions'), ('STATIC', static, 'in FORWARD_CALIB_DIR'), ('STATMD5', md5, 'md5 of that file'), ('CENTROID', 'catalog', 'star positions: pipeline catalog centroids'),
                         ('PIXZERO', 0, 'pixel (0, 0) is the center of the first pixel')):
             p[k] = (v, c)
         hd = [fits.PrimaryHDU(header=p)]

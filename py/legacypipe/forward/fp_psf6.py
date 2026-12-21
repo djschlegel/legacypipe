@@ -293,7 +293,7 @@ def quick_fwhm(expnum, nccd=6):
         if a.no_sky_model: img = img - np.median(img[iv > 0])
         mjd = tim.time.toMjd() + 0.5 * float(ccd.exptime) / 86400.
         gaia = GaiaCatalog().get_catalog_in_wcs(tim.subwcs)
-        ep = gaia.ref_epoch.astype(float); ep[ep == 0] = 2016.0
+        ep = gaia.ref_epoch.astype(float); ep[ep == 0] = np.median(ep[ep > 0]) if np.any(ep > 0) else 2016.0      # reference epoch of the release (DR3 2016.0, DR4 2017.5)
         ra_e, dec_e = radec_at_mjd(gaia.ra, gaia.dec, ep, np.nan_to_num(gaia.pmra), np.nan_to_num(gaia.pmdec), np.nan_to_num(gaia.parallax), mjd)
         _, gx, gy = tim.subwcs.radec2pixelxy(ra_e, dec_e); x = gx - 1.; y = gy - 1.; g = gaia.phot_g_mean_mag
         tree = cKDTree(np.vstack([x, y]).T)
@@ -1002,7 +1002,7 @@ def _load_ccd(ccd):
     geo = ccd_geometry(wcs, H, W, x0, y0, rb, db, ha_b)
     geo.update(ccdname=str(ccd.ccdname).strip(), gain=gain, skye=skye, eper=eper, sc=sc, ha_b=ha_b, rb=rb, db=db, mjd=mjd, pressure=P_, outtemp=T_)
     gaia = GaiaCatalog().get_catalog_radec_box(*wcs.radec_box()) if INSTR == 'lsst' else GaiaCatalog().get_catalog_in_wcs(wcs)
-    ep = gaia.ref_epoch.astype(float); ep[ep == 0] = 2016.0
+    ep = gaia.ref_epoch.astype(float); ep[ep == 0] = np.median(ep[ep > 0]) if np.any(ep > 0) else 2016.0      # reference epoch of the release (DR3 2016.0, DR4 2017.5)
     ra_e, dec_e = radec_at_mjd(gaia.ra, gaia.dec, ep, np.nan_to_num(gaia.pmra), np.nan_to_num(gaia.pmdec),
                                np.nan_to_num(gaia.parallax), mjd)
     _, gx, gy = wcs.radec2pixelxy(ra_e, dec_e); x = gx - 1.; y = gy - 1.
@@ -1019,8 +1019,11 @@ def _load_ccd(ccd):
     _gc = gaia.get_columns(); nok0 = int(ok.sum())
     if 'ruwe' in _gc: ok &= ~(gaia.ruwe >= RUWE_MAX)
     if 'ipd_frac_multi_peak' in _gc: ok &= ~(gaia.ipd_frac_multi_peak > IPD_MULTI_MAX)
+    # Gaia DR4: single-star solutions only (astrometric_params 31 or 95; with an acceleration or an orbit the star does not move on a straight line), not flagged unreliable
+    if 'astrometric_params' in _gc: ok &= (gaia.astrometric_params == 31) | (gaia.astrometric_params == 95)
+    if 'unreliable_astrometry' in _gc: ok &= np.char.strip(np.asarray(gaia.unreliable_astrometry).astype(str)) != 'True'
     if not ('ruwe' in _gc and 'ipd_frac_multi_peak' in _gc): print('  Gaia catalog without ruwe or ipd_frac_multi_peak: cut not applied', flush=True)
-    print('  %s: %i of %i Gaia stars removed by RUWE < %.1f, ipd_frac_multi_peak <= %i' % (str(ccd.ccdname).strip(), nok0 - int(ok.sum()), nok0, RUWE_MAX, IPD_MULTI_MAX), flush=True)
+    print('  %s: %i of %i Gaia stars removed by RUWE < %.1f, ipd_frac_multi_peak <= %i%s' % (str(ccd.ccdname).strip(), nok0 - int(ok.sum()), nok0, RUWE_MAX, IPD_MULTI_MAX, ', and the DR4 flags (single star, reliable astrometry)' if 'astrometric_params' in _gc else ''), flush=True)
     kd, LW, LL = CTX['lib']; cmap = CTX['colors']
     psfex = tim.psf.psfex
     psfex.alt = [alt_psfex(f_, int(ccd.expnum), str(ccd.ccdname).strip()) for f_ in a.psfex_file.split(',')] if a.psfex_file else []
@@ -1045,10 +1048,14 @@ def _load_ccd(ccd):
     ok2, cx, cy = wcs.radec2pixelxy(Cc.ra, Cc.dec); cx = cx - 1.; cy = cy - 1.
     inccd = (cx > -20) & (cx < W + 20) & (cy > -20) & (cy < H + 20)
     fb = Cc.get('flux_' + CATBAND[band]); ivb = Cc.get('flux_ivar_' + CATBAND[band])
+    gk_ = np.flatnonzero(inccd & (Cc.ref_cat == 'G3')); ctree = cKDTree(np.vstack([cx[gk_], cy[gk_]]).T) if len(gk_) else None     # colors by position, for stars whose Gaia identifier differs between releases
     for i in np.flatnonzero(ok):
         d2 = np.hypot(x - x[i], y - y[i])
         if np.any((d2 > 0) & (d2 < ISO) & (g < g[i] + 3)): continue
         col = cmap.get(int(gaia.source_id[i]))
+        if col is None and ctree is not None:                 # the catalog of the previous reduction carries Gaia DR3 identifiers; about 2% differ in DR4
+            d_, j_ = ctree.query([x[i], y[i]])
+            if d_ < 1.5: col = cmap.get(int(Cc.ref_id[gk_[j_]]))
         bprp = float(gaia.phot_bp_mean_mag[i] - gaia.phot_rp_mean_mag[i])
         if not (gaia.phot_bp_mean_mag[i] > 0 and gaia.phot_rp_mean_mag[i] > 0): bprp = np.nan
         if col is None: col = (0., 0., 0., 0., 0., 0., bprp)
@@ -2783,7 +2790,7 @@ if __name__ == '__main__':
     sums_ = psf_sums(Pfin_[0], ana, CTX['W'] if a.wing_grid else None)
     print('PSF normalization: 1 within %.2f arcsec; integral within it %.5f, over the whole sky %.4f, over 63 x 63 pixels %.4f, over the stamp %.4f' %
           (RNORM, sums_['norm'], sums_['sky'], sums_['b63'], sums_['stamp']), flush=True)
-    hdr = dict(INSTRUME=('LSSTCam' if INSTR == 'lsst' else 'DECam', 'camera'), RUWEMAX=(RUWE_MAX, 'Gaia stars used: RUWE below this'), IPDFMAX=(IPD_MULTI_MAX, '[%] Gaia stars used: ipd_frac_multi_peak at most this'), EXPNUM=(a.expnum, 'exposure number (LSSTCam: visit)'), BAND=(band, 'filter'), LREF=(LREF[band], '[nm] reference wavelength'),
+    hdr = dict(GAIADR=('DR' + os.environ.get('GAIA_CAT_VER', '3'), 'Gaia release of the reference stars'), INSTRUME=('LSSTCam' if INSTR == 'lsst' else 'DECam', 'camera'), RUWEMAX=(RUWE_MAX, 'Gaia stars used: RUWE below this'), IPDFMAX=(IPD_MULTI_MAX, '[%] Gaia stars used: ipd_frac_multi_peak at most this'), EXPNUM=(a.expnum, 'exposure number (LSSTCam: visit)'), BAND=(band, 'filter'), LREF=(LREF[band], '[nm] reference wavelength'),
                ANA_FWHM=(ana[0], '[arcsec] analytic core FWHM'), ANA_BETA=(ana[1], 'analytic core Moffat index'),
                ANA_FW=(ana[2], 'fraction of the analytic flux in the wing profile'), ANA_AW=(ana[3], '[arcsec] wing Moffat scale'),
                ANA_BW=(ana[4], 'wing Moffat index (wings fall as r^(-2 ANA_BW))'),
@@ -2889,7 +2896,7 @@ if __name__ == '__main__':
         if c_ in CTX.get('smooth_grid', {}): smooth_.append(CTX['smooth_grid'][c_]); continue
         v_ = fp_terms(xi_, eta_, a.deg).T @ apoly_ + astro_map_at(xi_, eta_, c_)
         smooth_.append(v_.T.reshape(2, *g_['node_xi'].shape))
-    ahdr = dict(INSTRUME=('LSSTCam' if INSTR == 'lsst' else 'DECam', 'camera'), EXPNUM=(a.expnum, 'exposure number (LSSTCam: visit)'), BAND=(band, 'filter'), MJD=(float(G0_['mjd']), 'mid-exposure'),
+    ahdr = dict(GAIADR=('DR' + os.environ.get('GAIA_CAT_VER', '3'), 'Gaia release of the reference stars'), INSTRUME=('LSSTCam' if INSTR == 'lsst' else 'DECam', 'camera'), EXPNUM=(a.expnum, 'exposure number (LSSTCam: visit)'), BAND=(band, 'filter'), MJD=(float(G0_['mjd']), 'mid-exposure'),
                 RA_BORE=(float(G0_['rb']), '[deg] tangent point of (xi, eta): the boresight'), DEC_BORE=(float(G0_['db']), '[deg] tangent point'),
                 HA_BORE=(float(G0_['ha_b']), '[deg] hour angle of the boresight at mid-exposure'), SITELAT=(SITE_LAT, '[deg] latitude of the telescope'),
                 PRESSURE=(float(G0_['pressure']), '[hPa] header PRESSURE'), OUTTEMP=(float(G0_['outtemp']), '[C] header OUTTEMP'),
@@ -2950,7 +2957,7 @@ if __name__ == '__main__':
         units = dict(g='mag', gr='mag', xi='deg', eta='deg', flux='nanomaggy', sky='nanomaggy', sky_wide='nanomaggy', fx='pixel', fy='pixel', jac='arcsec/pixel',
                      dx_free='pixel', dy_free='pixel', data='nanomaggy', invvar='nanomaggy-2', model='nanomaggy', model_free='nanomaggy',
                      model_psfex='nanomaggy', model_psfex_free='nanomaggy')
-        desc = dict(sid='Gaia DR3 source_id', ccd='CCD name', g='magnitude in the exposure band', gr='g-r used for the SED',
+        desc = dict(sid='Gaia source_id (release: header GAIADR)', ccd='CCD name', g='magnitude in the exposure band', gr='g-r used for the SED',
                     xi='focal-plane offset East', eta='focal-plane offset North', flux='fitted flux, final stage',
                     sky='fitted sky per pixel, final stage (0 unless SKYMODE is fit)',
                     sky_wide='sky per pixel measured 10.5-21 arcsec from the star (already subtracted from data if SKYMODE is wide)', fx='star center minus the stamp center pixel, x', fy='the same, y',

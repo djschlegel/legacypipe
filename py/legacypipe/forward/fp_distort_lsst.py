@@ -1,10 +1,10 @@
 """Star lists for the LSSTCam static distortion solution (fp_distort.py) from Rubin's DP2 source catalog (files of
-dp2_fetch_sources.py): pixel centroids x, y per detector.  Rubin's ra, dec are used only to match each source to Gaia DR3;
+dp2_fetch_sources.py): pixel centroids x, y per detector.  Rubin's ra, dec are used only to match each source to Gaia (GAIA_CAT_DIR, release GAIA_CAT_VER);
 the Gaia position at mid-exposure (proper motion and parallax) is then moved to apparent azimuth and refracted altitude.
 usage: python -m legacypipe.forward.fp_distort_lsst SELECTION.ecsv SOURCEROOT OUTROOT NPROC      writes OUTROOT/<band>/"""
 import sys, os, json, numpy as np, fitsio, healpy as hp, multiprocessing as mp
 from scipy.spatial import cKDTree
-from legacypipe.forward.fp_distort import apparent_altaz, gaia_epoch
+from legacypipe.forward.fp_distort import apparent_altaz, gaia_epoch, gaia_read_pix, gaia_release
 SITE = (-70.749417, -30.244639, 2663.)                # Rubin Observatory: East longitude, latitude [deg], height [m]
 LAM = dict(u=0.37, g=0.48, r=0.62, i=0.754, z=0.869, y=0.971); PRES, TEMP = 742., 10.
 GAIA = os.environ['GAIA_CAT_DIR']; GCOLS = ['SOURCE_ID', 'RA', 'DEC', 'PMRA', 'PMDEC', 'PARALLAX', 'REF_EPOCH', 'PHOT_G_MEAN_MAG', 'BP_RP']
@@ -15,7 +15,7 @@ KEYS = ('c', 'x', 'y', 'az', 'alt', 'col', 'g'); CACHE = {}
 def gaia_pix(p):
     if p not in CACHE:
         if len(CACHE) >= 24: CACHE.pop(next(iter(CACHE)))
-        G = fitsio.read('%s/healpix-%05d.fits' % (GAIA, p), columns=GCOLS); CACHE[p] = G[(G['PHOT_G_MEAN_MAG'] < 19.) & np.isfinite(G['PMRA']) & np.isfinite(G['PARALLAX']) & np.isfinite(G['BP_RP'])]
+        CACHE[p] = gaia_read_pix(p, GCOLS, 19., color=True)        # proper motion, parallax and color required
     return CACHE[p]
 
 def unit(ra, dec):
@@ -58,6 +58,6 @@ if __name__ == '__main__':
         E['mjd'].unit = 'd'; E['exptime'].unit = 's'; E['skyRotation'].unit = 'deg'; E.meta['comments'] = ['visits of the LSSTCam star lists (fp_distort_lsst.py); mjd: TAI at mid-exposure; e.npy indexes the rows']
         E.write(d + '/exposures.ecsv', format='ascii.ecsv', overwrite=True)
         json.dump(dict(camera='lsstcam', band=b, ccdnames=CCDS, nx=4096, ny=4004, xc=2036., xs=2048., yc=2000., ys=2002., lam=LAM[b], pressure=PRES, temperature=TEMP, site=SITE, expkey='visit',
-                       source='dp2.Source centroids (S/N > 40) matched to Gaia DR3 at epoch'), open(d + '/meta.json', 'w'), indent=1)
+                       gaia=gaia_release(), source='dp2.Source centroids (S/N > 40) matched to Gaia %s at epoch' % gaia_release()), open(d + '/meta.json', 'w'), indent=1)
         print('%s: %d visits, %d stars (median %d per visit)' % (b, len(Rb), sum(ns), np.median(ns)), flush=True)
     print('EXTRACTDONE')

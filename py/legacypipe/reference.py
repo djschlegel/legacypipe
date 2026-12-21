@@ -104,7 +104,7 @@ def get_reference_sources(survey, targetwcs, bands,
 
                 # FIXME - I just hard-coded Gaia DR3 for simplicity
                 Igal = np.flatnonzero(galaxies.ref_cat == 'G3')
-                assert(np.all(gaia.ref_cat == 'G3'))
+                assert(np.all([str(r).startswith('G') for r in gaia.ref_cat]))
                 if len(Igal):
                     sga_cols = galaxies.get_columns()
                     gaia_cols = gaia.get_columns()
@@ -318,8 +318,27 @@ def read_gaia(wcs, bands):
         'astrometric_sigma5d_max',
     ]
 
+    gaiaver = os.getenv('GAIA_CAT_VER', '1')
+    if gaiaver == '4':
+        # Gaia DR4: astrometric_params_solved is named astrometric_params; astrometric_excess_noise_sig, duplicated_source
+        # and phot_bp_rp_excess_factor are gone (the last is (BP + RP flux) / G flux).
+        gone = ['astrometric_excess_noise_sig', 'duplicated_source', 'phot_bp_rp_excess_factor']
+        cols = [{'astrometric_params_solved': 'astrometric_params'}.get(c, c) for c in cols if not c in gone]
+        cols += ['phot_g_mean_flux', 'phot_bp_mean_flux', 'phot_rp_mean_flux']
     gaia = GaiaCatalog().get_catalog_in_wcs(wcs, columns=cols)
     debug('Got', len(gaia), 'Gaia stars nearby')
+    if gaiaver == '4':
+        # values above 95 (solutions with an acceleration or an orbit) do not fit the uint8 of our tables: keep the low byte
+        gaia.astrometric_params_solved = (gaia.astrometric_params & 0xff)
+        gaia.delete_column('astrometric_params')
+        gaia.astrometric_excess_noise_sig = np.zeros(len(gaia), np.float32)
+        gaia.duplicated_source = np.zeros(len(gaia), bool)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            xs = (gaia.phot_bp_mean_flux + gaia.phot_rp_mean_flux) / gaia.phot_g_mean_flux
+        xs[np.logical_not(np.isfinite(xs))] = 0.
+        gaia.phot_bp_rp_excess_factor = xs.astype(np.float32)
+        for c in ['phot_g_mean_flux', 'phot_bp_mean_flux', 'phot_rp_mean_flux']:
+            gaia.delete_column(c)
 
     fix_gaia(gaia, bands)
 

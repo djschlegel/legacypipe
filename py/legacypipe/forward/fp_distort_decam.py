@@ -1,16 +1,18 @@
 """Star lists for the DECam static distortion solution (fp_distort.py) from the per-star files of the DR11 zero-point fits
 (legacyzpts *-photom.fits), read in place: pixel centroids x_fit, y_fit per CCD and the Gaia source identifier.  The Gaia
-position is recomputed here from Gaia DR3 (GAIA_CAT_DIR) with proper motion and parallax at mid-exposure (the files' ra_now,
-dec_now differ from that by 3 mas rms and are used only to find the catalog files), then moved to apparent azimuth and
-refracted altitude.
+position is recomputed here from the Gaia catalog (GAIA_CAT_DIR, release GAIA_CAT_VER) with proper motion and parallax at
+mid-exposure, then moved to apparent azimuth and refracted altitude.  The files' ra_now, dec_now are used only to find the
+catalog files and to find the stars whose identifier differs between Gaia releases (about 2% from DR3 to DR4): those are
+matched by position, within 0.1 arcsec at the epoch.  G and BP-RP are taken from the Gaia catalog, not from the files.
 x_fit - x_ref (the centroid minus the position predicted by the CP WCS) is kept only to compare the two solutions.
 Exposures are processed in chunks of 400, each written to OUTROOT/chunks/ (a rerun skips the chunks already there); the last
 step joins them into OUTROOT/<band>/ for g, r, i, z, Y.
 usage: python -m legacypipe.forward.fp_distort_decam LIST OUTROOT NPROC [MAXFILES]"""
 import sys, os, re, json, numpy as np, fitsio, multiprocessing as mp
 import healpy as hp
-from legacypipe.forward.fp_distort import apparent_altaz, gaia_epoch
-GAIA = os.environ['GAIA_CAT_DIR']; GCOLS = ['SOURCE_ID', 'RA', 'DEC', 'PMRA', 'PMDEC', 'PARALLAX', 'REF_EPOCH']
+from scipy.spatial import cKDTree
+from legacypipe.forward.fp_distort import apparent_altaz, gaia_epoch, gaia_read_pix, gaia_release
+GAIA = os.environ['GAIA_CAT_DIR']; GCOLS = ['SOURCE_ID', 'RA', 'DEC', 'PMRA', 'PMDEC', 'PARALLAX', 'REF_EPOCH', 'PHOT_G_MEAN_MAG', 'BP_RP']
 SITE = (-70.806525, -30.169661, 2207.)                # Blanco telescope: East longitude, latitude [deg], height [m]
 LAM = dict(g=0.48, r=0.64, i=0.78, z=0.92, Y=0.99); PRES, TEMP = 778., 12.
 CCDS = ['N%d' % k for k in range(1, 32)] + ['S%d' % k for k in range(1, 32)]; CI = {n: k for k, n in enumerate(CCDS)}
@@ -27,8 +29,11 @@ CACHE = {}
 def gaia_pix(p):                                       # Gaia stars of one healpix pixel (nside 32), G < 18.1, a few pixels kept in memory
     if p not in CACHE:
         if len(CACHE) >= 16: CACHE.pop(next(iter(CACHE)))
-        G = fitsio.read('%s/healpix-%05d.fits' % (GAIA, p), columns=GCOLS + ['PHOT_G_MEAN_MAG']); CACHE[p] = G[G['PHOT_G_MEAN_MAG'] < 18.1][GCOLS]
+        CACHE[p] = gaia_read_pix(p, GCOLS, 18.1)
     return CACHE[p]
+
+def unit(ra, dec):
+    a, d = np.deg2rad(ra), np.deg2rad(dec); return np.stack([np.cos(d) * np.cos(a), np.cos(d) * np.sin(a), np.sin(d)], 1)
 
 KEYS = ('c', 'x', 'y', 'az', 'alt', 'col', 'g', 'dxr', 'dyr')
 def chunk(arg):
@@ -54,14 +59,21 @@ def one(fn):
         exptime = float(T['exptime'][0]); mjd = mjd_of(os.path.basename(fn)) + 0.5 * exptime / 86400.
         pix = np.unique(hp.ang2pix(32, T['ra_now'].astype(float), T['dec_now'].astype(float), lonlat=True, nest=True))
         G = np.concatenate([gaia_pix(p) for p in pix]); G = G[np.argsort(G['SOURCE_ID'])]
-        k = np.clip(np.searchsorted(G['SOURCE_ID'], T['gaia_sourceid']), 0, len(G) - 1); m = (G['SOURCE_ID'][k] == T['gaia_sourceid']) & np.isfinite(G['PMRA'][k]) & np.isfinite(G['PARALLAX'][k])
-        T = T[m]; cn = cn[m]; G = G[k[m]]
+        if len(G) < 200: return None
+        k = np.clip(np.searchsorted(G['SOURCE_ID'], T['gaia_sourceid']), 0, len(G) - 1); m = G['SOURCE_ID'][k] == T['gaia_sourceid']
+        ra_g, dec_g = gaia_epoch(G['RA'], G['DEC'], G['PMRA'], G['PMDEC'], G['PARALLAX'], G['REF_EPOCH'], mjd + 69.184 / 86400.)
+        if not m.all():                                   # identifier of another Gaia release: the catalog star at the same place at this epoch
+            un = np.flatnonzero(~m); ut = unit(T['ra_now'].astype(float), T['dec_now'].astype(float)); uc = ut.mean(0); uc /= np.linalg.norm(uc)
+            near = np.flatnonzero(unit(ra_g, dec_g) @ uc > np.cos(np.deg2rad(1.4)))                 # catalog stars on the field of the exposure
+            if len(near):
+                d, j = cKDTree(unit(ra_g[near], dec_g[near])).query(ut[un], distance_upper_bound=0.1 / 206264.8); f = np.isfinite(d); k[un[f]] = near[j[f]]; m[un[f]] = True
+        m &= np.bincount(k[m], minlength=len(G))[k] == 1            # one centroid per Gaia star
+        T = T[m]; cn = cn[m]; k = k[m]; G = G[k]; ra, dec = ra_g[k], dec_g[k]
         if len(T) < 200: return None
-        ra, dec = gaia_epoch(G['RA'], G['DEC'], G['PMRA'], G['PMDEC'], G['PARALLAX'], G['REF_EPOCH'], mjd + 69.184 / 86400.)
         az, alt = apparent_altaz(ra, dec, mjd, 'utc', SITE, LAM[band], PRES, TEMP)
-        col = (T['phot_bp_mean_mag'] - T['phot_rp_mean_mag']).astype('f4'); col[(T['phot_bp_mean_mag'] <= 0) | (T['phot_rp_mean_mag'] <= 0)] = np.nan
+        col = G['BP_RP'].astype('f4'); col[(col == 0) | ~np.isfinite(col)] = np.nan            # a missing color is 0 in the catalog files
         return dict(band=band, expnum=int(T['expnum'][0]), mjd=mjd, exptime=exptime, airmass=float(T['airmass'][0]), file=fn, c=cn.astype('i1'), x=T['x_fit'].astype('f4'),
-                    y=T['y_fit'].astype('f4'), az=az, alt=alt, col=col, g=T['phot_g_mean_mag'].astype('f4'), dxr=(T['x_fit'] - T['x_ref']).astype('f4'), dyr=(T['y_fit'] - T['y_ref']).astype('f4'))
+                    y=T['y_fit'].astype('f4'), az=az, alt=alt, col=col, g=G['PHOT_G_MEAN_MAG'].astype('f4'), dxr=(T['x_fit'] - T['x_ref']).astype('f4'), dyr=(T['y_fit'] - T['y_ref']).astype('f4'))
     except Exception as ex:
         return dict(error='%s: %s' % (os.path.basename(fn), repr(ex)[:120]))
 
@@ -99,6 +111,6 @@ if __name__ == '__main__':
         E['mjd'].unit = 'd'; E['exptime'].unit = 's'; E.meta['comments'] = ['exposures of the DECam star lists (fp_distort_decam.py); mjd: UTC at mid-exposure; e.npy indexes the rows']
         E.write(d + '/exposures.ecsv', format='ascii.ecsv', overwrite=True)
         json.dump(dict(camera='decam', band=b, ccdnames=CCDS, nx=2046, ny=4094, xc=1023.5, xs=1023., yc=2047.5, ys=2047., lam=LAM[b], pressure=PRES, temperature=TEMP, site=SITE, expkey='expnum',
-                       source='legacyzpts *-photom.fits, dr11-attic/zpt/decam; Gaia DR3 at epoch'), open(d + '/meta.json', 'w'), indent=1)
+                       gaia=gaia_release(), source='legacyzpts *-photom.fits, dr11-attic/zpt/decam; Gaia %s at epoch' % gaia_release()), open(d + '/meta.json', 'w'), indent=1)
         print('%s: %d exposures, %d stars' % (b, len(ns), sum(ns)), flush=True)
     print('EXTRACTDONE')

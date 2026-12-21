@@ -107,7 +107,7 @@ def attach_astrom_colors(survey, targetwcs, cat, T):
     gaia_ids = {}
     refcat = np.array([str(r).strip() for r in T.ref_cat]) if 'ref_cat' in T.get_columns() else None
     for k, (i, _) in enumerate(srcs):
-        if refcat is not None and refcat[i] == 'G3':
+        if refcat is not None and refcat[i][:1] == 'G' and refcat[i][1:].isdigit():      # G3, G4: identifiers that differ between releases fall to the position match below
             gaia_ids[int(T.ref_id[i])] = k
     if len(gaia_ids):
         for j in np.flatnonzero(C.ref_cat == 'G3'):

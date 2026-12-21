@@ -52,7 +52,7 @@ def main():
         print('   TPV header of %s read with astropy against q + G(q): rms %.4f mas, max %.4f mas' % (T['CCDNAME'][c].strip(), rms(d), np.abs(d).max()), flush=True)
     except Exception as ex: print('   TPV check not run:', repr(ex)[:120])
     ho = fits.Header()
-    for k in ('CAMERA', 'BAND', 'XC', 'XS', 'YC', 'YS', 'SCALE', 'STRETCH1', 'STRETCH2', 'STRETCH3', 'KDCR', 'KTAN3', 'KLAT1', 'KLAT3', 'COLREF', 'LAMBDA', 'PRESSURE', 'TEMPER', 'NWEATHER', 'NEXP', 'NSTAR', 'GMAX', 'EXPDEG', 'RFIELD', 'RMSX', 'RMSY', 'ORIGINX', 'ORIGINY', 'ORIGCCD', 'ORIGPX', 'ORIGPY', 'PTSOURCE'):
+    for k in ('CAMERA', 'BAND', 'XC', 'XS', 'YC', 'YS', 'SCALE', 'STRETCH1', 'STRETCH2', 'STRETCH3', 'KDCR', 'KTAN3', 'KLAT1', 'KLAT3', 'COLREF', 'LAMBDA', 'PRESSURE', 'TEMPER', 'NWEATHER', 'NEXP', 'GAIADR', 'NSTAR', 'GMAX', 'EXPDEG', 'RFIELD', 'RMSX', 'RMSY', 'ORIGINX', 'ORIGINY', 'ORIGCCD', 'ORIGPX', 'ORIGPY', 'PTSOURCE'):
         if k in h: ho[k] = (h[k], h.comments[k])
     ho['FDEGREE'] = (n, 'degree of the distortion function G'); ho['RSCALE'] = (RS, '[arcsec] G: terms (qx/RSCALE)^I (qy/RSCALE)^J'); ho['BINNING'] = (nb, '[pixel] bins of MAP')
     ho['PIXZERO'] = (0, 'pixel coordinates count from 0 (tractor convention)'); ho['SOURCE'] = os.path.basename(fn)
