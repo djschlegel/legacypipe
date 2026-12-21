@@ -26,9 +26,9 @@ def mjd_of(base):                                      # c4d_YYMMDD_HHMMSS: UT s
     return jdn - 2400001 + (hh + mi / 60. + ss / 3600.) / 24.
 
 CACHE = {}
-def gaia_pix(p):                                       # Gaia stars of one healpix pixel (nside 32), G < 18.1, a few pixels kept in memory
+def gaia_pix(p):                                       # Gaia stars of one healpix pixel (nside 32), G < 18.1, 48 pixels kept in memory
     if p not in CACHE:
-        if len(CACHE) >= 16: CACHE.pop(next(iter(CACHE)))
+        if len(CACHE) >= 48: CACHE.pop(next(iter(CACHE)))
         CACHE[p] = gaia_read_pix(p, GCOLS, 18.1)
     return CACHE[p]
 
@@ -61,14 +61,16 @@ def one(fn):
         G = np.concatenate([gaia_pix(p) for p in pix]); G = G[np.argsort(G['SOURCE_ID'])]
         if len(G) < 200: return None
         k = np.clip(np.searchsorted(G['SOURCE_ID'], T['gaia_sourceid']), 0, len(G) - 1); m = G['SOURCE_ID'][k] == T['gaia_sourceid']
-        ra_g, dec_g = gaia_epoch(G['RA'], G['DEC'], G['PMRA'], G['PMDEC'], G['PARALLAX'], G['REF_EPOCH'], mjd + 69.184 / 86400.)
         if not m.all():                                   # identifier of another Gaia release: the catalog star at the same place at this epoch
             un = np.flatnonzero(~m); ut = unit(T['ra_now'].astype(float), T['dec_now'].astype(float)); uc = ut.mean(0); uc /= np.linalg.norm(uc)
-            near = np.flatnonzero(unit(ra_g, dec_g) @ uc > np.cos(np.deg2rad(1.4)))                 # catalog stars on the field of the exposure
+            near = np.flatnonzero(np.abs(G['DEC'] - np.rad2deg(np.arcsin(uc[2]))) < 1.5); near = near[unit(G['RA'][near], G['DEC'][near]) @ uc > np.cos(np.deg2rad(1.4))]      # catalog stars on the field of the exposure
             if len(near):
-                d, j = cKDTree(unit(ra_g[near], dec_g[near])).query(ut[un], distance_upper_bound=0.1 / 206264.8); f = np.isfinite(d); k[un[f]] = near[j[f]]; m[un[f]] = True
+                Gn = G[near]; ra_n, dec_n = gaia_epoch(Gn['RA'], Gn['DEC'], Gn['PMRA'], Gn['PMDEC'], Gn['PARALLAX'], Gn['REF_EPOCH'], mjd + 69.184 / 86400.)
+                d, j = cKDTree(unit(ra_n, dec_n)).query(ut[un], distance_upper_bound=0.1 / 206264.8); f = np.isfinite(d); k[un[f]] = near[j[f]]; m[un[f]] = True
         m &= np.bincount(k[m], minlength=len(G))[k] == 1            # one centroid per Gaia star
-        T = T[m]; cn = cn[m]; k = k[m]; G = G[k]; ra, dec = ra_g[k], dec_g[k]
+        T = T[m]; cn = cn[m]; G = G[k[m]]
+        if len(T) < 200: return None
+        ra, dec = gaia_epoch(G['RA'], G['DEC'], G['PMRA'], G['PMDEC'], G['PARALLAX'], G['REF_EPOCH'], mjd + 69.184 / 86400.)
         if len(T) < 200: return None
         az, alt = apparent_altaz(ra, dec, mjd, 'utc', SITE, LAM[band], PRES, TEMP)
         col = G['BP_RP'].astype('f4'); col[(col == 0) | ~np.isfinite(col)] = np.nan            # a missing color is 0 in the catalog files

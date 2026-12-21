@@ -89,7 +89,11 @@ def gaia_read_pix(p, cols, gmax, color=False):
     gaia_astrom_ok; with color=True only stars that have a BP-RP.  Returns the columns `cols` (upper-case names)."""
     import fitsio
     F = fitsio.FITS('%s/healpix-%05d.fits' % (os.environ['GAIA_CAT_DIR'], p))[1]; have = F.get_colnames(); x = [c for c in GAIA_EXTRA if c in have]
-    G = F.read(columns=list(dict.fromkeys(list(cols) + ['PHOT_G_MEAN_MAG', 'PMRA', 'PMDEC', 'PARALLAX'] + (['BP_RP'] if color else []) + x)))
+    need = list(dict.fromkeys(list(cols) + ['PHOT_G_MEAN_MAG', 'PMRA', 'PMDEC', 'PARALLAX'] + (['BP_RP'] if color else []) + x))
+    if F.get_nrows() <= 300000: G = F.read(columns=need)
+    else:                                              # a pixel of a dense field has millions of fainter rows: the magnitude column first, then the rows wanted
+        g = F.read(columns=['PHOT_G_MEAN_MAG'])['PHOT_G_MEAN_MAG']; rows = np.flatnonzero((g < gmax) & (g > 0))
+        G = F.read(columns=need, rows=rows) if len(rows) else F.read(columns=need, rows=[0])[:0]
     ok = (G['PHOT_G_MEAN_MAG'] < gmax) & (G['PHOT_G_MEAN_MAG'] > 0) & gaia_astrom_ok(G['PMRA'], G['PMDEC'], G['PARALLAX'], G['ASTROMETRIC_PARAMS'] if 'ASTROMETRIC_PARAMS' in x else None,
                                                                                    G['UNRELIABLE_ASTROMETRY'] if 'UNRELIABLE_ASTROMETRY' in x else None)
     if color: ok &= np.isfinite(G['BP_RP']) & (G['BP_RP'] != 0)

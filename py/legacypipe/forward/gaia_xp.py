@@ -7,7 +7,7 @@ One row per source, rows of a file and the files themselves in increasing source
   source_id                        int64
   bp_coefficients                  51 x float64   coefficients of the BP spectrum on the DR4 basis (cubic B-splines)
   bp_coefficient_errors            51 x float32
-  bp_coefficient_correlations      1275 x float32 (upper triangle of the correlation matrix, column by column)
+  bp_coefficient_correlations      1275 x float32 (off-diagonal elements of the correlation matrix, packed as in the Gaia archive)
   bp_standard_deviation, bp_chi_squared, bp_n_relevant_bases, bp_n_parameters (51)
   rp_...                           the same for RP, with 55 coefficients and 1485 correlations
   spec_proc_flag                   int32
