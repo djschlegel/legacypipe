@@ -1,6 +1,6 @@
 """Star lists for the DECam static distortion solution (fp_distort.py) from the per-star files of the DR11 zero-point fits
 (legacyzpts *-photom.fits), read in place: pixel centroids x_fit, y_fit per CCD and the Gaia source identifier.  The Gaia
-position is recomputed here from the Gaia catalog (GAIA_CAT_DIR, release GAIA_CAT_VER) with proper motion and parallax at
+position is recomputed here from the Gaia catalog ($FORWARD_GAIA_DIR/healpix) with proper motion and parallax at
 mid-exposure, then moved to apparent azimuth and refracted altitude.  The files' ra_now, dec_now are used only to find the
 catalog files and to find the stars whose identifier differs between Gaia releases (about 2% from DR3 to DR4): those are
 matched by position, within 0.1 arcsec at the epoch.  G and BP-RP are taken from the Gaia catalog, not from the files.
@@ -12,7 +12,7 @@ import sys, os, re, json, numpy as np, fitsio, multiprocessing as mp
 import healpy as hp
 from scipy.spatial import cKDTree
 from legacypipe.forward.fp_distort import apparent_altaz, gaia_epoch, gaia_read_pix, gaia_release
-GAIA = os.environ['GAIA_CAT_DIR']; GCOLS = ['SOURCE_ID', 'RA', 'DEC', 'PMRA', 'PMDEC', 'PARALLAX', 'REF_EPOCH', 'PHOT_G_MEAN_MAG', 'BP_RP']
+GCOLS = ['SOURCE_ID', 'RA', 'DEC', 'PMRA', 'PMDEC', 'PARALLAX', 'REF_EPOCH', 'PHOT_G_MEAN_MAG', 'BP_RP']
 SITE = (-70.806525, -30.169661, 2207.)                # Blanco telescope: East longitude, latitude [deg], height [m]
 LAM = dict(g=0.48, r=0.64, i=0.78, z=0.92, Y=0.99); PRES, TEMP = 778., 12.
 CCDS = ['N%d' % k for k in range(1, 32)] + ['S%d' % k for k in range(1, 32)]; CI = {n: k for k, n in enumerate(CCDS)}

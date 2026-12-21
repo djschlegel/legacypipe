@@ -225,6 +225,7 @@ a = p.parse_args()
 if a.ccd_astro != 'off' and a.astro_map != 'gp': sys.exit('--ccd-astro needs --astro-map gp')
 INSTR = a.instrument; PIX0 = 0.262
 from legacypipe.forward import fppaths
+fppaths.gaia_legacypipe_env()                       # legacypipe's GaiaCatalog reads $FORWARD_GAIA_DIR/healpix
 if a.calib_run: os.umask(0o027)          # products: group may read, others not
 if INSTR == 'lsst':
     from legacypipe.forward import fp_lsst; import types
@@ -371,7 +372,9 @@ LRED = {'g': 550., 'r': 720., 'z': 1000.}     # [nm] red end of each band: wavel
 # the fit: g 0.015 (1272372) and 0.019 (808620); r 0.027 (724411); z 0.053 (724417).  Override with --moderr.
 MODERR = {'g': 0.017, 'r': 0.027, 'z': 0.053}
 SITE_LAT = -30.16527778   # [deg] CTIO (camera/site parameter)
-BPRP_ZP = 0.357          # observed Gaia BP-RP (Vega) minus library synthetic BP-RP (AB); bprp_calib.py
+# observed Gaia BP-RP (Vega) minus library synthetic BP-RP (AB): DR3 from DR11 point sources (studies/bprp_calib.py); DR4 = DR3 + 0.007,
+# the median DR4 - DR3 BP-RP of the same stars (13 < G < 17, the same within 0.001 mag from BP-RP 0 to 3.5; studies/gaia_phot_cmp.py)
+BPRP_ZP = {'DR3': 0.357, 'DR4': 0.364}.get(fppaths.gaia_release(), 0.364)
 REFCOL = (0.79, 0.37)    # reference star (g-r, r-z) used when no color is available
 def starlib_file(band):
     return fppaths.static(INSTR, 'starlib', 'starlib-%s.fits' % (('lsst-' if INSTR == 'lsst' else '') + band))
@@ -2790,7 +2793,7 @@ if __name__ == '__main__':
     sums_ = psf_sums(Pfin_[0], ana, CTX['W'] if a.wing_grid else None)
     print('PSF normalization: 1 within %.2f arcsec; integral within it %.5f, over the whole sky %.4f, over 63 x 63 pixels %.4f, over the stamp %.4f' %
           (RNORM, sums_['norm'], sums_['sky'], sums_['b63'], sums_['stamp']), flush=True)
-    hdr = dict(GAIADR=('DR' + os.environ.get('GAIA_CAT_VER', '3'), 'Gaia release of the reference stars'), INSTRUME=('LSSTCam' if INSTR == 'lsst' else 'DECam', 'camera'), RUWEMAX=(RUWE_MAX, 'Gaia stars used: RUWE below this'), IPDFMAX=(IPD_MULTI_MAX, '[%] Gaia stars used: ipd_frac_multi_peak at most this'), EXPNUM=(a.expnum, 'exposure number (LSSTCam: visit)'), BAND=(band, 'filter'), LREF=(LREF[band], '[nm] reference wavelength'),
+    hdr = dict(GAIADR=(fppaths.gaia_release(), 'Gaia release of the reference stars'), INSTRUME=('LSSTCam' if INSTR == 'lsst' else 'DECam', 'camera'), RUWEMAX=(RUWE_MAX, 'Gaia stars used: RUWE below this'), IPDFMAX=(IPD_MULTI_MAX, '[%] Gaia stars used: ipd_frac_multi_peak at most this'), EXPNUM=(a.expnum, 'exposure number (LSSTCam: visit)'), BAND=(band, 'filter'), LREF=(LREF[band], '[nm] reference wavelength'),
                ANA_FWHM=(ana[0], '[arcsec] analytic core FWHM'), ANA_BETA=(ana[1], 'analytic core Moffat index'),
                ANA_FW=(ana[2], 'fraction of the analytic flux in the wing profile'), ANA_AW=(ana[3], '[arcsec] wing Moffat scale'),
                ANA_BW=(ana[4], 'wing Moffat index (wings fall as r^(-2 ANA_BW))'),
@@ -2896,7 +2899,7 @@ if __name__ == '__main__':
         if c_ in CTX.get('smooth_grid', {}): smooth_.append(CTX['smooth_grid'][c_]); continue
         v_ = fp_terms(xi_, eta_, a.deg).T @ apoly_ + astro_map_at(xi_, eta_, c_)
         smooth_.append(v_.T.reshape(2, *g_['node_xi'].shape))
-    ahdr = dict(GAIADR=('DR' + os.environ.get('GAIA_CAT_VER', '3'), 'Gaia release of the reference stars'), INSTRUME=('LSSTCam' if INSTR == 'lsst' else 'DECam', 'camera'), EXPNUM=(a.expnum, 'exposure number (LSSTCam: visit)'), BAND=(band, 'filter'), MJD=(float(G0_['mjd']), 'mid-exposure'),
+    ahdr = dict(GAIADR=(fppaths.gaia_release(), 'Gaia release of the reference stars'), INSTRUME=('LSSTCam' if INSTR == 'lsst' else 'DECam', 'camera'), EXPNUM=(a.expnum, 'exposure number (LSSTCam: visit)'), BAND=(band, 'filter'), MJD=(float(G0_['mjd']), 'mid-exposure'),
                 RA_BORE=(float(G0_['rb']), '[deg] tangent point of (xi, eta): the boresight'), DEC_BORE=(float(G0_['db']), '[deg] tangent point'),
                 HA_BORE=(float(G0_['ha_b']), '[deg] hour angle of the boresight at mid-exposure'), SITELAT=(SITE_LAT, '[deg] latitude of the telescope'),
                 PRESSURE=(float(G0_['pressure']), '[hPa] header PRESSURE'), OUTTEMP=(float(G0_['outtemp']), '[C] header OUTTEMP'),

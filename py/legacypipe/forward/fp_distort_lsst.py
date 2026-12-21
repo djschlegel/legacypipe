@@ -1,5 +1,5 @@
 """Star lists for the LSSTCam static distortion solution (fp_distort.py) from Rubin's DP2 source catalog (files of
-dp2_fetch_sources.py): pixel centroids x, y per detector.  Rubin's ra, dec are used only to match each source to Gaia (GAIA_CAT_DIR, release GAIA_CAT_VER);
+dp2_fetch_sources.py): pixel centroids x, y per detector.  Rubin's ra, dec are used only to match each source to Gaia ($FORWARD_GAIA_DIR/healpix);
 the Gaia position at mid-exposure (proper motion and parallax) is then moved to apparent azimuth and refracted altitude.
 usage: python -m legacypipe.forward.fp_distort_lsst SELECTION.ecsv SOURCEROOT OUTROOT NPROC      writes OUTROOT/<band>/"""
 import sys, os, json, numpy as np, fitsio, healpy as hp, multiprocessing as mp
@@ -7,7 +7,7 @@ from scipy.spatial import cKDTree
 from legacypipe.forward.fp_distort import apparent_altaz, gaia_epoch, gaia_read_pix, gaia_release
 SITE = (-70.749417, -30.244639, 2663.)                # Rubin Observatory: East longitude, latitude [deg], height [m]
 LAM = dict(u=0.37, g=0.48, r=0.62, i=0.754, z=0.869, y=0.971); PRES, TEMP = 742., 10.
-GAIA = os.environ['GAIA_CAT_DIR']; GCOLS = ['SOURCE_ID', 'RA', 'DEC', 'PMRA', 'PMDEC', 'PARALLAX', 'REF_EPOCH', 'PHOT_G_MEAN_MAG', 'BP_RP']
+GCOLS = ['SOURCE_ID', 'RA', 'DEC', 'PMRA', 'PMDEC', 'PARALLAX', 'REF_EPOCH', 'PHOT_G_MEAN_MAG', 'BP_RP']
 RAFTS = ['R01', 'R02', 'R03', 'R10', 'R11', 'R12', 'R13', 'R14', 'R20', 'R21', 'R22', 'R23', 'R24', 'R30', 'R31', 'R32', 'R33', 'R34', 'R41', 'R42', 'R43']
 CCDS = ['%s_S%d%d' % (r, i, j) for r in RAFTS for i in range(3) for j in range(3)]          # detector number = index (R22_S11 = 94)
 KEYS = ('c', 'x', 'y', 'az', 'alt', 'col', 'g'); CACHE = {}

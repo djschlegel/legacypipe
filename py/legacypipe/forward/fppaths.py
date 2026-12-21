@@ -9,9 +9,11 @@ The top-level directories come only from environment variables; the layout below
   FORWARD_REFCAT_DIR   Tractor catalogs of a previous reduction (<AAA>/tractor-<brick>.fits below it): the input star
                        colors and the neighbors of the PSF stars
   FORWARD_WORK_DIR     outputs that are not calibrations: fit diagnostics, test-brick runs, logs, download staging
-  GAIA_CAT_DIR         Gaia catalog by HEALPix pixel (healpix-<NNNNN>.fits, nside 32, nested), with GAIA_CAT_VER the release (4);
-                       forward_env.sh sets both from FORWARD_GAIA_DIR (the release directory: healpix/ below it) and FORWARD_GAIA_VER
+  FORWARD_GAIA_DIR     the directory of one Gaia release; everything Gaia is read below it and from nowhere else:
+                       healpix/healpix-<NNNNN>.fits   the catalog by HEALPix pixel (nside 32, nested): the form legacypipe reads
+                       parquet/Spectroscopy/XpContinuousMeanSpectrum/, index/   the BP/RP spectra and the index of their files (gaia_xp.py)
 optional
+  FORWARD_GAIA_VER         number of the Gaia release in FORWARD_GAIA_DIR (default 4)
   FORWARD_DATA_WRITE_DIR   FORWARD_DATA_DIR through a mount that allows writing (ingest of new images); default FORWARD_DATA_DIR
   FORWARD_CALIB_ALIASES    other names of FORWARD_CALIB_DIR (other mounts), colon-separated: recognized when a path is
                            stored relative to the calibration root
@@ -46,6 +48,19 @@ def calib_dir(): return root('FORWARD_CALIB_DIR')
 def cp_dir(): return root('FORWARD_CP_DIR')
 def refcat_dir(): return root('FORWARD_REFCAT_DIR')
 def work_dir(): return root('FORWARD_WORK_DIR')
+def gaia_dir():
+    """The directory of the Gaia release (FORWARD_GAIA_DIR)."""
+    return root('FORWARD_GAIA_DIR')
+def gaia_release():
+    """Name of the Gaia release in gaia_dir(): 'DR4' unless FORWARD_GAIA_VER says otherwise."""
+    return 'DR' + (os.environ.get('FORWARD_GAIA_VER', '').strip() or '4')
+def gaia_healpix(pix=None):
+    """The directory of the catalog by HEALPix pixel (nside 32, nested), or the file of one pixel."""
+    d = os.path.join(gaia_dir(), 'healpix')
+    return d if pix is None else os.path.join(d, 'healpix-%05d.fits' % pix)
+def gaia_legacypipe_env():
+    """Point legacypipe's own Gaia variables (read by legacypipe.gaiacat.GaiaCatalog) at the same catalog."""
+    os.environ.update(GAIA_CAT_DIR=gaia_healpix(), GAIA_CAT_PREFIX='healpix', GAIA_CAT_SCHEME='nested', GAIA_CAT_VER=gaia_release()[2:])
 def makedirs(d):
     """Directories readable by the group, closed to others, new files inherit the group."""
     made = []

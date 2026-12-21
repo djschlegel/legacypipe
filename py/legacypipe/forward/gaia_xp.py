@@ -27,7 +27,7 @@ Sampled spectra (what `sample` writes, and XpStore.sampled returns): FITS, reada
   unchanged but its error wrong by -20% to +40% depending on the wavelength; full: the correlation matrices were read); XPBASIS, XPTRUNC
   (options given to GaiaXPy)
 
-usage (needs pyarrow; `sample` and XpStore.sampled need GaiaXPy; --cone needs healpy and the catalog in GAIA_CAT_DIR):
+usage (needs pyarrow; `sample` and XpStore.sampled need GaiaXPy; --cone needs healpy and the catalog in $FORWARD_GAIA_DIR/healpix):
   python -m legacypipe.forward.gaia_xp index [--threads 32] [--xp-dir DIR] [--out FILE]
   python -m legacypipe.forward.gaia_xp sample OUT.fits (--ids FILE | --cone RA DEC RADIUS [--gmax G]) [--step 2] [--full-errors] [--threads 8]
       --ids FILE: text file of source_id, one per line, or a FITS table with a column source_id or SOURCE_ID
@@ -164,7 +164,8 @@ class XpStore:
 def write_sampled(fn, S, release=None):
     """Write the result of XpStore.sampled as the FITS file described at the top."""
     import fitsio
-    rel = release or 'DR' + os.environ.get('GAIA_CAT_VER', os.environ.get('FORWARD_GAIA_VER', '4')); n = len(S['source_id'])
+    from legacypipe.forward import fppaths
+    rel = release or fppaths.gaia_release(); n = len(S['source_id'])
     d = np.zeros(n, dtype=[('SOURCE_ID', 'i8'), ('FLUX', 'f4', (len(S['wave']),)), ('FLUX_ERROR', 'f4', (len(S['wave']),)), ('HAS_BP', '?'), ('HAS_RP', '?'), ('BP_STD', 'f4'), ('RP_STD', 'f4')])
     d['SOURCE_ID'] = S['source_id']; d['FLUX'] = S['flux']; d['FLUX_ERROR'] = S['flux_error']; d['HAS_BP'] = S['has_bp']; d['HAS_RP'] = S['has_rp']; d['BP_STD'] = S['bp_standard_deviation']; d['RP_STD'] = S['rp_standard_deviation']
     hdr = [dict(name='GAIADR', value=rel, comment='Gaia release of the spectra'), dict(name='ERRKIND', value=S['error_kind'], comment='diagonal: coefficient correlations set to 0'),
@@ -229,11 +230,12 @@ def build_index(root, out, threads=32):
     return len(R), miss, disjoint
 
 def cone_ids(ra, dec, radius, gmax=None):
-    """source_id of the catalog sources (GAIA_CAT_DIR, HEALPix files) within radius [deg] of ra, dec [deg]."""
+    """source_id of the catalog sources ($FORWARD_GAIA_DIR/healpix) within radius [deg] of ra, dec [deg]."""
     import healpy as hp, fitsio
+    from legacypipe.forward import fppaths
     v0 = hp.ang2vec(ra, dec, lonlat=True); out = []
     for p in hp.query_disc(32, v0, np.deg2rad(radius), inclusive=True, nest=True):
-        G = fitsio.read('%s/healpix-%05d.fits' % (os.environ['GAIA_CAT_DIR'], p), columns=['SOURCE_ID', 'RA', 'DEC', 'PHOT_G_MEAN_MAG'])
+        G = fitsio.read(fppaths.gaia_healpix(int(p)), columns=['SOURCE_ID', 'RA', 'DEC', 'PHOT_G_MEAN_MAG'])
         ok = hp.ang2vec(G['RA'], G['DEC'], lonlat=True) @ v0 >= np.cos(np.deg2rad(radius))
         if gmax is not None: ok &= (G['PHOT_G_MEAN_MAG'] > 0) & (G['PHOT_G_MEAN_MAG'] < gmax)
         out.append(G['SOURCE_ID'][ok])

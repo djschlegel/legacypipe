@@ -70,8 +70,9 @@ def apparent_altaz(ra, dec, mjd, scale, site, lam_um, P_hPa, T_C):
     return az, alt + refraction(0.5 * np.pi - alt, lam_um, P_hPa, T_C)
 
 def gaia_release():
-    """Name of the Gaia release in GAIA_CAT_DIR, from GAIA_CAT_VER (both set by forward_env.sh): 'DR4', 'DR3'."""
-    return 'DR' + os.environ.get('GAIA_CAT_VER', '3')
+    """Name of the Gaia release of the catalog (fppaths.gaia_release): 'DR4', 'DR3'."""
+    from legacypipe.forward import fppaths
+    return fppaths.gaia_release()
 
 def gaia_astrom_ok(pmra, pmdec, parallax, params=None, unreliable=None):
     """Gaia stars usable as astrometric references: a proper motion and a parallax (a missing value is 0 or NaN in the
@@ -85,13 +86,22 @@ def gaia_astrom_ok(pmra, pmdec, parallax, params=None, unreliable=None):
 
 GAIA_EXTRA = ('ASTROMETRIC_PARAMS', 'UNRELIABLE_ASTROMETRY')        # DR4 only
 def gaia_read_pix(p, cols, gmax, color=False):
-    """Reference stars of one HEALPix pixel (nside 32, nested; $GAIA_CAT_DIR/healpix-<NNNNN>.fits) with G < gmax that pass
-    gaia_astrom_ok; with color=True only stars that have a BP-RP.  Returns the columns `cols` (upper-case names)."""
+    """Reference stars of one HEALPix pixel (nside 32, nested) of the Gaia catalog, $FORWARD_GAIA_DIR/healpix/healpix-<NNNNN>.fits,
+    with G < gmax that pass gaia_astrom_ok; with color=True only stars that have a BP-RP.  Returns the columns `cols`
+    (upper-case names).  A pixel of a dense field has millions of fainter rows (4 GB in the LMC): there the file is
+    mapped into memory, the magnitude column read, and then only the rows wanted (2 to 6 s; 30 s through fitsio)."""
     import fitsio
-    F = fitsio.FITS('%s/healpix-%05d.fits' % (os.environ['GAIA_CAT_DIR'], p))[1]; have = F.get_colnames(); x = [c for c in GAIA_EXTRA if c in have]
+    from legacypipe.forward import fppaths
+    fn = fppaths.gaia_healpix(p); F = fitsio.FITS(fn)[1]; have = F.get_colnames(); x = [c for c in GAIA_EXTRA if c in have]; n = F.get_nrows()
     need = list(dict.fromkeys(list(cols) + ['PHOT_G_MEAN_MAG', 'PMRA', 'PMDEC', 'PARALLAX'] + (['BP_RP'] if color else []) + x))
-    if F.get_nrows() <= 300000: G = F.read(columns=need)
-    else:                                              # a pixel of a dense field has millions of fainter rows: the magnitude column first, then the rows wanted
+    dt = F.get_rec_dtype()[0] if n > 300000 else None
+    if dt is None: G = F.read(columns=need)
+    elif dt.itemsize == F.read_header()['NAXIS1'] and all(c in dt.names for c in need):          # a plain binary table: rows of fixed width
+        mm = np.memmap(fn, dtype=dt, mode='r', offset=F.get_info()['data_start'], shape=(n,)); g = np.array(mm['PHOT_G_MEAN_MAG']); sub = mm[np.flatnonzero((g < gmax) & (g > 0))]
+        G = np.empty(len(sub), dtype=[(c, dt[c]) for c in need])
+        for c in need: G[c] = sub[c]
+        del sub, mm
+    else:
         g = F.read(columns=['PHOT_G_MEAN_MAG'])['PHOT_G_MEAN_MAG']; rows = np.flatnonzero((g < gmax) & (g > 0))
         G = F.read(columns=need, rows=rows) if len(rows) else F.read(columns=need, rows=[0])[:0]
     ok = (G['PHOT_G_MEAN_MAG'] < gmax) & (G['PHOT_G_MEAN_MAG'] > 0) & gaia_astrom_ok(G['PMRA'], G['PMDEC'], G['PARALLAX'], G['ASTROMETRIC_PARAMS'] if 'ASTROMETRIC_PARAMS' in x else None,

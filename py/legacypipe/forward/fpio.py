@@ -106,7 +106,7 @@ STAR_UNITS = dict(expnum='', ccd='', sid='', half='', g='mag', gmag_gaia='mag', 
                   ddec_free='mas', map_e='mas', map_n='mas', aff_k='', aff_g1='', aff_g2='', clipped='', nmask='pixel', ast_e='mas', ast_n='mas', mom_xx='arcsec2', mom_yy='arcsec2', mom_xy='arcsec2',
                   sub='', bad='', dra_fit='mas', ddec_fit='mas', dofin='', chi2in_ours='', chi2infree_ours='', chi2w_ours='', chi2wfree_ours='', chi2w_psfex='', chi2wfree_psfex='', neff='pixel',
                   chi2in_psfex='', chi2infree_psfex='', flux='nanomaggy', flux_sky='nanomaggy', pixarea='', flux_psfex='nanomaggy', sky='nanomaggy', sky_wide='nanomaggy', nsky_wide='pixel')
-STAR_DESC = dict(expnum='DECam exposure number', ccd='CCD name', sid='Gaia DR3 source_id (-1: not a Gaia source)',
+STAR_DESC = dict(expnum='DECam exposure number', ccd='CCD name', sid='Gaia source_id of the release GAIADR (-1: not a Gaia source)',
                  half='0 Gaia, in the fit; 1 Gaia, held out; 2 non-Gaia, held out; 3 non-Gaia, in the fit',
                  sub='random half (0 or 1) used for split-half checks', bad='center fit failed (non-Gaia); not used',
                  dra_fit='fitted center minus DR11 position, East (non-Gaia stars)', ddec_fit='the same, North',
