@@ -28,9 +28,9 @@ two cameras whose exposure numbers could coincide must not be listed together.
 A CCD whose exposure has both files gets
 
   - its PSF from the PSF file (FpPixelizedPsf, a pixelized PSF evaluated at
-    any CCD position; a constant-PSF copy can also return the PSF for the
-    color of a given source: tractor PointSource._getPsf hook
-    getPsfForSource), and
+    any CCD position), or with $LEGACYPIPE_FORWARD_COLOR_PSF set the PSF of
+    the color of each point source (tractor PointSource._getPsf hook
+    getPsfForSource; in the blob fits through fp_optimizer), and
   - a correction to its WCS (FpAstromCorr: static astrometric map, smooth
     correction of the exposure, and the centroid shift of a source of known
     color through LegacySurveyWcs.positionToPixel).
@@ -124,6 +124,17 @@ _calibs = {}
 def bf_enabled():
     return os.environ.get(BF_ENV, '').strip().lower() not in ('0', 'off', 'no', 'false')
 
+def bf_applies(model, peak, counts):
+    '''Does a point source of these counts, whose unit-flux image has this peak, get a brighter-fatter term?'''
+    if model is None or not counts > 0 or not bf_enabled():
+        return False
+    cal = get_fp_calib(model.expnum)
+    ccd = model.ccdname
+    if cal.bfamp.get(ccd, cal.bfamp.get('ALL')) is None or ccd not in cal.ccds:
+        return False
+    eper, gain, skye = cal.ccds[ccd]
+    return counts * float(peak) * eper * gain >= BF_MIN_E
+
 def bf_charge_term(model, unit, counts):
     '''
     Brighter-fatter term [image units, nanomaggies] to add to counts x unit for
@@ -131,17 +142,13 @@ def bf_charge_term(model, unit, counts):
     stamp of any shape (the charge is the source's own plus the sky of the
     CCD; other sources are not included).  None when off or negligible.
     '''
-    if model is None or not counts > 0 or not bf_enabled():
+    if not bf_applies(model, np.max(unit), counts):
         return None
     cal = get_fp_calib(model.expnum)
     ccd = model.ccdname
     amp = cal.bfamp.get(ccd, cal.bfamp.get('ALL'))
-    if amp is None or ccd not in cal.ccds:
-        return None
     eper, gain, skye = cal.ccds[ccd]
     cv = eper * gain
-    if counts * float(np.max(unit)) * cv < BF_MIN_E:
-        return None
     from scipy.signal import fftconvolve
     KR, KT, k = cal.bfk
     P = k + 1
@@ -359,6 +366,8 @@ class FpPsfModel(object):
         self.offy = 0.
         # CCD position of the PSF that bases() returns
         self.cx, self.cy = float(cx), float(cy)
+        # color of the source that at() is for (None: the reference color)
+        self.color = None
         self._base = None
 
     def copy(self):
@@ -367,6 +376,7 @@ class FpPsfModel(object):
     def shifted(self, dx, dy):
         c = FpPsfModel(self.expnum, self.ccdname, self.half, self.fwhm, self.cx, self.cy)
         c.offx, c.offy = self.offx, self.offy
+        c.color = self.color
         c._base = self._base
         c.shift(dx, dy)
         return c
@@ -381,8 +391,13 @@ class FpPsfModel(object):
         img = cal.psf_image(self.ccdname, float(x), float(y), half=self.half, sed=sed)
         return img * halo_taper(self.half, cal.pix)
 
+    def for_color(self, color):
+        c = self.shifted(0., 0.)
+        c.color = color
+        return c
+
     def at(self, x, y):
-        return self.at_ccd(x + self.offx, y + self.offy)
+        return self.at_ccd(x + self.offx, y + self.offy, color=self.color)
 
     def bases(self):
         if self._base is None:
@@ -412,10 +427,24 @@ class _FpPsfMixin(object):
 
     def hashkey(self):
         m = self.psfex
-        return ('FpPixelizedPsf', m.expnum, m.ccdname, m.offx, m.offy)
+        return ('FpPixelizedPsf', m.expnum, m.ccdname, m.offx, m.offy, None if m.color is None else color_key(m.color))
 
     def chargeTerm(self, unit, counts):
         return bf_charge_term(self.psfex, unit, counts)
+
+    def hasChargeTerm(self, counts):
+        return bf_applies(self.psfex, self.psfex.bases().max(), counts)
+
+    def getPsfForSource(self, src):
+        '''The same PSF model for the color the source's position carries (tractor PointSource hook).'''
+        if not os.environ.get(COLOR_PSF_ENV):
+            return self
+        color = getattr(src.getPosition(), 'color', None)
+        if color is None:
+            return self
+        m = self.psfex.for_color(color)
+        m.fwhm = self.psfex.fwhm
+        return self.__class__(None, psfex=m)
 
 from tractor.psfex import PixelizedPsfEx
 from tractor.psf import PixelizedPSF
@@ -437,6 +466,8 @@ class FpConstantPsf(PixelizedPSF):
         return 'FpConstantPsf'
     def chargeTerm(self, unit, counts):
         return bf_charge_term(self.model, unit, counts)
+    def hasChargeTerm(self, counts):
+        return bf_applies(self.model, self.img.max(), counts)
     def copy(self):
         return self.__class__(self.img.copy(), model=self.model, x=self.x, y=self.y)
     def getPsfForSource(self, src):

@@ -173,6 +173,11 @@ def one_blob(args):
             from tractor.gpu_optimizer import GpuOptimizer
             opt = GpuOptimizer('numpy')
 
+        if os.environ.get('LEGACYPIPE_FORWARD_RUN'):
+            # PSF models that depend on the source (its SED, its flux)
+            from legacypipe.forward.fp_optimizer import ForwardOptimizer
+            opt = ForwardOptimizer('cupy' if is_gpu else 'numpy')
+
         # if use_ceres:
         #     from tractor.ceres_optimizer import CeresOptimizer
         #     ceres_optimizer = CeresOptimizer()
