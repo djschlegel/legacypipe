@@ -369,6 +369,9 @@ class HscImage(LegacySurveyImage):
     def read_invvar(self, dq=None, **kwargs):
         # HSC has a VARIANCE map (not a weight map)
         v = self._read_fits(self.wtfn, self.wt_hdu, **kwargs)
+        return self._var_to_invvar(v, dq=dq)
+
+    def _var_to_invvar(self, v, dq=None):
         iv = np.zeros(v.shape, np.float32)
         ok = np.isfinite(iv) * (v > 0)
         iv[ok] = 1./v[ok]

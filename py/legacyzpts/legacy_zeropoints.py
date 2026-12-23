@@ -38,7 +38,7 @@ def debug(*args):
 
 CAMERAS=['decam','mosaic','90prime','megaprime', 'hsc', 'panstarrs', 'wiro', 'suprimecam',
          'lsstcomcam', 'comcam', 'lsstcam', 'lsstcoadd', 'nisp', 'vis', 'quicklook',
-         'quicklook2']
+         'quicklook2', 'lsstzip']
 
 def ptime(text,t0):
     tnow=Time()
@@ -938,6 +938,7 @@ def set_ccd_metadata(ccds, img, primhdr, hdr):
                 'image_hdu': 'hdu',
                 'mjd_obs': 'mjdobs',
     }
+    maxlen = { 'procdate': 19 }
     for key in ['image_filename', 'image_hdu', 'camera', 'expnum', 'plver', 'procdate',
                 'plprocid', 'ccdname', 'propid', 'exptime', 'mjd_obs',
                 'pixscale', 'width', 'height', 'fwhm', 'filter']:
@@ -945,6 +946,8 @@ def set_ccd_metadata(ccds, img, primhdr, hdr):
         print('Setting', key, '=', val)
         if val is None:
             continue
+        if key in maxlen:
+            val = val[maxlen[key]]
         ccds[key] = val
 
     ra_bore, dec_bore = img.get_radec_bore(primhdr, hdr)

@@ -1087,7 +1087,7 @@ class LegacySurveyData(object):
         from legacypipe.panstarrs import PanStarrsImage
         from legacypipe.wiro   import WiroImage
         from legacypipe.suprime import SuprimeImage
-        from legacypipe.lsst import LsstImage, LsstCoaddImage
+        from legacypipe.lsst import LsstImage, LsstCoaddImage, LsstZip
         from legacypipe.euclid import NispImage, VisImage
         from legacypipe.spherex import SphereXImage
 
@@ -1151,6 +1151,7 @@ class LegacySurveyData(object):
             'lsst': LsstImage,
             'lsstcam': LsstImage,
             'lsstcoadd': LsstCoaddImage,
+            'lsstzip': LsstZip,
             'comcam': LsstImage,
             'nisp': NispImage,
             'vis': VisImage,

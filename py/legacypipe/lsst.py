@@ -267,6 +267,125 @@ class LsstImage(HscImage):
         new_dq |= (DQ_BITS['cr']      * ((dq &  cr_bits) != 0))
         return new_dq
 
+
+import zipfile
+import tempfile
+import fitsio
+
+class LsstZip(LsstImage):
+    def __init__(self, survey, ccd, image_fn=None, image_hdu=None, **kwargs):
+        print('LsstZip: fn', image_fn, 'hdu', image_hdu)
+        # visit_image_LSSTCam_i_2026010100239_001.fits
+        # if ccd is None:
+        #     self.ccd_num = image_hdu
+        # else:
+        #     self.ccd_num = int(ccd.ccdname, 10)
+
+        if image_fn is not None:
+            imgfn = os.path.join(survey.get_image_dir(), image_fn)
+        else:
+            imgfn = ccd.image_filename.strip()
+            imgfn = os.path.join(survey.get_image_dir(), imgfn)
+
+        # Open zipfile, get contents
+        self.zip = zipfile.ZipFile(imgfn)
+        names = self.zip.namelist()
+        #print('zip file contents:', names)
+        hdus = []
+        for name in names:
+            # visit_image_LSSTCam_i_2026010100239_186.fits
+            assert(name.endswith('.fits'))
+            assert(name.startswith('visit_image'))
+            words = name.replace('.fits', '').split('_')
+            # "001"
+            hdustr = words[-1]
+            hdus.append(hdustr)
+
+        self.tempdir = None
+        self.tempfile = None
+
+        self.hdus = None
+
+        save_hdu = None
+        if ccd is None and image_hdu is None:
+            self.hdus = hdus
+            print('HDUs:', self.hdus)
+
+        else:
+            hdu = image_hdu
+            if ccd is not None:
+                hdu = ccd.image_hdu
+            print('HDU:', hdu)
+            hdustr = '%03i' % int(str(hdu), 10)
+            i = hdus.index(hdustr)
+            self.zipname = names[i]
+            print('Zip name', self.zipname)
+            #self.hdu = 0
+            image_hdu = 'IMAGE'
+            #image_hdu = hdu
+            save_hdu = hdu
+
+        super().__init__(survey, ccd, image_fn=image_fn, image_hdu=image_hdu, **kwargs)
+
+        if save_hdu is not None:
+            self.hdu = save_hdu
+
+    def read_image_fits(self):
+        '''
+        Returns a fitsio.FITS object for this image file.
+        '''
+        if self._fits is not None:
+            return self._fits
+        if self.tempfile is None:
+            # unzip to temp file
+            self.tempdir = tempfile.TemporaryDirectory(
+                # DEBUG
+                #delete=False
+            )
+            self.zip.extract(self.zipname, self.tempdir.name)
+            self.tempfile = os.path.join(self.tempdir.name, self.zipname)
+            print('Extracted to temp file', self.tempfile)
+        self._fits = fitsio.FITS(self.tempfile)
+        return self._fits
+
+    def read_image_header(self, **kwargs):
+        if self._image_header is not None:
+            return self._image_header
+        self._image_header = self.read_image_fits()['IMAGE'].read_header()
+        return self._image_header
+
+    def read_image(self, **kwargs):
+        fits = self.read_image_fits()
+        return self._read_fits(None, 'IMAGE', fitsobj=fits, **kwargs)
+
+    def read_dq(self, **kwargs):
+        fits = self.read_image_fits()
+        return self._read_fits(None, 'MASK', fitsobj=fits, **kwargs)
+
+    def read_invvar(self, dq=None, **kwargs):
+        fits = self.read_image_fits()
+        v = self._read_fits(None, 'VARIANCE', fitsobj=fits, **kwargs)
+        return self._var_to_invvar(v, dq=dq)
+
+    def get_camera(self, primhdr):
+        return 'lsstzip'
+
+    def get_extension_list(self, debug=False):
+        if self.hdus is not None:
+            return self.hdus[:3]
+        return super().get_extension_list(debug=debug)
+
+    def read_image_primary_header(self, **kwargs):
+        if self.hdus is not None:
+        #if self.ccd_num is None:
+            if self._primary_header is not None:
+                return self._primary_header
+            im0 = LsstZip(self.survey, None, image_fn=self.image_filename,
+                          image_hdu=self.hdus[0])
+            self._primary_header = im0.read_image_primary_header(**kwargs)
+            return self._primary_header
+        return super().read_image_primary_header(**kwargs)
+
 # DP2 deepCoadd images
 class LsstCoaddImage(LsstImage):
     def __init__(self, *args, **kwargs):
@@ -631,7 +750,12 @@ def fit_circular_gaussian(psfimg):
     fit_fwhm = psf.sigmas[0] * 2.35
     return fit_fwhm
 
-    
-
-
-    
+if __name__ == '__main__':
+    from legacypipe.survey import LegacySurveyData
+    survey = LegacySurveyData('lsst-zip-dir')
+    fn = 'dp2/visit_image/20260101/visit_image_LSSTCam_i_2026010100239.zip'
+    im = LsstZip(survey, None, image_fn=fn)
+    print('im:', im)
+    exts = im.get_extension_list()
+    im0 = LsstZip(survey, None, image_fn=fn, image_hdu=exts[0])
+    print('im0:', im0)
