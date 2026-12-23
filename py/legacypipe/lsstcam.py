@@ -164,15 +164,15 @@ class LsstCamImage(LegacySurveyImage):
         return (img, r[1]) if header else img
 
     def remap_dq(self, dq, header, slc):
-        '''Rubin mask bits -> legacypipe DQ bits, for the mask planes of legacypipe.forward.rubin_svi.REJECT_BRICK
-        (the list of the PSF fitter without SPIKE; the REJECT column of the imcal file is written from it).  The bit of each
+        '''Rubin mask bits -> legacypipe DQ bits, for the mask planes of legacypipe.forward.rubin_svi.REJECT_PLANES
+        (the list of the PSF fitter too; the REJECT column of the imcal file is written from it).  The bit of each
         plane is read from the MASKBITS table of the imcal file.'''
-        from legacypipe.forward.rubin_svi import REJECT_BRICK
+        from legacypipe.forward.rubin_svi import REJECT_PLANES
         cal = self.imcal()
         new_dq = np.zeros(dq.shape, np.int16)
         names = dict(SATURATED='satur', INTERPOLATED='interp', COSMIC_RAY='cr')
         dq = dq.astype(np.int64)
-        for bit, name in [(int(r['BIT']), str(r['NAME']).strip()) for r in cal.maskbits if str(r['NAME']).strip() in REJECT_BRICK]:
+        for bit, name in [(int(r['BIT']), str(r['NAME']).strip()) for r in cal.maskbits if str(r['NAME']).strip() in REJECT_PLANES]:
             m = (dq & (1 << bit)) != 0
             if name == 'SATURATED' and np.any(m):
                 # the rim of a bleed trail or saturated core still holds spilled charge

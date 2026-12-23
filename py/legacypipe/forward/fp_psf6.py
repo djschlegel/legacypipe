@@ -973,6 +973,11 @@ def load_ccd(ccd):
     except Exception as ex:
         print('FAILED', ccd.ccdname, repr(ex), flush=True); return [], 0, None
 
+def on_spike(L_, ix, iy):
+    """Rubin's mask plane SPIKE (diffraction spikes of bright stars and the bright stars themselves) in the central 7 x 7 pixels of a stamp?  The
+    pixels are good and keep their weight, but a fitting star (G > 16) there sits on the light of a brighter one, or is not a star at all."""
+    return L_ is not None and bool(np.any(L_['spike'][iy - 3:iy + 4, ix - 3:ix + 4]))
+
 def contam_mask(ww, cx, cy, fb, typ, inccd, xs, ys, ix, iy, fstar):
     """Mask pixels of a star's stamp near other DR11 sources. A neighbor with flux ratio q = f/fstar
     (in the exposure band) masks a disc of radius 2 + 3 (log10 q + 3) pixels (2 px at q = 1e-3, 11 px at q = 1;
@@ -996,7 +1001,7 @@ def _load_ccd(ccd):
     TM = {}; tm0 = time.time()          # seconds of this CCD by step (summed over the CCDs by load_stars)
     from legacypipe.survey import radec_at_mjd
     from legacypipe.gaiacat import GaiaCatalog
-    survey = CTX['survey']; band = CTX['band']
+    survey = CTX['survey']; band = CTX['band']; L_ = None
     # RAW: everything below comes from the CP and DR11 through legacypipe: the image (bias, overscan, cross-talk,
     # non-linearity, dome flat, star flat, fringe and pupil templates already applied; units scaled to nanomaggies by
     # the DR11 zero point), its inverse variance (with the source's own Poisson noise, taken from the data), its mask
@@ -1126,6 +1131,7 @@ def _load_ccd(ccd):
         sl = (slice(iy - R, iy + R + 1), slice(ix - R, ix + R + 1))
         dd = img[sl].astype(np.float64).ravel(); ww = iv[sl].astype(np.float64).ravel()
         if np.any(ww.reshape(n, n)[R - 3:R + 4, R - 3:R + 4] <= 0): continue
+        if on_spike(L_, ix, iy): continue
         if a.subtract_neighbors:
             own_ = own_model(x[i], y[i], ix, iy, gaia.source_id[i])
             if own_ is not None: dd = dd + own_
@@ -1164,6 +1170,7 @@ def _load_ccd(ccd):
         sl = (slice(iy - R, iy + R + 1), slice(ix - R, ix + R + 1))
         dd = img[sl].astype(np.float64).ravel(); ww = iv[sl].astype(np.float64).ravel()
         if np.any(ww.reshape(n, n)[R - 3:R + 4, R - 3:R + 4] <= 0): continue
+        if on_spike(L_, ix, iy): continue
         if a.subtract_neighbors:
             own_ = own_model(cx[i], cy[i], ix, iy)
             if own_ is not None: dd = dd + own_

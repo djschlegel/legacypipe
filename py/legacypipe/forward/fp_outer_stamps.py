@@ -5,7 +5,7 @@ usage: python -m legacypipe.forward.fp_outer_stamps LIST OUTDIR [NPROC] [PART/NP
 
 Frame: that of the telescope, fixed in the focal plane: y_t is the direction of the zenith at the boresight carried over the field in the
 tangent plane, x_t = E cos q - N sin q, y_t = E sin q + N cos q, q its position angle at the star (up_pa).  Pixels are averaged into square bins, saturated and otherwise bad pixels left out
-(mask planes of rubin_svi.REJECT_BRICK) and pixels near other Gaia stars too; no sky is subtracted beyond what the visit image has.
+(mask planes of rubin_svi.REJECT_PLANES) and pixels near other Gaia stars too; no sky is subtracted beyond what the visit image has.
 OUTDIR/stamps-<visit>.npz: per star source_id, g, bp_rp, ra, dec, ccd, x, y, tx, ty (field position [deg] in the telescope frame), camrot
 (angle of the detector's x axis from x_t [deg]), f35 (flux within 3.5 arcsec radius [nmgy], NaN if a pixel is bad), fine (97 x 97 bins of 0.25 arcsec), and for
 the stars with wide = True coarse (241 x 241 bins of 0.5 arcsec); fluxes in nmgy per 0.2 x 0.2 arcsec pixel."""
@@ -40,7 +40,7 @@ def _ccd(zfn, det, off, size):
     G = _G['gaia']; mjd = _G['mjd']; bore = _G['bore']
     with open(zfn, 'rb') as f: f.seek(off); s = rubin_svi.SVI(data=f.read(size))
     img = s.img / NJY_PER_NMGY; mk = s.mask; mk = mk[..., 0] if mk.ndim == 3 else mk; H, W = img.shape
-    bits = sum(1 << s.planes.index(p) for p in rubin_svi.REJECT_BRICK if p in s.planes); good = ((mk.astype(np.int64) & bits) == 0) & np.isfinite(img) & (s.var > 0)
+    bits = sum(1 << s.planes.index(p) for p in rubin_svi.REJECT_PLANES if p in s.planes); good = ((mk.astype(np.int64) & bits) == 0) & np.isfinite(img) & (s.var > 0)
     img = np.where(good, img, 0.); c = np.array(s.pix2sky(W / 2., H / 2.)); near = np.flatnonzero(_G['u'] @ unit(*c) > np.cos(np.deg2rad(0.2)))
     x, y = s.sky2pix(G['ra'][near], G['dec'][near]); g = G['g'][near]; ok = (x > -400) & (x < W + 400) & (y > -400) & (y < H + 400); near, x, y, g = near[ok], x[ok], y[ok], g[ok]
     # mask around every Gaia star, wider for brighter ones; the target's own disk is given back below

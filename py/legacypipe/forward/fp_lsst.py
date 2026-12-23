@@ -17,7 +17,7 @@ MODERR = {b: 0.02 for b in 'ugrizy'}
 BWING = {b: 11. / 6. for b in 'ugrizy'}     # wing of the atmosphere, r^(-11/3) (Kolmogorov); scattered light and spikes: fp_outer.py
 LAT0 = {b: (0., 0., 0.) for b in 'ugrizy'}      # lateral color of the optics: not measured yet
 CATBAND = {'u': 'g', 'g': 'g', 'r': 'r', 'i': 'r', 'z': 'z', 'y': 'z'}     # DR11 band standing in for each Rubin band (brightness only)
-BADPL = rubin_svi.REJECT_PLANES          # mask planes with zero weight in the fitter (the brick reader keeps SPIKE: REJECT_BRICK)
+BADPL = rubin_svi.REJECT_PLANES          # mask planes with zero weight, the same as in the brick reader
 
 class PiffRef(object):
     """Rubin's own PSF (PIFF pixel grid) with the at(x, y) call of a PsfEx model: the 25 x 25 image for a star centered on
@@ -83,10 +83,11 @@ def load_image(ccd, refpsf=False):
     if not np.nanstd(img[::50, ::50]) > 0: raise RuntimeError('image of %s read as a constant' % ccd.fn)
     if mk.ndim == 3: mk = mk[..., 0]
     bits = sum(1 << s.planes.index(p) for p in BADPL if p in s.planes)
+    spike = (mk.astype(np.int64) & (1 << s.planes.index('SPIKE'))) != 0 if 'SPIKE' in s.planes else np.zeros(mk.shape, bool)          # good pixels, but no star centered on one is fitted (fp_psf6)
     bad = ((mk.astype(np.int64) & bits) != 0) | ~np.isfinite(img) | ~(var > 0)
     iv = np.where(bad, 0., 1. / np.where(var > 0, var, 1.)); img = np.where(np.isfinite(img), img, 0.)
     H, W = img.shape; del s.img, s.var, s.mask
-    return dict(img=img, iv=iv, wcs=ccd.wcs, psf=PiffRef(s) if refpsf else None, H=H, W=W, tread=t1_ - t0_, tdecode=t2_ - t1_)          # tread, tdecode: seconds to read the bytes and to decode the planes
+    return dict(img=img, iv=iv, spike=spike, wcs=ccd.wcs, psf=PiffRef(s) if refpsf else None, H=H, W=W, tread=t1_ - t0_, tdecode=t2_ - t1_)          # tread, tdecode: seconds to read the bytes and to decode the planes
 
 def quick_fwhm(visit, imgdir=None, ccd_list=None, run=None, nccd=6):
     """(FWHM [arcsec], number of stars): full width at half maximum of the mean star image of the visit, measured on the pixels of

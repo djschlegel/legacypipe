@@ -13,13 +13,14 @@ WCS.  IMAGE header, TAN-SIP: u = x + 1 - CRPIX1, v = y + 1 - CRPIX2; U = u + sum
 (xi, eta) [deg] = PC (U, V); gnomonic deprojection about (CRVAL1, CRVAL2)."""
 import json, io, numpy as np
 
-# Mask planes of a Rubin visit image whose pixels get zero weight (inverse variance 0) in every fit.  REJECT_PLANES: the PSF
-# fitter (fp_lsst.py).  REJECT_BRICK: the brick reader (legacypipe/lsstcam.py) and the REJECT column that fp_imcal_lsst.py writes
-# into the image-calibration file: the same without SPIKE, which covers every pixel within 3 arcsec (radius) of stars brighter
-# than G about 14.6 and would drop them from the catalog.  Kept: DETECTION_EDGE, DETECTED, NOT_DEBLENDED, PARTLY_VIGNETTED.
+# Mask planes of a Rubin visit image whose pixels get zero weight (inverse variance 0) everywhere: the PSF fitter (fp_lsst.py), the
+# stamps of the bright stars (fp_outer_stamps.py), the brick reader (legacypipe/lsstcam.py) and the REJECT column that fp_imcal_lsst.py
+# writes into the image-calibration file.  Kept: DETECTION_EDGE, DETECTED, NOT_DEBLENDED, PARTLY_VIGNETTED and SPIKE.  SPIKE marks the
+# diffraction spikes of bright stars and a disc of 3 arcsec (radius) around the stars themselves (G brighter than 13.5 to 15, by
+# filter).  Its pixels are good: their light follows the PSF as in unmarked stars.  Without them Tractor
+# drops the bright stars.  The PSF fitter leaves out a fitting star whose center lies on such a pixel (fp_psf6.on_spike).
 REJECT_PLANES = ('BAD', 'SATURATED', 'INTERPOLATED', 'COSMIC_RAY', 'SUSPECT', 'NO_DATA', 'VIGNETTED', 'UNMASKED_NAN',
-                 'ITL_DIP', 'SPIKE', 'CROSSTALK')
-REJECT_BRICK = tuple(p for p in REJECT_PLANES if p != 'SPIKE')
+                 'ITL_DIP', 'CROSSTALK')
 N_L = 11
 def _sinc(t): return np.sinc(t)
 def lanczos(t, k1=None):

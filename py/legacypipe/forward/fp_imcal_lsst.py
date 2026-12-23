@@ -27,7 +27,7 @@ from scipy.interpolate import RectBivariateSpline
 args = [a for a in sys.argv[1:] if not a.startswith('--')]; run = sys.argv[sys.argv.index('--run') + 1] if '--run' in sys.argv else 'dp2-v1'
 if '--run' in sys.argv: args.remove(run)
 apdir, visits = args[0], [int(v) for v in args[1:]]; check = '--check' in sys.argv; os.umask(0o027)
-BS, BE = 64, 128; REJECT = rubin_svi.REJECT_BRICK          # mask planes rejected in the brick reader
+BS, BE = 64, 128; REJECT = rubin_svi.REJECT_PLANES          # mask planes with zero weight
 def cheb(o, X, Y):
     """Chebyshev field at pixel (X, Y): coefficient [i][j] multiplies T_i(y') T_j(x'), the box of the CCD scaled to [-1, 1]."""
     c = np.array(o['coefficients']['data'], float); b = o['bounds']; x0, x1, y0, y1 = b['x']['start'], b['x']['stop'], b['y']['start'], b['y']['stop']
