@@ -66,6 +66,7 @@ FITBITS = dict(
     RUNNER             = 0x800,
     GAIA_POINTSOURCE   = 0x1000,
     ITERATIVE          = 0x2000,
+    GAIA_REFIT         = 0x4000,
 )
 
 # Outlier mask bit values
@@ -162,6 +163,7 @@ FITBITS_DESCRIPTIONS = [
     ('RUNNER',              'fitting moved pos > 2.5 arcsec'),
     ('GAIA_POINTSOURCE',    'Gaia source treated as point source'),
     ('ITERATIVE',           'source detected during iterative detection'),
+    ('GAIA_REFIT',          'Gaia source, RA,Dec fit to the images'),
 ]
 
 # This is how the other bit masks should be written...

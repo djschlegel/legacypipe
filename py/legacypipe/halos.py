@@ -23,6 +23,14 @@ def subtract_halos(tims, refs, bands, mp, plots, ps, moffat=True,
 
 def subtract_one(X):
     itim, tim, refs, moffat, old_calibs_ok, radius_scaling = X
+    if tim.imobj.camera == 'lsstcam':
+        try:
+            return itim, forward_halo_model(refs, tim)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            warning('Halo subtraction failed for', str(tim))
+            return itim, 0.
     if tim.imobj.camera != 'decam':
         info('Warning: Stellar halo subtraction is only implemented for DECam')
         return itim, 0.
@@ -34,6 +42,65 @@ def subtract_one(X):
                                   tim.imobj.pixscale, tim.band, tim.imobj, moffat,
                                   old_calibs_ok=old_calibs_ok,
                                   radius_scaling=radius_scaling)
+
+# Halos from our own PSF files (legacypipe.forward): Gaia stars brighter than this G, out to where the light falls below HALO_NSIG x the
+# noise of a pixel, and never beyond HALO_RMAX [arcsec] (goes to zero over the last 10 arcsec): farther out the sky subtraction of the
+# images has taken the light, and the profile was measured only to 60 arcsec.
+HALO_GMAX = 18.
+HALO_NSIG = 0.02
+HALO_RMAX = 60.
+
+def forward_halo_model(refs, tim):
+    '''
+    The light of Gaia stars beyond their PSF stamps on one image: the PSF model of the exposure itself (atmosphere wing, scattered light,
+    diffraction spikes; fprender.Calib.wings), coming in where the stamps go out (fpcalib.halo_taper: 7 to 8 arcsec), times the flux
+    predicted from Gaia G and BP-RP by the file of the fixed outer light.  Zero for an exposure without such a file.
+    '''
+    from legacypipe.survey import radec_at_mjd
+    from legacypipe.forward.fpcalib import get_fp_calib, HALO_R0, HALO_R1
+    cal = get_fp_calib(tim.imobj.expnum)
+    if cal is None or cal.outstat is None or cal.outstat.gaia is None:
+        warning('No halo model for', str(tim))
+        return 0.
+    ccd = tim.imobj.ccdname.strip()
+    G = np.asarray(refs.phot_g_mean_mag, float)
+    I = np.flatnonzero((G > 0) * (G < HALO_GMAX))
+    bprp = np.asarray(refs.phot_bp_mean_mag, float) - np.asarray(refs.phot_rp_mean_mag, float)
+    bprp[(np.asarray(refs.phot_bp_mean_mag) == 0) | (np.asarray(refs.phot_rp_mean_mag) == 0)] = np.nan
+    flux = cal.outstat.gaia_flux(G, bprp)
+    ra, dec = radec_at_mjd(refs.ra, refs.dec, refs.ref_epoch.astype(float), refs.pmra, refs.pmdec, refs.parallax, tim.time.toMjd())
+    H, W = tim.shape
+    halo = np.zeros((H, W), np.float32)
+    rgrid = np.arange(HALO_R0, HALO_RMAX + 0.5, 0.5)
+    # along a spike: the slowest decline
+    a = np.deg2rad(cal.outstat.ang[0])
+    prof = cal.outstat.density(rgrid * np.cos(a), rgrid * np.sin(a), 0., cal.prm[0], cal.prm[1], field=(0., 0.)) * cal.pix**2
+    n = 0
+    for i in I:
+        x, y = cal.radec2pix(ccd, ra[i], dec[i])
+        above = np.flatnonzero(flux[i] * prof > HALO_NSIG * tim.sig1)
+        if len(above) == 0:
+            continue
+        rmax = rgrid[above[-1]] + 1.
+        xt, yt = x - tim.x0, y - tim.y0
+        pr = int(np.ceil(rmax / cal.pix))
+        xlo, xhi = max(0, int(xt) - pr), min(W, int(xt) + pr + 2)
+        ylo, yhi = max(0, int(yt) - pr), min(H, int(yt) + pr + 2)
+        if xlo >= xhi or ylo >= yhi:
+            continue
+        dx = np.arange(xlo, xhi)[np.newaxis, :] - xt
+        dy = np.arange(ylo, yhi)[:, np.newaxis] - yt
+        rr = np.hypot(dx, dy) * cal.pix
+        w = np.clip((rr - HALO_R0) / (HALO_R1 - HALO_R0), 0., 1.) * np.clip((rmax - rr) / min(10., 0.2 * rmax), 0., 1.)
+        iy, ix = np.nonzero(w > 0)
+        if len(iy) == 0:
+            continue
+        nx, ny = tim.imobj.width, tim.imobj.height
+        v = cal.wings(ccd, min(max(x, 0.), nx - 1.), min(max(y, 0.), ny - 1.), dx[0, ix], dy[iy, 0])
+        halo[ylo + iy, xlo + ix] += (flux[i] * w[iy, ix] * v).astype(np.float32)
+        n += 1
+    info('Halos of %i Gaia stars (G < %.0f) subtracted from expnum %i %s' % (n, HALO_GMAX, tim.imobj.expnum, ccd))
+    return halo
 
 def moffat(rr, alpha, beta):
     return (beta-1.)/(np.pi * alpha**2)*(1. + (rr/alpha)**2)**(-beta)

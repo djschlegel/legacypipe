@@ -441,6 +441,11 @@ def get_ccds(survey, targetwcs, bands, brick, min_mjd, max_mjd):
 
     if 'ccd_cuts' in ccds.get_columns():
         ccds.cut(ccds.ccd_cuts == 0)
+    if os.environ.get('LEGACYPIPE_FORWARD_RUN'):
+        # exposures and detectors listed as bad (raw manifests, list of the reduction)
+        from legacypipe.forward import bad_images
+        for m in bad_images.cut_ccds(ccds):
+            info('Bad images:', m)
         debug(len(ccds), 'CCDs survive cuts')
     else:
         warnings.warn('Not applying CCD cuts')
@@ -508,7 +513,7 @@ def stage_refs(survey=None,
         assert(len(refobjs) == len(refcat))
         cols = ['ra', 'dec', 'ref_cat', 'ref_id', 'mag',
                 'istycho', 'isgaia', 'islargegalaxy', 'issgafit', 'iscluster',
-                'isbright', 'ismedium', 'freezeparams', 'pointsource', 'ignore_source', 'in_bounds',
+                'isbright', 'ismedium', 'freezeparams', 'pointsource', 'refit_position', 'ignore_source', 'in_bounds',
                 'fitmode', 'isresolved', 'ismcloud',
                 'ba', 'pa', 'decam_mag_g', 'decam_mag_r', 'decam_mag_i', 'decam_mag_z',
                 'zguess', 'mask_mag', 'radius', 'keep_radius', 'radius_pix', 'ibx', 'iby',
@@ -1416,6 +1421,7 @@ def stage_fitblobs(T=None,
         while len(R) < len(blobsrcs):
             R.append(dict(brickname=brickname, iblob=-1, result=None))
 
+    fit_frozen_galaxy_fluxes(T, cat, tims)
     frozen_galaxies = get_frozen_galaxies(T, blobsrcs, blobmap, targetwcs, cat)
     refmap = get_blobiter_ref_map(refobjs, less_masking, targetwcs)
     # We pass this list in to get_blob_meta; it appends any blob numbers
@@ -2033,6 +2039,66 @@ def get_blobiter_ref_map(refobjs, less_masking, targetwcs):
     return refmap
 
 # Also called by farm.py
+def fit_frozen_galaxy_fluxes(T, cat, tims):
+    """Fluxes of frozen SGA galaxies in the bands the SGA catalog does not have (u, Y or y, for example).
+
+    reference.py gives them a flux of 1 in such a band and marks them needs_initial_flux.  Their models are subtracted from other blobs
+    and rendered in the coadds with the flux they have here, so it has to be right before any blob is fitted.  Linear least squares per
+    galaxy and band on all images of the band, shape fixed; a second pass subtracts the other galaxies."""
+    from tractor import PointSource
+    cols = T.get_columns()
+    if not ('islargegalaxy' in cols and 'freezeparams' in cols):
+        return
+    Igals = [i for i in np.flatnonzero(T.islargegalaxy * T.freezeparams)
+             if getattr(cat[i], 'needs_initial_flux', False) and not isinstance(cat[i], PointSource)]
+    if len(Igals) == 0:
+        return
+    missing = {}
+    for i in Igals:
+        br = cat[i].getBrightness()
+        for band in br.order:
+            if br.getFlux(band) == 1.:
+                missing.setdefault(band, []).append(i)
+                br.setFlux(band, 0.)
+    for band, I in missing.items():
+        # unit-flux models
+        mods = {}
+        for i in I:
+            src = cat[i].copy()
+            src.getBrightness().setFlux(band, 1000.)
+            for it,tim in enumerate(tims):
+                if tim.band != band:
+                    continue
+                patch = src.getModelPatch(tim)
+                if patch is None or patch.patch is None:
+                    continue
+                h,w = tim.shape
+                if not patch.clipTo(w, h) or patch.patch is None or patch.patch.size == 0:
+                    continue
+                mods[i,it] = (patch.getSlice(tim), patch.patch / 1000.)
+        flux = dict([(i, 0.) for i in I])
+        for ipass in range(2):
+            for i in I:
+                num = den = 0.
+                for (j,it),(slc,mod) in mods.items():
+                    if j != i:
+                        continue
+                    tim = tims[it]
+                    other = np.zeros(tim.shape, np.float32)
+                    if ipass:
+                        for (k,kt),(slck,modk) in mods.items():
+                            if kt == it and k != i and flux[k] > 0:
+                                other[slck] += flux[k] * modk
+                    iv = tim.getInvvar()[slc]
+                    num += np.sum(mod * iv * (tim.getImage()[slc] - other[slc]))
+                    den += np.sum(mod**2 * iv)
+                flux[i] = max(0., float(num / den)) if den > 0 else 0.
+        for i in I:
+            cat[i].getBrightness().setFlux(band, flux[i])
+        info('Frozen galaxies without a catalog flux in band', band, ': fluxes fitted for', len(I), ', largest %.1f' % max(flux.values()))
+    for i in Igals:
+        cat[i].needs_initial_flux = False
+
 def get_frozen_galaxies(T, blobsrcs, blobmap, targetwcs, cat):
     # Find reference (frozen) large galaxies that touch blobs that
     # they are not part of, to get their profiles subtracted.
@@ -3663,6 +3729,11 @@ def stage_forced_phot(survey=None, bands=None, forced_bands=None,
     survey.drop_cache()
     if 'ccd_cuts' in ccds.get_columns():
         ccds.cut(ccds.ccd_cuts == 0)
+    if os.environ.get('LEGACYPIPE_FORWARD_RUN'):
+        # exposures and detectors listed as bad (raw manifests, list of the reduction)
+        from legacypipe.forward import bad_images
+        for m in bad_images.cut_ccds(ccds):
+            info('Bad images:', m)
         debug(len(ccds), 'CCDs survive cuts')
     else:
         warnings.warn('Not applying CCD cuts')
@@ -4059,6 +4130,9 @@ def stage_writecat(
     # For reference *stars* only, plug in the reference-catalog inverse-variances.
     if 'ref_cat' in T.get_columns() and 'ra_ivar' in T_orig.get_columns():
         I = np.logical_or(T.isgaia, T.istycho)
+        # (not those whose positions were fit)
+        if 'refit_position' in T.get_columns():
+            I = np.logical_and(I, np.logical_not(T.refit_position))
         if len(I):
             T.ra_ivar [I] = T_orig.ra_ivar [I]
             T.dec_ivar[I] = T_orig.dec_ivar[I]
@@ -4157,6 +4231,8 @@ def stage_writecat(
     if 'pointsource' in T.get_columns():
         T.fitbits[T.pointsource]   |= FITBITS['GAIA_POINTSOURCE']
     T.fitbits[T.iterative]         |= FITBITS['ITERATIVE']
+    if 'refit_position' in T.get_columns():
+        T.fitbits[T.refit_position & T.isgaia] |= FITBITS['GAIA_REFIT']
 
     for col,bit in [('freezeparams',  'FROZEN'),
                     ('isbright',      'BRIGHT'),
@@ -4909,12 +4985,24 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
             # flush all workers too
             mp.map(flush, [[]] * threads)
         staget0 = StageTime()
+        if memlog is not None:
+            memlog.stage(stage)
         R = stagefunc(stage, mp=mp, **kwargs)
         flush()
         if mp is not None and threads is not None and threads > 1:
             mp.map(flush, [[]] * threads)
         info('Resources for stage', stage, ':', StageTime()-staget0)
+        if memlog is not None:
+            memlog.report(stage)
         return R
+
+    # Peak memory of the main process and its workers (legacypipe.forward.memlog; LEGACYPIPE_MEMLOG=0 turns it off)
+    try:
+        from legacypipe.forward import memlog
+        if not memlog.start():
+            memlog = None
+    except Exception:
+        memlog = None
 
     t0 = StageTime()
     R = None
@@ -4923,6 +5011,8 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
             R = runstage(stage, pickle_pat, mystagefunc, prereqs=prereqs,
                          initial_args=initargs, **kwargs)
         info('All done:', StageTime()-t0)
+        if memlog is not None:
+            memlog.summary()
     except Exception as e:
         warning('runstage ... caught exception', e)
         if pool is not None:

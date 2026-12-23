@@ -31,7 +31,7 @@ MIN_SNR = 3.
 COLOR_BANDS = ['g', 'r', 'i', 'z']
 
 # values of the output column ASTROM_COL_SRC
-ORIGIN_NONE, ORIGIN_REFID, ORIGIN_POS = 0, 1, 2
+ORIGIN_NONE, ORIGIN_REFID, ORIGIN_POS, ORIGIN_GAIA = 0, 1, 2, 3
 
 def read_color_catalog(survey, targetwcs, catdir, margin_arcsec=5.):
     '''Read the catalog sources (brick_primary) overlapping *targetwcs*.'''
@@ -135,7 +135,45 @@ def attach_astrom_colors(survey, targetwcs, cat, T):
         n += 1
     info('Attached colors to %i of %i sources (%i by Gaia id)' %
          (n, len(srcs), sum(1 for v in match.values() if v[1] == ORIGIN_REFID)))
+    n += attach_gaia_spectra(srcs, T, gaia_ids, ra, dec)
     return n
+
+def attach_gaia_spectra(srcs, T, gaia_ids, ra, dec):
+    '''
+    Gaia BP/RP spectra as SEDs (forward/gaia_xpsed.py): every Gaia source that has one gets it on the color of its position.
+    A Gaia source without DR11 colors gets a color object with its BP-RP and spectrum.  Off with LEGACYPIPE_FORWARD_NO_XP=1.
+    Returns the number of sources that had no color before.
+    '''
+    if os.environ.get('LEGACYPIPE_FORWARD_NO_XP', '0') == '1' or not os.environ.get('LEGACYPIPE_FORWARD_RUN') or not len(gaia_ids):
+        return 0
+    from legacypipe.forward.gaia_xpsed import XpTable
+    from legacypipe.astrom_corr import SourceColor
+    from legacypipe.survey import GaiaPosition
+    X = XpTable(ra, dec)
+    nx = nnew = 0
+    cols = T.get_columns()
+    for sid, k in gaia_ids.items():
+        i, s = srcs[k]
+        p = s.getPosition()
+        if not hasattr(p, 'color'):
+            continue
+        new = not isinstance(p.color, SourceColor)
+        xp = X.get(sid)
+        bprp = None
+        if 'phot_bp_mean_mag' in cols and T.phot_bp_mean_mag[i] > 0 and T.phot_rp_mean_mag[i] > 0:
+            bprp = float(T.phot_bp_mean_mag[i] - T.phot_rp_mean_mag[i])
+        if new and xp is None and bprp is None:
+            continue
+        if new:
+            p.color = SourceColor({}, origin=ORIGIN_GAIA)
+            nnew += 1
+        p.color.bprp = bprp
+        if xp is not None:
+            p.color.xp, p.color.xpid = xp, int(sid)
+            nx += 1
+    info('Gaia BP/RP spectra: %i of %i Gaia sources; %i sources without DR11 colors; %i healpix files, missing: %s' %
+         (nx, len(gaia_ids), nnew, len(X.pixels) - len(X.missing), X.missing or 'none'))
+    return nnew
 
 def catalog_color_columns(cat, T):
     '''Add ASTROM_COL_* output columns (row-aligned *cat*, *T*); only if colors are in use.'''
@@ -145,6 +183,7 @@ def catalog_color_columns(cat, T):
     n = len(T)
     gr = np.full(n, np.nan, np.float32); rz = np.full(n, np.nan, np.float32)
     origin = np.zeros(n, np.uint8)
+    xp = np.zeros(n, bool)
     for i, s in enumerate(cat):
         if s is None:
             continue
@@ -153,6 +192,8 @@ def catalog_color_columns(cat, T):
             v = c.color('g', 'r'); gr[i] = np.nan if v is None else v
             v = c.color('r', 'z'); rz[i] = np.nan if v is None else v
             origin[i] = c.origin
+            xp[i] = c.xp is not None
     T.astrom_col_gr = gr
     T.astrom_col_rz = rz
     T.astrom_col_src = origin
+    T.astrom_col_xp = xp

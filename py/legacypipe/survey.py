@@ -186,6 +186,70 @@ class GaiaPosition(ParamList):
         d['cached_positions'] = dict()
         return d
 
+class GaiaRefitPosition(GaiaPosition):
+    '''
+    A Gaia source whose RA,Dec are fit to the images, because Gaia has no
+    proper motion for it, or not one that can be trusted over the years
+    between Gaia and our images (see reference.gaia_refit_position).
+
+    RA,Dec are at *ref_epoch*, as in GaiaPosition; the proper motion and
+    parallax, where Gaia has them, are still applied (a poor proper motion is
+    a better start than none, and the images fix the position at their mean
+    epoch).  With no proper motion the source does not move, and RA,Dec are its
+    position at the epoch of the images.
+    '''
+    # largest shift from the Gaia position that is allowed, in arcsec
+    MAXSHIFT = 2.
+
+    @staticmethod
+    def getName():
+        return 'GaiaRefitPosition'
+
+    @staticmethod
+    def getNamedParams():
+        return dict(ra=0, dec=1)
+
+    def __init__(self, ra, dec, ref_epoch, pmra, pmdec, parallax, color=None,
+                 start=None):
+        # np.float64, not python floats: numpy (2.x) demotes python float +
+        # np.float32 (the steps of the optimizer) to float32, which rounds RA
+        # to 55 mas at RA = 150
+        ra,dec = np.float64(ra), np.float64(dec)
+        ParamList.__init__(self, ra, dec)
+        self.ref_epoch = float(ref_epoch)
+        self.pmra = pmra
+        self.pmdec = pmdec
+        self.parallax = parallax
+        self.color = color
+        # the Gaia position: center of the allowed range
+        self.start = (ra, dec) if start is None else start
+        cosdec = np.cos(np.deg2rad(self.start[1]))
+        step = 1e-4
+        self.setStepSizes([step / cosdec, step])
+        r = self.MAXSHIFT / 3600.
+        self.lowers = [self.start[0] - r / cosdec, self.start[1] - r]
+        self.uppers = [self.start[0] + r / cosdec, self.start[1] + r]
+        # mjd -> (dRA, dDec) in degrees, the motion since ref_epoch; it does not
+        # depend on the fitted position
+        self.cached_positions = {}
+
+    def copy(self):
+        return GaiaRefitPosition(self.ra, self.dec, self.ref_epoch, self.pmra,
+                                 self.pmdec, self.parallax, color=self.color,
+                                 start=self.start)
+
+    def getPositionAtTime(self, mjd):
+        from tractor import RaDecPos
+        if self.pmra == 0. and self.pmdec == 0. and self.parallax == 0.:
+            return RaDecPos(self.ra, self.dec)
+        d = self.cached_positions.get(mjd)
+        if d is None:
+            ra,dec = radec_at_mjd(self.start[0], self.start[1], self.ref_epoch,
+                                  self.pmra, self.pmdec, self.parallax, mjd)
+            d = (ra - self.start[0], dec - self.start[1])
+            self.cached_positions[mjd] = d
+        return RaDecPos(self.ra + d[0], self.dec + d[1])
+
 class GaiaSource(PointSource):
     @staticmethod
     def getName():
@@ -210,11 +274,18 @@ class GaiaSource(PointSource):
                 color = c
         except (AttributeError, KeyError):
             pass
-        pos = GaiaPosition(g.ra, g.dec, g.ref_epoch,
-                           nantozero(g.pmra),
-                           nantozero(g.pmdec),
-                           nantozero(g.parallax),
-                           color=color)
+        # Is the Gaia position good enough to be held fixed?
+        refit = bool(getattr(g, 'refit_position', False))
+        parallax = nantozero(g.parallax)
+        if refit and parallax < 0.:
+            # unphysical: a spurious solution
+            parallax = 0.
+        posclass = GaiaRefitPosition if refit else GaiaPosition
+        pos = posclass(g.ra, g.dec, g.ref_epoch,
+                       nantozero(g.pmra),
+                       nantozero(g.pmdec),
+                       parallax,
+                       color=color)
 
         # initialize from decam_mag_{band} if available, otherwise Gaia G.
         fluxes = {}

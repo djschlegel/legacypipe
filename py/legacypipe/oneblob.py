@@ -4,6 +4,7 @@ import signal
 
 from collections import namedtuple
 
+import os
 import numpy as np
 
 from astrometry.util.ttime import Time
@@ -601,6 +602,10 @@ class OneBlob(object):
         fit_background_mask = REF_MAP_BITS['BRIGHT']
         if not self.less_masking:
             fit_background_mask |= REF_MAP_BITS['MEDIUM']
+        # Halos and spikes of the stars are modeled and subtracted (legacypipe.forward): a free background level around stars then only
+        # trades against spurious big galaxies.
+        if os.environ.get('LEGACYPIPE_FORWARD_NO_STAR_BACKGROUND', '').strip().lower() in ('1', 'on', 'yes', 'true'):
+            fit_background_mask = 0
         # (we used to only turn this on if large_galaxies_force_pointsource)
         fit_background_mask |= REF_MAP_BITS['GALAXY']
 
@@ -1551,7 +1556,7 @@ class OneBlob(object):
                 # The hole-fill can still fail (eg, in small test images) if
                 # the bleed trail splits the blob into two pieces.
                 # Skip this test for reference sources.
-                if has_fixed_position(src):
+                if has_fixed_position(src) or is_reference_star(src):
                     debug('Reference source center is outside symmetric blob; keeping')
                 else:
                     debug('Source center is not in the symmetric blob mask; skipping')
@@ -1605,6 +1610,26 @@ class OneBlob(object):
             if not np.any(source_mask):
                 debug('No pixels in single-source mask')
                 return None
+
+            if is_reference_star(src) or has_fixed_position(src):
+                # The segment of a saturated star next to a big galaxy can lie wholly inside its saturated pixels; the star
+                # is then fitted on all the pixels of the blob instead of being dropped.
+                def usable(mask):
+                    for tim,tim_mm in zip(srctims, modelMasks):
+                        mm = tim_mm.get(src)
+                        if mm is None:
+                            continue
+                        x0,x1,y0,y1 = mm.extent
+                        try:
+                            Yo,Xo,Yi,Xi,_ = resample_with_wcs(tim.subwcs.get_subimage(x0, y0, x1-x0, y1-y0), srcwcs)
+                        except OverlapError:
+                            continue
+                        if np.sum(mask[Yi,Xi] * (tim.getInvError()[y0+Yo,x0+Xo] > 0)) >= 20:
+                            return True
+                    return False
+                if not usable(source_mask):
+                    info('No usable pixels in the segment of the reference star', src, ': fitting it on its whole blob')
+                    source_mask = srcblobmask
 
             keep_srctims = []
             keep_mm = []
@@ -1694,8 +1719,9 @@ class OneBlob(object):
         if is_galaxy:
             # allow SGA galaxy sources to start outside the blob
             optargs.update(check_step=None)
-        elif has_fixed_position(src) or sga_fit:
-            # eg, Gaia sources - positions fixed, so no need to check
+        elif has_fixed_position(src) or is_reference_star(src) or sga_fit:
+            # eg, Gaia sources - positions fixed, or (GaiaRefitPosition) fit
+            # within bounds of their own, so no need to check
             optargs.update(check_step=None)
         elif ix < 0 or iy < 0 or ix >= sw or iy >= sh or not srcblobmask[iy,ix]:
             debug('Source is starting outside blob -- skipping.')
@@ -2214,7 +2240,7 @@ class OneBlob(object):
 
             #debug('%i images overlap this source' % len(srctims))
             optargs = self.optargs.copy()
-            if has_fixed_position(src):
+            if has_fixed_position(src) or is_reference_star(src):
                 optargs.update(check_step=None)
 
             opt = srctractor.optimizer
@@ -2566,6 +2592,10 @@ def _argsort_by_brightness(cat, bands, ref_first=False):
 
 def is_reference_source(src):
     return getattr(src, 'is_reference_source', False)
+
+def is_reference_star(src):
+    # Gaia or Tycho-2; set in GaiaSource.from_catalog
+    return getattr(src, 'reference_star', False)
 
 def has_fixed_position(src):
     if src is None:

@@ -208,7 +208,7 @@ def get_reference_sources(survey, targetwcs, bands,
     info('Reference sources within this brick:', Counter([str(r) for r in refs.ref_cat[refs.in_bounds]]).most_common())
 
     # ensure bool columns
-    for col in ['isbright', 'ismedium', 'islargegalaxy', 'issgafit', 'iscluster', 'isgaia',
+    for col in ['refit_position', 'isbright', 'ismedium', 'islargegalaxy', 'issgafit', 'iscluster', 'isgaia',
                 'istycho', 'freezeparams', 'isresolved', 'ismcloud', 'ignore_source']:
         if not col in refs.get_columns():
             refs.set(col, np.zeros(len(refs), bool))
@@ -325,8 +325,15 @@ def read_gaia(wcs, bands):
         gone = ['astrometric_excess_noise_sig', 'duplicated_source', 'phot_bp_rp_excess_factor']
         cols = [{'astrometric_params_solved': 'astrometric_params'}.get(c, c) for c in cols if not c in gone]
         cols += ['phot_g_mean_flux', 'phot_bp_mean_flux', 'phot_rp_mean_flux']
+        cols += ['unreliable_astrometry']
     gaia = GaiaCatalog().get_catalog_in_wcs(wcs, columns=cols)
     debug('Got', len(gaia), 'Gaia stars nearby')
+    # before astrometric_params is cut to its low byte, below
+    gaia.refit_position = gaia_refit_position(gaia)
+    if gaiaver == '4':
+        gaia.delete_column('unreliable_astrometry')
+    info('Gaia sources whose positions will be fit (no proper motion, or not reliable): %i of %i' %
+         (np.sum(gaia.refit_position), len(gaia)))
     if gaiaver == '4':
         # values above 95 (solutions with an acceleration or an orbit) do not fit the uint8 of our tables: keep the low byte
         gaia.astrometric_params_solved = (gaia.astrometric_params & 0xff)
@@ -349,6 +356,32 @@ def read_gaia(wcs, bands):
         for i,g in enumerate(gaia):
             gaia.sources[i] = GaiaSource.from_catalog(g, bands)
     return gaia
+
+def gaia_refit_position(gaia):
+    '''
+    Which Gaia sources have positions that must be fit to the images rather
+    than held at the Gaia values: those without a proper motion and parallax
+    (taking them as zero would be a systematic error, since the stars share
+    the rotation of the Milky Way); those with a solution that is not a single
+    star in uniform motion (Gaia DR4: astrometric_params other than 31 or 95,
+    an acceleration or an orbit); and those that Gaia DR4 flags as
+    unreliable_astrometry.
+
+    Returns a boolean array.
+    '''
+    pmra, pmdec, plx = [np.nan_to_num(np.asarray(gaia.get(c), float))
+                        for c in ['pmra', 'pmdec', 'parallax']]
+    cols = gaia.get_columns()
+    refit = (pmra == 0) & (pmdec == 0)
+    refit |= (plx == 0)
+    for c in ['astrometric_params', 'astrometric_params_solved']:
+        if c in cols:
+            p = np.asarray(gaia.get(c)).astype(int)
+            refit |= np.logical_not((p == 31) | (p == 95))
+    if 'unreliable_astrometry' in cols:
+        u = np.char.strip(np.asarray(gaia.unreliable_astrometry).astype(str))
+        refit |= (u == 'True')
+    return refit
 
 def fix_gaia(gaia, bands):
     from legacypipe.gaiacat import gaia_to_decam

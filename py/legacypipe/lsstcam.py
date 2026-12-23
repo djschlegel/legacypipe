@@ -15,9 +15,10 @@ directory $FORWARD_CALIB_DIR/lsstcam/<run> ($LEGACYPIPE_FORWARD_RUN=lsstcam=<run
   imcal/<night>/imcal-<visit>.fits    where the pixels are, the flux scale, electrons
                                       per image unit, mask bits (legacypipe.forward.fpcalib.ImCal)
   psf/<night>/psf-<visit>.fits        focal-plane PSF model
-  astrom/<night>/astrom-<visit>.fits  astrometry on top of the image-header WCS
+  astrom/<night>/astrom-<visit>.fits  astrometry: the WCS of every CCD from our static model
+                                      and the corrections of the visit
 
-Nothing of Rubin's own PSF model or aperture corrections is used.  The images are
+Nothing of Rubin's own WCS, PSF model or aperture corrections is used.  The images are
 sky-subtracted and in nJy; the VARIANCE plane includes the Poisson noise of the
 sources, which is taken out again here (VARIANCE - image / electrons per nJy).
 
@@ -61,6 +62,9 @@ class _AstropyFits(object):
         return len(self.hdus)
     def __getitem__(self, i):
         return _AstropyHdu(self.hdus[i])
+
+# the mask of saturated pixels is grown by this many pixels
+SATUR_GROW = 2
 
 class LsstCamImage(LegacySurveyImage):
     def __init__(self, survey, ccd, image_fn=None, image_hdu=0, **kwargs):
@@ -160,13 +164,21 @@ class LsstCamImage(LegacySurveyImage):
         return (img, r[1]) if header else img
 
     def remap_dq(self, dq, header, slc):
-        '''Rubin mask bits -> legacypipe DQ bits, for the bits the imcal file marks REJECT.'''
+        '''Rubin mask bits -> legacypipe DQ bits, for the mask planes of legacypipe.forward.rubin_svi.REJECT_BRICK
+        (the list of the PSF fitter without SPIKE; the REJECT column of the imcal file is written from it).  The bit of each
+        plane is read from the MASKBITS table of the imcal file.'''
+        from legacypipe.forward.rubin_svi import REJECT_BRICK
         cal = self.imcal()
         new_dq = np.zeros(dq.shape, np.int16)
         names = dict(SATURATED='satur', INTERPOLATED='interp', COSMIC_RAY='cr')
         dq = dq.astype(np.int64)
-        for bit, name in cal.reject_bits():
-            new_dq |= (DQ_BITS[names.get(name, 'badpix')] * ((dq & (1 << bit)) != 0)).astype(np.int16)
+        for bit, name in [(int(r['BIT']), str(r['NAME']).strip()) for r in cal.maskbits if str(r['NAME']).strip() in REJECT_BRICK]:
+            m = (dq & (1 << bit)) != 0
+            if name == 'SATURATED' and np.any(m):
+                # the rim of a bleed trail or saturated core still holds spilled charge
+                from scipy.ndimage import binary_dilation
+                m = binary_dilation(m, iterations=SATUR_GROW)
+            new_dq |= (DQ_BITS[names.get(name, 'badpix')] * m).astype(np.int16)
         return new_dq
 
     def read_invvar(self, clip=True, clipThresh=0.1, dq=None, slc=None, **kwargs):
@@ -190,33 +202,33 @@ class LsstCamImage(LegacySurveyImage):
         return iv
 
     def get_wcs(self, hdr=None):
-        '''The TAN-SIP WCS of the image header (the FITS approximation of Rubin's WCS); our astrometry
-        (legacypipe.forward.fpcalib.FpAstromCorr) is applied on top of it in get_tractor_wcs.'''
+        '''The WCS of the CCD from our astrometry file (HDU WCS: static model and solution of the visit), as a TAN-SIP object;
+        the smooth and color corrections of the visit (legacypipe.forward.fpcalib.FpAstromCorr) are applied on top of it in
+        get_tractor_wcs.  The WCS in the image header is not used.'''
         from astrometry.util.util import Sip
         from astropy.io import fits
         from legacypipe.survey import create_temp
-        h = self.read_image_fits().hdus[self.hdu].header
+        from legacypipe.forward.fpcalib import get_fp_calib
+        from legacypipe.forward.fp_wcs import sip_from_poly, calib_pix2sky
+        cal = get_fp_calib(self.expnum)
+        ccd = self.ccdname.strip()
+        if cal is None or not ccd in cal.ic:
+            raise RuntimeError('No astrometry of ours for LSSTCam visit %i %s in the run directories of $LEGACYPIPE_FORWARD_RUN' % (self.expnum, ccd))
+        if str(cal.ah.get('WCSFROM', '')).strip() != 'static model':
+            raise RuntimeError('The astrometry file of LSSTCam visit %i starts from the WCS of the image header: fit the visit again with fp_psf6' % self.expnum)
+        W, H = int(self.width), int(self.height)
+        cards, rf, ri = sip_from_poly(lambda x, y: calib_pix2sky(cal, ccd, x, y), W, H)
+        if max(rf, ri) > 1e-3:
+            raise RuntimeError('TAN-SIP form of our WCS of %i %s: residual %.1e pixel, inverse %.1e' % (self.expnum, ccd, rf, ri))
         out = fits.Header()
-        for c in h.cards:
-            k = c.keyword
-            if k.startswith(('CTYPE', 'CRVAL', 'CRPIX', 'CD1_', 'CD2_', 'A_', 'B_', 'AP_', 'BP_', 'CUNIT', 'RADESYS', 'EQUINOX')) and not k.endswith('A'):
-                out[k] = c.value
-        if not 'CD1_1' in out:
-            # PC matrix x CDELT in place of the CD matrix
-            for i in (1, 2):
-                for j in (1, 2):
-                    out['CD%i_%i' % (i, j)] = float(h['PC%i_%i' % (i, j)]) * float(h.get('CDELT%i' % i, 1.))
-        out['IMAGEW'] = int(self.width)
-        out['IMAGEH'] = int(self.height)
+        for k, v in cards.items():
+            out[k] = v
+        out['IMAGEW'] = W
+        out['IMAGEH'] = H
         fn = create_temp(suffix='.fits')
         fits.PrimaryHDU(header=out).writeto(fn, overwrite=True)
         wcs = Sip(fn, 0)
         os.remove(fn)
-        if wcs.ap_order == 0:
-            # the header has only the forward polynomials: fit the inverse ones (sky -> pixel) on a grid over the CCD
-            from astrometry.util.util import sip_compute_inverse_polynomials
-            wcs.ap_order = wcs.bp_order = wcs.a_order + 1
-            sip_compute_inverse_polynomials(wcs, 40, 40, 1, int(self.width), 1, int(self.height))
         wcs.version = ''
         wcs.plver = ''
         return wcs
@@ -239,7 +251,8 @@ class LsstCamImage(LegacySurveyImage):
             psf.plver = ''
             return psf
         from legacypipe.forward.fpcalib import get_fp_psf
-        psf = get_fp_psf(self.expnum, self.ccdname, normalizePsf=normalizePsf, w=self.width, h=self.height)
+        # never renormalized to its stamp: the images are calibrated (imcal) to the flux within 3.5 arcsec radius, the normalization of our PSF files
+        psf = get_fp_psf(self.expnum, self.ccdname, normalizePsf=False, w=self.width, h=self.height)
         if psf is None:
             raise RuntimeError('No focal-plane PSF for LSSTCam visit %i %s in the run directories of $LEGACYPIPE_FORWARD_RUN' % (self.expnum, self.ccdname))
         psf.version = 'fpcalib'
