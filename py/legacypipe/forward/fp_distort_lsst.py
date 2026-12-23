@@ -27,6 +27,8 @@ def one(row):
         if not os.path.exists(fn): return None
         T = fitsio.read(fn); ok = np.isfinite(T['x']) & np.isfinite(T['y']) & np.isfinite(T['ra']) & (T['extendedness'] < 0.5) & (T['deblend_nChild'] == 0)
         for k in ('pixelFlags_saturated', 'pixelFlags_edge', 'pixelFlags_interpolatedCenter', 'pixelFlags_cr', 'pixelFlags_bad', 'centroid_flag', 'sky_source'): ok &= ~T[k].astype(bool)
+        from legacypipe.forward import bad_images
+        for b_ in bad_images.bad_ccds('lsst', v): ok &= T['detector'] != CCDS.index(b_)
         T = T[ok]; pix = hp.query_disc(32, hp.ang2vec(ra0, dec0, lonlat=True), np.deg2rad(2.2), inclusive=True, nest=True)
         G = np.concatenate([gaia_pix(p) for p in pix]); ra, dec = gaia_epoch(G['RA'], G['DEC'], G['PMRA'], G['PMDEC'], G['PARALLAX'], G['REF_EPOCH'], mjd + 32.184 / 86400.)
         ug = unit(ra, dec); tr = cKDTree(ug); d, k = tr.query(unit(T['ra'], T['dec']), distance_upper_bound=0.25 / 206264.8); m = np.isfinite(d)
@@ -41,7 +43,8 @@ def one(row):
 
 if __name__ == '__main__':
     from astropy.table import Table
-    S = Table.read(sys.argv[1]); src, root, nproc = sys.argv[2], sys.argv[3], int(sys.argv[4])
+    from legacypipe.forward import bad_images
+    S = Table.read(sys.argv[1]); n_ = len(S); S = S[[not bad_images.why('lsst', int(v)) for v in S['visit']]]; print('%d of %d visits left out: bad raw exposure or bad DP2 image' % (n_ - len(S), n_), flush=True); src, root, nproc = sys.argv[2], sys.argv[3], int(sys.argv[4])
     rows = [(int(r['visit']), str(r['band']), float(r['expMidptMJD']), float(r['ra_bore']), float(r['dec_bore']), src) for r in S]; info = {int(r['visit']): r for r in S}
     with mp.get_context('fork').Pool(nproc) as pool: R = [r for r in pool.imap(one, rows, chunksize=2) if r is not None]
     for r in R:

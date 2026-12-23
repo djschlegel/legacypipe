@@ -77,7 +77,7 @@ p.add_argument('--max-fit', type=int, default=12000,
                help='at most this many Gaia stars in the fit (a random subset in dense fields; the rest are held out)')
 p.add_argument('--max-faint', type=int, default=5000, help='at most this many non-Gaia stars in the fit')
 p.add_argument('--no-faint', action='store_true', help='do not use the fainter non-Gaia point sources in the PSF fit')
-STATIC_MAP_DEFAULT = 'default'       # decam: $FORWARD_CALIB_DIR/decam/static/treerings/ringmaps-dr10.fits; lsst: the wcsmap of the visit
+STATIC_MAP_DEFAULT = 'default'       # decam: $FORWARD_CALIB_DIR/decam/static/treerings/ringmaps-dr10.fits; lsst: lsstcam/static/sensormaps/sensormap-<band>.fits
 p.add_argument('--static-map', default=STATIC_MAP_DEFAULT, help='FITS file of static astrometric offsets in CCD coordinates (tree rings, edge '
                'distortions and other fixed residuals of the CP astrometric solution): one HDU per CCD and band named CCDNAME-band, '
                'array [ny/BINNING, nx/BINNING, 2] = (x, y) offset in pixels; added to the Gaia-predicted pixel positions '
@@ -136,13 +136,19 @@ p.add_argument('--optics-scale', type=float, default=1.0, help='shrink the optic
 p.add_argument('--no-astpoly', action='store_true', help='do not fit the per-exposure astrometric polynomial (same field terms as the '
                'PSF) before the turbulence map.  It is on by default: the PSF first moment is held at zero, so smooth shifts over '
                'the field belong to astrometry')
-p.add_argument('--gmax', type=float, default=20.0)
+p.add_argument('--gmax', type=float, default=None, help='Gaia G limit of the Gaia stars that are loaded (default: 20.7 for LSSTCam, 20.0 for DECam)')
+p.add_argument('--map-gmax', type=float, default=None,
+               help='--astro-map gp: Gaia stars of the fitting half with Gaia G below this make the map, all of them with a proper motion and a parallax (default for LSSTCam: --gmax; for DECam: those brighter than 19.5 in the band of the exposure instead)')
 p.add_argument('--optics', action='store_true', help='fold in the batoid optical PSF table (lib/optics-<band>.fits); lateral color from the table')
 p.add_argument('--lat-raytrace', action='store_true',
                help='lateral color from the ray-traced optics table, without folding in the optical PSF (default: linear-in-wavelength fit to Gaia XP)')
 p.add_argument('--lat-law', default='rho5', choices=['xp', 'rho5'],
                help='radial law of the lateral color: rho5 (default since 2026-12-13; refit of 2026-12-12 with a rho^5 term, steeper '
                     'toward the field edge) or xp (terms in rho and rho^3 fitted to Gaia XP; the default before)')
+p.add_argument('--outer', default='auto', help='PSF beyond the core that is fixed to telescope and detectors (scattered light, spikes; fp_outer.py): auto (the file of the filter, LSSTCam only), none, or a file')
+p.add_argument('--no-xp', action='store_true', help='SEDs from colors alone, without the Gaia BP/RP spectra (gaia_xpsed.py)')
+p.add_argument('--ana-rings', type=float, default=0.3, help='(LSSTCam: needs --wing-prof) weight of the bright-star rings (--wing-prof) in the first fit of the analytic profile, relative to the pixels of the fitting stars; with it the wing scale is tied to 0.9 +- 0.05 of the core FWHM; 0: not used')
+p.add_argument('--wing-prof', default='auto', help='profile of the bright stars of the visit (fp_outer.wing_profile) that fixes the wing fraction, in place of the fitting stars: auto ($FORWARD_WORK_DIR/lsstcam/outer/wingprof/wingprof-<visit>.ecsv if there), none, or a file')
 p.add_argument('--no-thread-limit', action='store_true',
                help='do not limit the linear-algebra threads of worker processes.  By default (since 2026-12-13) each '
                     'process of a pool gets OMP_NUM_THREADS / (processes in the pool) threads, at least 1; before, every '
@@ -220,10 +226,14 @@ p.add_argument('--calib-run', default=None,
 p.add_argument('--instrument', default='decam', choices=['decam', 'lsst'],
                help='camera: decam (CP images and DR11 calibrations through legacypipe) or lsst (Rubin LSSTCam visit images, read by fp_lsst.py; '
                     'the exposure number is the visit)')
+p.add_argument('--ref-psf', default='none', choices=['none', 'rubin'],
+               help="lsst: score Rubin's own PSF on the same stamps (columns *_psfex), for comparison only; it never enters the fit. Default none: those columns are NaN")
 p.add_argument('--image-dir', default=None, help='lsst: a directory of loose per-CCD visit_image files (default: the per-visit zips under $FORWARD_DATA_DIR)')
 a = p.parse_args()
 if a.ccd_astro != 'off' and a.astro_map != 'gp': sys.exit('--ccd-astro needs --astro-map gp')
 INSTR = a.instrument; PIX0 = 0.262
+if a.gmax is None: a.gmax = 20.7 if INSTR == 'lsst' else 20.0      # fainter than 20.7 most Gaia sources have no proper motion or a poor one
+if a.map_gmax is None and INSTR == 'lsst': a.map_gmax = a.gmax
 from legacypipe.forward import fppaths
 fppaths.gaia_legacypipe_env()                       # legacypipe's GaiaCatalog reads $FORWARD_GAIA_DIR/healpix
 if a.calib_run: os.umask(0o027)          # products: group may read, others not
@@ -232,16 +242,11 @@ if INSTR == 'lsst':
     PIX0 = fp_lsst.PIX
     a.bf_mode = 'off'                 # brighter-fatter is corrected in the visit images; it comes back with raw images
     if a.ccd_terms == 'static' and not a.ccd_static: a.ccd_terms = 'none'      # no static per-CCD table for LSSTCam yet
-    if a.static_map == STATIC_MAP_DEFAULT:
-        # the wcsmap is Rubin's own WCS (full minus header), not a product of our fit: the run's own, else the default run's
-        _runs = [r for r in (a.calib_run, fppaths.DEFAULT_RUN['lsst']) if r]; _runs = _runs[:1] + [r for r in _runs[1:] if r != _runs[0]]
-        _wm = [fppaths.product('lsst', r, 'wcsmap', a.expnum, fppaths.night_of('lsst', a.expnum)) for r in _runs]
-        _ok = [w for w in _wm if os.path.exists(w)]; a.static_map = _ok[0] if _ok else None
-        print('lsst: wcsmap %s' % (a.static_map or 'NOT FOUND (%s): header TAN-SIP WCS alone, up to 6 mas from the full Rubin WCS' % ', '.join(_wm)), flush=True)
+    # LSSTCam, default: the fine pattern of the sensors (fp_sensormap.py), one file per band, found when the band is known (load_stars); the WCS is ours and holds the static model without it
     a.psfex_file = None
-if a.static_map == STATIC_MAP_DEFAULT: a.static_map = fppaths.static('decam', 'treerings', 'ringmaps-dr10.fits')
+if a.static_map == STATIC_MAP_DEFAULT and INSTR != 'lsst': a.static_map = fppaths.static('decam', 'treerings', 'ringmaps-dr10.fits')
 if a.static_map and str(a.static_map).lower() in ('none', 'off', '0'): a.static_map = None
-if a.static_map and not os.path.exists(a.static_map):
+if a.static_map and a.static_map != STATIC_MAP_DEFAULT and not os.path.exists(a.static_map):
     sys.exit('static astrometric map %s not found; give --static-map FILE, or --static-map none to run without it' % a.static_map)
 
 def _pool_threads(nproc):
@@ -322,7 +327,7 @@ def quick_fwhm(expnum, nccd=6):
 # Explicit --r-core, --grid-step, --grid-half or --stamp-radius override the rule one by one.
 QFWHM = 0.; MAPRULE = 'fixed'
 if not a.fixed_map and (a.r_core is None or a.grid_step is None or a.stamp_radius is None) and __name__ == '__main__':
-    _t0 = time.time(); QFWHM, _nq = (quick_fwhm(a.expnum) if INSTR == 'decam' else fp_lsst.quick_fwhm(a.expnum, a.image_dir, a.ccd_list)); MAPRULE = 'seeing'
+    _t0 = time.time(); QFWHM, _nq = (quick_fwhm(a.expnum) if INSTR == 'decam' else fp_lsst.quick_fwhm(a.expnum, a.image_dir, a.ccd_list, a.calib_run)); MAPRULE = 'seeing'
     print('quick seeing estimate: FWHM %.2f arcsec from %i stars (%.0f s)' % (QFWHM, _nq, time.time() - _t0), flush=True)
     if not np.isfinite(QFWHM): QFWHM = 0.; print('  no estimate: fixed map settings used', flush=True)
 _rc = max(2.5, 1.9 * QFWHM) if MAPRULE == 'seeing' else 2.5
@@ -406,7 +411,7 @@ def hash01(sid):
         return ((s_ * np.uint64(11400714819323198485)) >> np.uint64(40)).astype(np.float64) / 2. ** 24
 def held_out(sid):
     h = hash01(sid); return bool((h >= a.fold * a.holdout) and (h < (a.fold + 1) * a.holdout))
-def zenith_pa(ha_deg, dec_deg, lat_deg=SITE_LAT):
+def zenith_pa(ha_deg, dec_deg, lat_deg):
     """tan(zenith distance) and parallactic angle (radians, from North through East) at hour angle, declination."""
     h, d, p = np.deg2rad([ha_deg, dec_deg, lat_deg])
     cz = np.sin(p) * np.sin(d) + np.cos(p) * np.cos(d) * np.cos(h)
@@ -526,6 +531,7 @@ def star_model(s, var, Pt, fx=None, fy=None, J=None, grad=False):
     if CTX.get('W') is not None:
         Wm = render(fx, fy, J, wts, dE, dN, CTX['W'], grad=grad, grid=WING_GRID)
         A = (A[0] + Wm[0], A[1] + Wm[1], A[2] + Wm[2]) if grad else A + Wm
+    if 'mo' in s: A = (A[0] + s['mo'], A[1], A[2]) if grad else A + s['mo']          # smooth: taken as it is for shifts of a fraction of a pixel
     if Pt is None: return A
     G = render(fx, fy, J, wts, dE, dN, peff(s, pgrid(s, Pt)), grad=grad)
     return (A[0] + G[0], A[1] + G[1], A[2] + G[2]) if grad else A + G
@@ -568,9 +574,38 @@ def set_static_basis(Pt):
     # gradient (E, N) of the Laplacian term Pxx/2 + Pyy/2 [per arcsec^3]: the lopsided part of a broadening that changes along the spectrum
     Ly, Lx = np.gradient(Pxx / 2. + Pyy / 2., GSA); CTX['tbasis'] = np.array([Lx.ravel(), Ly.ravel()])
 
+def outer_window(r):
+    """The fixed outer light comes in where the small-scale PSF map goes out."""
+    return np.where(r <= RCORE - a.taper, 0., np.where(r >= RCORE, 1., 0.5 * (1 - np.cos(np.pi * (r - (RCORE - a.taper)) / a.taper))))
+
+def set_outer(stars):
+    """s['mo']: the fixed outer light (fp_outer.py) of every star on its stamp, per unit flux, with the present core profile across the spikes;
+    CTX['oenc']: its integral within the normalization aperture.  Not scaled by anything in the fit."""
+    O = CTX.get('outer')
+    if O is None: return
+    from legacypipe.forward import fp_outer
+    from legacypipe.forward.fp_outer_stamps import up_pa
+    fw, be = (max(QFWHM, 0.5), 3.5) if CTX.get('ana') is None else CTX['ana'][:2]; G = next(iter(CTX['geo'].values())); q0 = CTX['outq0'] = fp_outer.boresight_up(G["ha_b"], G["db"], G["zlat"])
+    an_ = CTX.get('ana')
+    def wing_(r2):                      # analytic profile per pixel
+        f_, b_, w_, aw_, bw_, n_ = an_[:6]; a2_ = (f_ / 2. / np.sqrt(2. ** (1. / b_) - 1.)) ** 2
+        return n_ * PIX ** 2 * ((1. - w_) * (b_ - 1.) / (np.pi * a2_) * (1. + r2 / a2_) ** (-b_) + w_ * (bw_ - 1.) / (np.pi * aw_ ** 2) * (1. + r2 / aw_ ** 2) ** (-bw_))
+    for s in stars:
+        ox = (PX - s['fx']).ravel(); oy = (PY - s['fy']).ravel(); J = s['J']; E = J[0, 0] * ox + J[0, 1] * oy; N = J[1, 0] * ox + J[1, 1] * oy; w = outer_window(np.hypot(E, N)); m = np.zeros(len(ox)); k = w > 0
+        tt = fp_outer.field_tel(s['xi'], s['eta'], q0); fac = O.field_factor(np.hypot(*tt), s['ccd'])
+        m[k] = w[k] * PIX ** 2 * O.density(E[k], N[k], up_pa(s['ra'], s['dec'], (G['rb'], G['db']), q0), fw, be, ox[k], oy[k], s['ccd'], tt, fac)
+        if CTX.get('oedge'): m[k] += w[k] * CTX['oedge'] * ((E[k] ** 2 + N[k] ** 2) / 16.) ** -3.5
+        if an_ is not None and fac != 1.: m[k] += w[k] * (fac - 1.) * wing_(E[k] ** 2 + N[k] ** 2)
+        s['mo'] = m.astype(np.float32)
+    x = np.arange(-RNORM, RNORM + 1e-6, 0.05); X, Y = np.meshgrid(x, x); r = np.hypot(X, Y); k = (r <= RNORM) & (r > RCORE - a.taper); t = [None] if not O.polar else [next(c for c, v in O.type.items() if v == ty) for ty in O.polar]
+    CTX['oenc'] = float(np.mean([np.sum(outer_window(r[k]) * O.density(X[k], Y[k], 0., fw, be, X[k], Y[k], c_)) * 0.05 ** 2 for c_ in t]))
+    CTX['oenc'] += CTX.get('oedge', 0.) / PIX ** 2 * float(np.sum(outer_window(r[k]) * (r[k] ** 2 / 16.) ** -3.5) * 0.05 ** 2)
+    print('fixed outer light (%s): %.2f%% of the flux within %.1f arcsec; telescope up at position angle %.2f deg' % (os.path.basename(O.fn), 100 * CTX['oenc'], RNORM, q0), flush=True)
+
 def unit_model(s, Pt):
     """The same from the star's stored analytic image and sparse operator (inside a fit stage)."""
     m = s['ma'] + s['mw'] if 'mw' in s else s['ma']        # analytic profile (+ wing correction)
+    if 'mo' in s: m = m + s['mo']                          # fixed outer light
     return m if Pt is None else m + s['A'] @ pgrid(s, Pt)
 
 def fit_analytic(fit_gaia, band):
@@ -587,14 +622,21 @@ def fit_analytic(fit_gaia, band):
         # not dominate before there is a model (no PSFEx model is used: the fit takes nothing from PSFEx)
         w = 1. / (1. / np.maximum(s['w'], 1e-30) + (0.05 * np.maximum(s['d'], 0.)) ** 2); w[s['w'] <= 0] = 0
         W.append(w)
-    bw = BWING[band]
+    bw = BWING[band]; ring = None; WP = CTX.get('wingprof')
+    if a.ana_rings > 0 and WP is not None:          # the light of the bright stars outside the small-scale map, with a free constant
+        q_ = np.asarray(WP['R'], float) > RCORE + 0.1; ring = (np.asarray(WP['R'], float)[q_] ** 2, np.asarray(WP['V'], float)[q_], np.asarray(WP['E'], float)[q_], np.sqrt(a.ana_rings * sum(int((w > 0).sum()) for w in W) / q_.sum()))
     def resid(x):
         prm = (x[0], x[1], x[2], x[3], bw, 1., x[4], x[5])
         out = []
         for s, w in zip(sel, W):
             m = ana_render(s['fx'], s['fy'], s['J'], s['wk'], s['dE'], s['dN'], prm)
+            if 'mo' in s: m = m + s['mo']
             c = fit_flux_sky(s['d'], w, m)
             out.append(np.sqrt(w) * (s['d'] - c[0] * m - c[1]))
+        if ring is not None:
+            r2, y, e, wt = ring; a2 = (x[0] / (2. * np.sqrt(2. ** (1. / x[1]) - 1.))) ** 2; en = (1 - x[2]) * (1 - (1 + RNORM ** 2 / a2) ** (1 - x[1])) + x[2] * (1 - (1 + RNORM ** 2 / x[3] ** 2) ** (1 - bw))
+            m = (1. - CTX.get('oenc', 0.)) / en * PIX ** 2 * ((1 - x[2]) * (x[1] - 1) / (np.pi * a2) * (1 + r2 / a2) ** -x[1] + x[2] * (bw - 1) / (np.pi * x[3] ** 2) * (1 + r2 / x[3] ** 2) ** -bw)
+            q = (y - m) / e; c = np.sum(q / e) / np.sum(1. / e ** 2); out.append(wt * (q - c / e)); out.append(np.array([wt * np.sqrt(len(y)) * (x[3] / x[0] - 0.9) / 0.05]))
         return np.concatenate(out)
     res = least_squares(resid, [1.0, 3.0, 0.1, 2.0, 0., 0.], bounds=([0.35, 1.5, 0., 0.6, -0.3, -0.3], [4., 8., 0.6, 12., 0.3, 0.3]),
                         x_scale=[0.3, 1., 0.05, 1., 0.02, 0.02], max_nfev=50)
@@ -892,7 +934,7 @@ def ccd_geometry(wcs, H, W, x0, y0, rb, db, ha_b):
     XN, YN = np.meshgrid(np.arange(nx) * float(ASTEP), np.arange(ny) * float(ASTEP))
     rd = wcs.pixelxy2radec(XN.ravel() - x0 + 1., YN.ravel() - y0 + 1.); ran, decn = np.asarray(rd[-2]), np.asarray(rd[-1])
     nxi, neta = gnomonic(ran, decn, rb, db)
-    h_, d_, p_ = np.deg2rad(ha_b + ((rb - ran + 180.) % 360.) - 180.), np.deg2rad(decn), np.deg2rad(SITE_LAT)
+    h_, d_, p_ = np.deg2rad(ha_b + ((rb - ran + 180.) % 360.) - 180.), np.deg2rad(decn), np.deg2rad(CTX['zlat'])
     cz = np.sin(p_) * np.sin(d_) + np.cos(p_) * np.cos(d_) * np.cos(h_); tz = np.sqrt(np.maximum(1. - cz ** 2, 0.)) / cz
     pa = np.arctan2(np.sin(h_), np.tan(p_) * np.cos(d_) - np.sin(d_) * np.cos(h_))
     return dict(cx=cx, cy=cy, xi0=xi0, eta0=eta0, wres=wres, W=int(W), H=int(H), x0=int(x0), y0=int(y0),
@@ -951,6 +993,7 @@ def contam_mask(ww, cx, cy, fb, typ, inccd, xs, ys, ix, iy, fstar):
     return ww.ravel(), nmask, bad
 
 def _load_ccd(ccd):
+    TM = {}; tm0 = time.time()          # seconds of this CCD by step (summed over the CCDs by load_stars)
     from legacypipe.survey import radec_at_mjd
     from legacypipe.gaiacat import GaiaCatalog
     survey = CTX['survey']; band = CTX['band']
@@ -961,13 +1004,14 @@ def _load_ccd(ccd):
     # and the PSFEx model.  A fit to raw images replaces each of these (design doc, Changes needed for raw images).
     if INSTR == 'lsst':
         # Rubin visit image: instrument signature removed, background subtracted, calibrated to nJy by the DRP; converted here
-        # to nanomaggy.  Masked pixels get zero weight.  RAW: all of this is the Rubin pipeline's.
-        L_ = fp_lsst.load_image(ccd); im = None; img = L_['img']; iv = L_['iv']; H, W = img.shape; wcs = L_['wcs']; x0 = y0 = 0
-        tim = types.SimpleNamespace(psf=types.SimpleNamespace(psfex=L_['psf']))        # reference model: Rubin's PIFF PSF
+        # to nanomaggy.  Masked pixels get zero weight.  RAW: all of this is the Rubin pipeline's.  The WCS is ours (fp_wcs.py).
+        L_ = fp_lsst.load_image(ccd, a.ref_psf == 'rubin'); im = None; img = L_['img']; iv = L_['iv']; H, W = img.shape; wcs = L_['wcs']; x0 = y0 = 0
+        TM['read'] = L_.get('tread', 0.); TM['decode'] = L_.get('tdecode', 0.)
+        tim = types.SimpleNamespace(psf=types.SimpleNamespace(psfex=L_['psf']))        # None, or Rubin's PSF for comparison (--ref-psf rubin)
         mjd = ccd.mjd_tai_mid; gain, skye = 1.0, 0.0
         P_, T_ = ccd.pressure, ccd.outtemp; sc = (P_ / 1013.25) * (288.15 / (T_ + 273.15))
-        from legacypipe.astrom_corr import hour_angle_bore
-        ha_b = hour_angle_bore(float(ccd.mjd_obs) + 0.5 * float(ccd.exptime) / 86400., float(ccd.ra_bore), lon=SITE_LON)
+        from legacypipe.astrom_corr import hour_angle_icrs          # with the ICRS position of the zenith (precession)
+        ha_b, CTX['zlat'] = hour_angle_icrs(float(ccd.mjd_obs) + 0.5 * float(ccd.exptime) / 86400., float(ccd.ra_bore), lon=SITE_LON, lat=SITE_LAT)
         airmass = float(ccd.airmass); tanz_hdr = float(np.tan(np.deg2rad(ccd.zd))); eper = 1.0
         rb, db = float(ccd.ra_bore), float(ccd.dec_bore)
     else:
@@ -992,9 +1036,10 @@ def _load_ccd(ccd):
         # [deg] hour angle of the boresight at mid-exposure, from the shutter time and the sidereal time; each star gets its
         # own below.  Not the header HA: it is written up to a minute before the shutter opens (0.19-0.25 deg early in
         # 2015-2019 exposures, which is 0.9% in tan z at airmass 2)
-        from legacypipe.astrom_corr import hour_angle_bore
+        # (RA of the zenith minus RA of the boresight, both ICRS: the sidereal time of date minus an ICRS RA would leave out precession)
+        from legacypipe.astrom_corr import hour_angle_icrs
         # (UTC: survey-ccds mjd_obs, not the tim's TAI time, which is 36-37 s later)
-        ha_b = hour_angle_bore(float(ccd.mjd_obs) + 0.5 * float(ccd.exptime) / 86400., float(ccd.ra_bore))
+        ha_b, CTX['zlat'] = hour_angle_icrs(float(ccd.mjd_obs) + 0.5 * float(ccd.exptime) / 86400., float(ccd.ra_bore), lat=SITE_LAT)
         airmass = float(ccd.airmass)
         # check value only: the header ZD at the boresight (the AIRMASS keyword is rounded to 0.01, which is 2% in
         # tan z at airmass 1.08 and far worse nearer the zenith, so it is not used for the refraction)
@@ -1002,8 +1047,10 @@ def _load_ccd(ccd):
         # RAW: the DR11 zero point of the CCD (fitted with a PSFEx model that sums to 1 on the pixels); raw images need our own
         eper = float(ccd.exptime) * 10 ** (0.4 * (float(ccd.ccdzpt) - 22.5))     # counts (ADU) per nanomaggy
         rb, db = float(ccd.ra_bore), float(ccd.dec_bore)
+    TM['image'] = time.time() - tm0; tm1 = time.time()
     geo = ccd_geometry(wcs, H, W, x0, y0, rb, db, ha_b)
-    geo.update(ccdname=str(ccd.ccdname).strip(), gain=gain, skye=skye, eper=eper, sc=sc, ha_b=ha_b, rb=rb, db=db, mjd=mjd, pressure=P_, outtemp=T_)
+    geo.update(ccdname=str(ccd.ccdname).strip(), zlat=CTX['zlat'], gain=gain, skye=skye, eper=eper, sc=sc, ha_b=ha_b, rb=rb, db=db, mjd=mjd, pressure=P_, outtemp=T_)
+    TM['geometry'] = time.time() - tm1; tm1 = time.time()
     gaia = GaiaCatalog().get_catalog_radec_box(*wcs.radec_box()) if INSTR == 'lsst' else GaiaCatalog().get_catalog_in_wcs(wcs)
     ep = gaia.ref_epoch.astype(float); ep[ep == 0] = np.median(ep[ep > 0]) if np.any(ep > 0) else 2016.0      # reference epoch of the release (DR3 2016.0, DR4 2017.5)
     ra_e, dec_e = radec_at_mjd(gaia.ra, gaia.dec, ep, np.nan_to_num(gaia.pmra), np.nan_to_num(gaia.pmdec),
@@ -1013,7 +1060,7 @@ def _load_ccd(ccd):
         sdx, sdy = static_shift(str(ccd.ccdname).strip(), band, x + x0, y + y0)
         gx = gx + a.static_amp * sdx; gy = gy + a.static_amp * sdy       # gx, gy (1-indexed) are what each star's position is built from
         x = gx - 1.; y = gy - 1.
-        print('static map %s: rms offset %.1f mas (x) %.1f mas (y) at %i Gaia positions' % (str(ccd.ccdname).strip(), 1000 * PIX * np.std(sdx), 1000 * PIX * np.std(sdy), len(sdx)), flush=True)
+        print('static map %s: rms offset %.1f mas (x) %.1f mas (y) at %i Gaia positions' % (str(ccd.ccdname).strip(), 1000 * PIX * np.nanstd(sdx), 1000 * PIX * np.nanstd(sdy), int(np.isfinite(sdx).sum())), flush=True)
     g = gaia.phot_g_mean_mag
     # Gaia stars need a full astrometric solution: without proper motion and parallax the epoch position is unknown
     haspm = np.isfinite(gaia.pmra) & np.isfinite(gaia.pmdec) & np.isfinite(gaia.parallax) & ((gaia.pmra != 0) | (gaia.pmdec != 0))
@@ -1029,7 +1076,7 @@ def _load_ccd(ccd):
     print('  %s: %i of %i Gaia stars removed by RUWE < %.1f, ipd_frac_multi_peak <= %i%s' % (str(ccd.ccdname).strip(), nok0 - int(ok.sum()), nok0, RUWE_MAX, IPD_MULTI_MAX, ', and the DR4 flags (single star, reliable astrometry)' if 'astrometric_params' in _gc else ''), flush=True)
     kd, LW, LL = CTX['lib']; cmap = CTX['colors']
     psfex = tim.psf.psfex
-    psfex.alt = [alt_psfex(f_, int(ccd.expnum), str(ccd.ccdname).strip()) for f_ in a.psfex_file.split(',')] if a.psfex_file else []
+    if psfex is not None: psfex.alt = [alt_psfex(f_, int(ccd.expnum), str(ccd.ccdname).strip()) for f_ in a.psfex_file.split(',')] if a.psfex_file else []
     img0 = img; sub = None
     if a.subtract_neighbors:
         ts_ = time.time(); psf_fit = tim.psf
@@ -1047,9 +1094,20 @@ def _load_ccd(ccd):
         gdp = iv > 0
         sub = (len(msrcs), float(mod[gdp].sum()), float(img0[gdp].sum()), time.time() - ts_)
     stars = []
+    TM['gaia'] = time.time() - tm1; tm1 = time.time()
     Cc = CTX['cat']
+    # The catalog covers the whole field (millions of sources): keep those on this CCD before anything else.  First a cut
+    # on the sky around the CCD (a circle 20% beyond its farthest corner), then the pixel test with its 20-pixel margin.
+    # Every step below used only sources with inccd true, so the result is the same; the arrays are 100 times shorter.
+    rc_, dc_ = wcs.pixelxy2radec(np.array([1., W, 1., W, W / 2.]), np.array([1., 1., H, H, H / 2.]))[-2:]
+    rc_ = np.asarray(rc_, float); dc_ = np.asarray(dc_, float)
+    rad_ = 1.2 * np.max(np.hypot(((rc_[:4] - rc_[4] + 180.) % 360. - 180.) * np.cos(np.deg2rad(dc_[4])), dc_[:4] - dc_[4])) + 0.01
+    cmin_ = max(np.cos(np.deg2rad(min(abs(dc_[4]) + rad_, 89.9))), 1e-3)
+    Cc = Cc[np.flatnonzero((np.abs(Cc.dec - dc_[4]) < rad_) & (np.abs((Cc.ra - rc_[4] + 180.) % 360. - 180.) < rad_ / cmin_))]
     ok2, cx, cy = wcs.radec2pixelxy(Cc.ra, Cc.dec); cx = cx - 1.; cy = cy - 1.
     inccd = (cx > -20) & (cx < W + 20) & (cy > -20) & (cy < H + 20)
+    Cc = Cc[np.flatnonzero(inccd)]; cx = cx[inccd]; cy = cy[inccd]; inccd = np.ones(len(cx), bool)
+    TM['catalog'] = time.time() - tm1; tm1 = time.time()
     fb = Cc.get('flux_' + CATBAND[band]); ivb = Cc.get('flux_ivar_' + CATBAND[band])
     gk_ = np.flatnonzero(inccd & (Cc.ref_cat == 'G3')); ctree = cKDTree(np.vstack([cx[gk_], cy[gk_]]).T) if len(gk_) else None     # colors by position, for stars whose Gaia identifier differs between releases
     for i in np.flatnonzero(ok):
@@ -1079,7 +1137,7 @@ def _load_ccd(ccd):
             if bad: continue
         skw, nskw = wide_sky(img, iv, ix, iy)
         if a.sky_mode == 'wide': dd = dd - skw
-        st = make_star(wcs, gx[i], gy[i], ra_e[i], dec_e[i], col, ha_b, sc, rb, db, band, psfex, x0, y0, dd, ww)
+        st = make_star(wcs, gx[i], gy[i], ra_e[i], dec_e[i], col, ha_b, sc, rb, db, band, psfex, x0, y0, dd, ww, xp=None if CTX.get('xptab') is None else CTX['xptab'].get(gaia.source_id[i]))
         st['sky_wide'] = skw; st['nsky_wide'] = nskw
         if a.subtract_neighbors and a.load_only: st['sky_wide0'] = wide_sky(img0, iv, ix, iy)[0]
         st['tanz_hdr'] = tanz_hdr
@@ -1091,6 +1149,7 @@ def _load_ccd(ccd):
                   half=1 if held_out(gaia.source_id[i]) else 0, sub=int(half(gaia.source_id[i])), h01=float(hash01(gaia.source_id[i])),
                   airmass=airmass, eper=eper)
         stars.append(st)
+    TM['gaia_stars'] = time.time() - tm1; tm1 = time.time()
     # ---- fainter, non-Gaia point sources from DR11.  Their stamps are cut at the DR11 position, which is only a
     #      starting value: their centers are fitted (adopt_centers).  half = 3 used in the fit, 2 held out.
     cand = np.flatnonzero(inccd & (Cc.type == 'PSF') & (Cc.ref_cat != 'G3') & (cx > R + 2) & (cx < W - R - 3) & (cy > R + 2) & (cy < H - R - 3)
@@ -1125,6 +1184,7 @@ def _load_ccd(ccd):
                   half=2 if held_out(pid) else 3, sub=int(half(pid)), h01=float(hash01(pid)), airmass=airmass, eper=eper, gain=gain, skye=skye)
         st['nmask'] = nmask; st['uccd'] = cx[i] / W - 0.5; st['vccd'] = cy[i] / H - 0.5
         stars.append(st); nng += 1
+    TM['faint_stars'] = time.time() - tm1; TM['total'] = time.time() - tm0; geo['timing'] = TM
     ngaia = int(np.sum((x >= 0) & (x < W) & (y >= 0) & (y < H) & np.isfinite(g) & (g < 20)))      # stellar density of the field
     print('  %s %s: %i Gaia + %i non-Gaia stars (Gaia sources with G < 20 on the CCD: %i)' % (ccd.expnum, ccd.ccdname.strip(), len(stars) - nng, nng, ngaia), flush=True)
     if sub is not None:
@@ -1155,11 +1215,11 @@ def sed_lookup(col):
         return near1(Lc['bprp_ab'] + BPRP_ZP, bprp), 1, np.nan
     return kd.query(list(REFCOL), k=5)[1], 0, np.nan
 
-def make_star(wcs, gx1, gy1, ra, dec, col, ha_b, sc, rb, db, band, psfex, x0, y0, dd, ww):
+def make_star(wcs, gx1, gy1, ra, dec, col, ha_b, sc, rb, db, band, psfex, x0, y0, dd, ww, xp=None):
     """gx1, gy1: 1-indexed pixel position; ha_b: hour angle of the boresight (deg).
     Returns the star dict (kernel, Jacobian, PSFEx reference)."""
     # refraction geometry at the star itself: across the 2.2-deg field tan z changes by several percent
-    tanz, pa = zenith_pa(ha_b + ((rb - ra + 180.) % 360.) - 180., dec)
+    tanz, pa = zenith_pa(ha_b + ((rb - ra + 180.) % 360.) - 180., dec, CTX['zlat'])          # ICRS zenith, so pa is from ICRS North
     kd, LW, LL = CTX['lib']
     x_, y_ = gx1 - 1., gy1 - 1.; ix, iy = int(round(x_)), int(round(y_))
     eps = 0.5
@@ -1177,6 +1237,8 @@ def make_star(wcs, gx1, gy1, ra, dec, col, ha_b, sc, rb, db, band, psfex, x0, y0
     c_gz = 2.5 * np.log10(col[2] / col[0]) if (_okc['g'] and _okc['z']) else np.nan
     c_bprp = float(col[6]) if np.isfinite(col[6]) else np.nan
     wk = LW[idx].mean(axis=0); lk = (LW[idx] * LL[idx]).sum(axis=0) / np.maximum(LW[idx].sum(axis=0), 1e-30)
+    if xp is not None and CTX.get('xpbins') is not None:          # Gaia BP/RP spectrum of the star itself, weighted by its noise (gaia_xpsed.py)
+        (wk, lk), wxp_ = CTX['xpbins'].blend((wk, lk), *xp); sedsrc += 10 if wxp_ > 0 else 0
     dr = tanz * sc * (n1_std(lk) - n1_std(LREF[band])) * RAD2MAS
     r_, de_ = np.deg2rad(ra), np.deg2rad(dec); rb_, db_ = np.deg2rad(rb), np.deg2rad(db)
     cosc = np.sin(db_) * np.sin(de_) + np.cos(db_) * np.cos(de_) * np.cos(r_ - rb_)
@@ -1216,33 +1278,46 @@ def make_star(wcs, gx1, gy1, ra, dec, col, ha_b, sc, rb, db, band, psfex, x0, y0
         L1, L3, L5 = CTX['lat']; rho2 = xi ** 2 + eta ** 2; lar = (L1 + L3 * rho2 + L5 * rho2 ** 2) * (lr - LREF[band])
         rE = np.sum(wr * (drr * np.sin(pa) + lar * xi)) / wr.sum(); rN = np.sum(wr * (drr * np.cos(pa) + lar * eta)) / wr.sum()
     dE = dE - rE / 1000.; dN = dN - rN / 1000.
-    pim = psfex.at(x_ + x0, y_ + y0)
-    pim = ndshift(pim, (y_ - iy, x_ - ix), order=3, mode='constant')
-    if pim.shape[0] < n + 2:       # PSFEx image smaller than the stamp: it is zero beyond its own extent
-        pim = np.pad(pim, (n + 2 - pim.shape[0] + 1) // 2 + 1)
-    c = pim.shape[0] // 2
-    alt_ = {'psfex_sum': float(pim.sum())}       # sum of the PSFEx model over its own stamp: DR9 and DR11 divide by it (normalizePsf)
-    for k_, px_ in enumerate(getattr(psfex, 'alt', [])):
-        pim2 = ndshift(px_.at(x_ + x0, y_ + y0), (y_ - iy, x_ - ix), order=3, mode='constant')
-        if pim2.shape[0] < n + 2: pim2 = np.pad(pim2, (n + 2 - pim2.shape[0] + 1) // 2 + 1)
-        c2 = pim2.shape[0] // 2; alt_['m_psfex%i' % (k_ + 2)] = pim2[c2 - R:c2 + R + 1, c2 - R:c2 + R + 1].ravel()
+    if psfex is None: alt_ = {'psfex_sum': np.nan}; mref = None        # no reference PSF to compare with
+    else:
+        pim = psfex.at(x_ + x0, y_ + y0)
+        pim = ndshift(pim, (y_ - iy, x_ - ix), order=3, mode='constant')
+        if pim.shape[0] < n + 2:       # PSFEx image smaller than the stamp: it is zero beyond its own extent
+            pim = np.pad(pim, (n + 2 - pim.shape[0] + 1) // 2 + 1)
+        c = pim.shape[0] // 2
+        alt_ = {'psfex_sum': float(pim.sum())}       # sum of the PSFEx model over its own stamp: DR9 and DR11 divide by it (normalizePsf)
+        for k_, px_ in enumerate(getattr(psfex, 'alt', [])):
+            pim2 = ndshift(px_.at(x_ + x0, y_ + y0), (y_ - iy, x_ - ix), order=3, mode='constant')
+            if pim2.shape[0] < n + 2: pim2 = np.pad(pim2, (n + 2 - pim2.shape[0] + 1) // 2 + 1)
+            c2 = pim2.shape[0] // 2; alt_['m_psfex%i' % (k_ + 2)] = pim2[c2 - R:c2 + R + 1, c2 - R:c2 + R + 1].ravel()
+        mref = pim[c - R:c + R + 1, c - R:c + R + 1].ravel()
     return dict(**alt_, ra=float(ra), dec=float(dec), rz=float(c_rz), gz=float(c_gz), bprp=c_bprp, ixf=ix + x0, iyf=iy + y0, xc=(x_ + x0 - 1023.5) / 1024., yc=(y_ + y0 - 2047.5) / 2048., refE=rE, refN=rN, tanz=tanz, pa=pa, gr=gr, xi=xi, eta=eta, fx=x_ - ix, fy=y_ - iy, J=J, d=dd, w=ww, wk=wk, lk=lk, dE=dE, dN=dN, sedsrc=sedsrc, Kopt=Kopt, Kopt0=Kopt,
-                m_psfex=pim[c - R:c + R + 1, c - R:c + R + 1].ravel(), ft=fp_terms(xi, eta, a.deg), gmag_gaia=np.nan)
+                m_psfex=mref, ft=fp_terms(xi, eta, a.deg), gmag_gaia=np.nan)
 
 class _Bounds(object):
     def __init__(self, r0, r1, d0, d1): self.b = (r0, r1, d0, d1)
     def radec_bounds(self): return self.b
 
+T_LOAD0 = time.time()
 def load_stars(expnum):
+    global T_LOAD0
+    T_LOAD0 = time.time()
     from legacypipe.survey import LegacySurveyData
     from legacypipe.astrom_colors import read_color_catalog
     survey = LegacySurveyData(survey_dir=os.environ['LEGACY_SURVEY_DIR'])
     if INSTR == 'lsst':
-        ccds = fp_lsst.visit_ccds(expnum, a.image_dir)
+        ccds = fp_lsst.visit_ccds(expnum, a.image_dir, a.calib_run)
         if a.ccd_list: ccds = [c_ for c_ in ccds if c_.ccdname in a.ccd_list.split(',')]
         band = ccds[0].filter
+        if a.static_map == STATIC_MAP_DEFAULT:
+            a.static_map = fppaths.static('lsst', 'sensormaps', 'sensormap-%s.fits' % band)
+            if not os.path.exists(a.static_map): print('no sensor maps for %s (%s): none applied' % (band, a.static_map), flush=True); a.static_map = None
     else:
         ccds = survey.find_ccds(expnum=expnum)
+        from legacypipe.forward import bad_images
+        n_ = fppaths.night_of('decam', expnum, float(ccds.mjd_obs[0])); w_ = bad_images.why('decam', expnum, night=n_); b_ = bad_images.bad_ccds('decam', expnum, night=n_)
+        if w_: sys.exit('exposure %d is not to be used: %s' % (expnum, w_))
+        if b_: print('detectors not used (raw manifest): %s' % ', '.join(sorted(b_)), flush=True); ccds.cut(~np.isin(np.array([c_.strip() for c_ in ccds.ccdname]), list(b_)))
         if a.ignore_ccd_cuts:
             print('TEST MODE: ccd_cuts ignored; values present: %s' % sorted(set(int(v_) for v_ in ccds.ccd_cuts)), flush=True)
         else:
@@ -1278,6 +1353,15 @@ def load_stars(expnum):
     CTX['colors'] = {int(s): (float(fg), float(fr), float(fz), float(ig), float(ir), float(iz))
                       for s, fg, fr, fz, ig, ir, iz in zip(C.ref_id, C.flux_g, C.flux_r, C.flux_z, C.flux_ivar_g, C.flux_ivar_r, C.flux_ivar_z)}
     CTX['libc'] = {k_: L[k_] for k_ in ('gr', 'rz', 'gz', 'bprp_ab')}
+    CTX['xpbins'] = CTX['xptab'] = None
+    if not a.no_xp:
+        from legacypipe.forward import gaia_xpsed
+        xf_ = gaia_xpsed.bins_file(starlib_file(band)); xb_ = gaia_xpsed.XpBins(xf_) if xf_ else None
+        if xb_ is not None and xb_.use:
+            gr_, gd_ = np.meshgrid(np.linspace(r0 - pad / cosd, r1 + pad / cosd, 25), np.linspace(d0 - pad, d1 + pad, 25)); xt_ = gaia_xpsed.XpTable(gr_.ravel(), gd_.ravel())
+            print('Gaia BP/RP spectra: %i sources in %i healpix files; files missing: %s' % (xt_.n, len(xt_.pixels) - len(xt_.missing), xt_.missing or 'none'), flush=True)
+            CTX['xpbins'], CTX['xptab'] = xb_, xt_
+        else: print('Gaia BP/RP spectra not used in %s (%s)' % (band, 'no xpbins file' if xb_ is None else "not covered by the spectra"), flush=True)
     if a.optics or a.lat_raytrace:
         O = fpio.read_optics(fppaths.static(INSTR, 'optics', 'optics-%s.fits' % band))
         # rows at the largest field radii are invalid (vignetted rays: NaN centroids, empty images)
@@ -1287,8 +1371,14 @@ def load_stars(expnum):
         CTX['optics'] = O
     print('exposure %i band %s: %i CCDs, %i Gaia stars with DR11 colors' % (expnum, band, len(ccds), len(CTX['colors'])), flush=True)
     from multiprocessing import get_context
+    tp_ = time.time()
     with get_context('fork').Pool(a.nproc, initializer=_pool_threads, initargs=(a.nproc,)) as P:
         res = P.map(load_ccd, [ccds[j] for j in range(len(ccds))])
+    TS_ = {}
+    for r_ in res:
+        for k_, v_ in ((r_[2].pop('timing', None) if r_[2] else None) or {}).items(): TS_[k_] = TS_.get(k_, 0.) + float(v_)       # taken out of the geometry record
+    print('loading: %i CCDs in %.0f s with %i processes (%.0f s before the CCDs: catalogs, star library); summed over the CCDs [s]: %s'
+          % (len(ccds), time.time() - tp_, a.nproc, tp_ - T_LOAD0, ', '.join('%s %.0f' % (k_, TS_[k_]) for k_ in ('total', 'image', 'read', 'decode', 'geometry', 'gaia', 'catalog', 'gaia_stars', 'faint_stars') if k_ in TS_)), flush=True)
     CTX['ngaia_ccd'] = float(np.mean([r_[1] for r_ in res if len(r_[0])]))
     CTX['geo'] = {r_[2]['ccdname']: r_[2] for r_ in res if r_[2] is not None}
     print('per-CCD polynomial sky -> pixel (degree %i): largest residual from the WCS %.5f pixel over %i CCDs' %
@@ -1354,6 +1444,7 @@ def _build_ops(idx):
             ma_ = ma + mw
         else:
             ma_ = ma
+        if 'mo' in s: ma_ = ma_ + s['mo']
         m0 = ma_ if Pt0 is None else ma_ + A_ @ pgrid(s, Pt0)
         c = fit_flux_sky(s['d'], s['w'], m0)
         out.append((A_, ma, c[0], c[1], B_, mw))
@@ -1487,6 +1578,23 @@ def refit_wings(stars, fs, Pt, var):
     fwhm, beta, fw0, aw, bw0, norm = prm[:6]
     a2 = (fwhm / (2. * np.sqrt(2. ** (1. / beta) - 1.))) ** 2; w2 = aw ** 2
     D = []
+    WP = CTX.get('wingprof')
+    if WP is not None:
+        # from the bright stars of the visit: a constant (local sky) and the wing fraction, linear; rings outside the small-scale PSF map
+        q = WP['R'] > RCORE + 0.1; r2_ = np.asarray(WP['R'][q], float) ** 2; e_ = np.asarray(WP['E'][q], float); y_ = np.asarray(WP['V'][q], float)
+        c_ = norm * PIX ** 2 * (beta - 1.) / (np.pi * a2) * (1. + r2_ / a2) ** (-beta); g_ = norm * PIX ** 2 * (bw0 - 1.) / (np.pi * w2) * (1. + r2_ / w2) ** (-bw0)
+        # and the edge of the core, r^-7, which the Moffat core of the fit does not always describe at 2.5 to 4 arcsec
+        t_ = (r2_ / 16.) ** -3.5 * 1e-6; A_ = np.c_[(g_ - c_) / e_, 1e-8 / e_, t_ / e_]; A2_ = np.r_[A_, [[0., 0., 0.05]]]; x_ = np.linalg.lstsq(A2_, np.r_[(y_ - c_) / e_, 0.], rcond=None)[0]; fw1 = float(np.clip(x_[0], 0.001, 0.95)); rs_ = (y_ - c_) / e_ - A_ @ x_
+        ed0 = CTX.get('oedge', 0.); CTX['oedge'] = float(x_[2] * 1e-6)
+        CTX['wing_info'] = (len(y_), float(x_[1] * 1e-8)); CTX['ana'] = (fwhm, beta, fw1, aw, bw0, norm) + tuple(prm[6:]); CTX['rr'] = (stars, var)
+        if abs(fw1 - fw0) > 1e-4 or abs(CTX['oedge'] - ed0) > 1e-9: set_outer(stars)                 # its field term scales the wing
+        from multiprocessing import get_context
+        chunks = [c_ for c_ in np.array_split(np.arange(len(stars)), 4 * a.nproc) if len(c_)]
+        with get_context('fork').Pool(a.nproc, initializer=_pool_threads, initargs=(a.nproc,)) as P:
+            for idx, res_ in zip(chunks, P.imap(_rerender, chunks)):
+                for i, ma_ in zip(idx, res_): stars[i]['ma'] = ma_
+        print('    wing from the bright stars (%d rings, %.1f to %.1f arcsec): fraction %.4f -> %.4f, constant %+.2e per pixel, edge of the core %+.2e per pixel at 4 arcsec, chi %.2f; light left over / light %s  (%.0f s)' % (len(y_), WP['R'][q][0], WP['R'][-1], fw0, fw1, x_[1] * 1e-8, CTX['oedge'], np.sqrt(np.mean(rs_ ** 2)), ' '.join('%.1f:%+.0f%%' % (np.sqrt(r2_[k]), 100 * rs_[k] * e_[k] / WP['LIGHT'][q][k]) for k in range(0, len(r2_), 5)), time.time() - tw0), flush=True)
+        return fw1 - fw0, 0.
     for s_ in sel:
         wts, dE, dN = _kernel(s_, var); wts = np.asarray(wts, float); kp = wts > 0
         ox = (PX - s_['fx']).ravel(); oy = (PY - s_['fy']).ravel(); J = s_['J']
@@ -1792,7 +1900,7 @@ def fit_variant(stars, var, fitset, tag=None, Pt0=None, niter=None, mom=False):
             fit_wing(stars, fs, Pt)
         # normalization: the PSF at the field center, analytic profile plus correction (sum of the tapered grid values
         # x (grid step / pixel)^2), integrates to 1 within RNORM of the star position (over the whole sky if RNORM = 0)
-        Sn = psf_sums(Pt[0], CTX['ana'], CTX['W'] if a.wing_grid else None)['norm']
+        Sn = psf_sums(Pt[0], CTX['ana'], CTX['W'] if a.wing_grid else None)['norm'] / (1. - CTX.get('oenc', 0.))      # the fixed outer light keeps its share
         if a.wing_grid:
             CTX['W'] = CTX['W'] / Sn
         Pt /= Sn; CTX['ana'] = CTX['ana'][:5] + (CTX['ana'][5] / Sn,) + CTX['ana'][6:]
@@ -1805,7 +1913,7 @@ def fit_variant(stars, var, fitset, tag=None, Pt0=None, niter=None, mom=False):
             m = unit_model(s, Pt)
             c = fit_flux_sky(s['d'], s['w'], m); s['f'], s['sky'] = c
             if a.model_var:
-                s['w'] = np.where(s['w_cp'] > 0, 1. / (s['vb'] + max(c[0], 0.) * np.clip(m, 0., None) / (s['gain'] * s['eper'])), 0.)
+                s['w'] = np.where(s['w_cp'] > 0, 1. / (s['vb'] + max(c[0], 0.) * np.clip(m, 0., None) / CTX['evar'].get(s['ccd'], CTX['evar'][None])), 0.)
                 c = fit_flux_sky(s['d'], s['w'], m); s['f'], s['sky'] = c
             s['rchi'] = np.sum(s['w'] * (s['d'] - c[0] * m - c[1]) ** 2) / max(np.sum(s['w'] > 0) - 2, 1)
         if a.ccd_static and a.ccd_static_fit:
@@ -2252,11 +2360,11 @@ def ccd_astro_fit(res, ci, uv, sel, nccd):
     return out, t2, C, V
 
 def apply_gp_map(stars, tag, nfold=5):
-    """--astro-map gp.  Training stars: the Gaia fitting stars brighter than 19.5 (as for the mean map).  Their offsets,
+    """--astro-map gp.  Training stars: the Gaia fitting stars brighter than --map-gmax in Gaia G (DECam: than 19.5 in the band, as for the mean map).  Their offsets,
     less a cubic polynomial over the field, define the kernel and are interpolated to every Gaia star: to the training
     stars themselves from the other four fifths (so no star sees its own offset), to all others from all of them."""
     import scipy.linalg as sla
-    A = [s for s in stars if s['half'] == 0 and s['g'] < 19.5 and abs(s['dx_' + tag]) < 0.4 and abs(s['dy_' + tag]) < 0.4
+    A = [s for s in stars if s['half'] == 0 and (s['g'] < 19.5 if a.map_gmax is None else s['gmag_gaia'] < a.map_gmax) and abs(s['dx_' + tag]) < 0.4 and abs(s['dy_' + tag]) < 0.4
          and not s.get('clipped', False)]
     off = np.array([s['J0'] @ [s['dx_' + tag], s['dy_' + tag]] for s in A]) * 1000.          # mas (E, N)
     ok = np.all(np.abs(off - np.median(off, axis=0)) < 150., axis=1)
@@ -2457,6 +2565,7 @@ def mean_psf_weights(s, Pt):
     field-center term of the small-scale PSF map (no per-CCD term), at the star's position and with its SED kernel.
     These are the pixel weights of the flux-weighted chi^2."""
     p = ana_render(s['fx'], s['fy'], s['J0'], s['wk'], s['dE'], s['dN'], CTX['ana'], s.get('sk2'))
+    if 'mo' in s: p = p + s['mo']
     if Pt is not None: p = p + render(s['fx'], s['fy'], s['J0'], s['wk'], s['dE'], s['dN'], peff(s, Pt[0]))
     return np.maximum(p, 0.)
 
@@ -2542,13 +2651,21 @@ if __name__ == '__main__':
           'Gaia sources (G < 20) per CCD %.0f; spatial terms %i, grid %i^2, stamps %i^2' %
           (a.expnum, band, len(stars), len(set(s['ccd'] for s in stars)), time.time() - t0, nh[0], nh[1], nh[3], nh[2],
            CTX['ngaia_ccd'], NT, NG, n), flush=True)
+    a.model_var = a.model_var or (INSTR == 'lsst' and band == 'u')          # few electrons per pixel: weights that contain the noise of the pixel itself pull the map low by about 1 electron
     if a.model_var:
         edge_ = ((np.abs(PX) >= R - 1) | (np.abs(PY) >= R - 1)).ravel()
         for s in stars:
             s['w_cp'] = s['w'].copy(); e_ = edge_ & (s['w'] > 0)
             s['vb'] = float(np.median(1. / s['w'][e_])) if e_.sum() > 10 else float(np.median(1. / s['w'][s['w'] > 0]))
-        print('model variance: background variance per star from the stamp edge; source term = model flux / (gain x zeropoint); median gain %.2f e/ADU' %
-              np.median([s['gain'] for s in stars]), flush=True)
+        if INSTR == 'lsst':          # electrons per nanomaggy from the slope of the image variance against the flux, pixels of the brighter stars of each CCD
+            ev_ = {}
+            for s in sorted(stars, key=lambda s: -float(np.max(s['d'])))[:len(stars) // 3]:
+                k_ = s['w_cp'] > 0; ev_.setdefault(s['ccd'], []).append((np.sum(s['d'][k_] ** 2), np.sum((1. / s['w_cp'][k_] - s['vb']) * s['d'][k_])))
+            CTX['evar'] = {c_: float(np.sum([x[0] for x in v_]) / np.sum([x[1] for x in v_])) for c_, v_ in ev_.items() if len(v_) >= 5}
+        else: CTX['evar'] = {s['ccd']: float(s['gain'] * s['eper']) for s in stars}
+        CTX['evar'][None] = float(np.median(list(CTX['evar'].values())))
+        print('model variance: background variance per star from the stamp edge; source term = model flux / electrons per nanomaggy, median %.1f, %.1f to %.1f over the CCDs' %
+              (CTX['evar'][None], min(CTX['evar'].values()), max(CTX['evar'].values())), flush=True)
     if a.ccd_terms == 'static' and not a.ccd_static:
         a.ccd_static = fppaths.static(INSTR, 'ccdstatic', 'ccdbroad-%s.fits' % band)
         if not os.path.exists(a.ccd_static):
@@ -2602,12 +2719,26 @@ if __name__ == '__main__':
     if abs(np.median(tz) - th) > 0.02 * max(th, 0.3):
         print('WARNING: tan z from the header HA disagrees with the header ZD by more than 2%', flush=True)
     srcs = np.array([s['sedsrc'] for s in stars])
-    print('SED sources: both colors %i, one color %i, BP-RP %i, reference %i' % tuple((srcs == k_).sum() for k_ in (3, 2, 1, 0)), flush=True)
+    print('SED sources: both colors %i, one color %i, BP-RP %i, reference %i; with the Gaia spectrum %i of %i Gaia stars' % (*((srcs % 10 == k_).sum() for k_ in (3, 2, 1, 0)), (srcs >= 10).sum(), sum(s.get('sid', 0) > 10 ** 6 for s in stars)), flush=True)
     psfs = {}
     for s in stars:
         s['J0'] = s['J'].copy(); s['fx0'], s['fy0'] = s['fx'], s['fy']; s['fxp'], s['fyp'] = s['fx'], s['fy']      # fxp, fyp: predicted position (WCS + static map)
     # ---- (0) analytic profile, core plus wings, from the brightest fitting Gaia stars
+    fo_ = a.outer
+    if fo_ == 'auto':
+        from legacypipe.forward import fp_outer
+        fo_ = fp_outer.outer_file(INSTR, band) if INSTR == 'lsst' else 'none'; fo_ = fo_ if fo_ != 'none' and os.path.exists(fo_) else 'none'
+    if fo_ != 'none':
+        from legacypipe.forward import fp_outer
+        CTX['outer'] = fp_outer.Outer(fo_); set_outer(stars)
+    wp_ = a.wing_prof
+    if wp_ == 'auto': wp_ = os.path.join(fppaths.root('FORWARD_WORK_DIR'), 'lsstcam', 'outer', 'wingprof', 'wingprof-%d.ecsv' % a.expnum) if INSTR == 'lsst' else 'none'; wp_ = wp_ if os.path.exists(wp_) else 'none'
+    if wp_ != 'none':
+        from astropy.table import Table
+        CTX['wingprof'] = Table.read(wp_); print('wing fraction from the bright stars of', wp_, flush=True)
+        if CTX.get('outer') is not None and 'SPKAMP' in CTX['wingprof'].meta: CTX['outer'].spk = tuple(float(CTX['wingprof'].meta[k_]) for k_ in ('SPKAMP', 'SPKSLOPE')); CTX['outer'].kern = tuple(float(CTX['wingprof'].meta[k_]) for k_ in ('FWHM', 'BETA')); print('spikes of the visit: strength %.3f, slope %+.3f' % CTX['outer'].spk, flush=True); set_outer(stars)
     fit_analytic(fit_gaia, band)
+    set_outer(stars)                                       # again, with the fitted core
     # The center of the analytic profile is the mean offset of the stars from their predicted positions: it is the
     # astrometric zero point of the exposure, not part of the PSF.  Move every star by it and center the profile.
     zp_ = np.array(CTX['ana'][6:8]); CTX['astro_zp'] = zp_ * 1000.
@@ -2664,6 +2795,10 @@ if __name__ == '__main__':
     chunks = [c for c in np.array_split(np.arange(len(stars)), a.nproc) if len(c)]
     PXT = ['psfex%i' % (k_ + 2) for k_ in range(len(a.psfex_file.split(',')))] if a.psfex_file else []
     for px_ in ['psfex'] + PXT:
+        if stars[0]['m_' + px_] is None:                  # no reference PSF: NaN in its columns
+            nan_ = np.full(n * n, np.nan, np.float32)
+            for s in stars: s['chi2_' + px_] = s['chi2free_' + px_] = s['skyfit_' + px_] = s['flux_' + px_] = np.nan; s['mod_' + px_] = s['modfree_' + px_] = nan_
+            continue
         for s in stars:
             c = fit_flux_sky(s.get('d0', s['d']), s['w'], s['m_' + px_])
             m = s['m_' + px_] * c[0] + c[1]
@@ -2791,6 +2926,11 @@ if __name__ == '__main__':
     ana = CTX['ana']
     Pfin_ = next(psfs[k_] for k_ in ('affmap', 'affine', 'chrom') if psfs.get(k_) is not None)
     sums_ = psf_sums(Pfin_[0], ana, CTX['W'] if a.wing_grid else None)
+    if CTX.get('outer') is not None:          # add the fixed outer light (sky: out to 60 arcsec; the box and the stamp: at the field center, sensor types averaged)
+        O_ = CTX['outer']; t_ = [None] if not O_.polar else [next(c for c, v in O_.type.items() if v == ty) for ty in O_.polar]
+        def box_(h_, st_):
+            x_ = np.arange(-h_, h_ + 1e-6, st_); X_, Y_ = np.meshgrid(x_, x_); return float(np.mean([np.sum(outer_window(np.hypot(X_, Y_)) * O_.density(X_, Y_, 0., ana[0], ana[1], X_, Y_, c_)) * st_ ** 2 for c_ in t_])) + CTX.get('oedge', 0.) / PIX ** 2 * float(np.sum(outer_window(np.hypot(X_, Y_)) * (np.maximum(np.hypot(X_, Y_), 2.) / 4.) ** -7.) * st_ ** 2)
+        sums_['norm'] += CTX['oenc']; sums_['b63'] += box_(31.5 * PIX, 0.1); sums_['stamp'] += box_((R + .5) * PIX, 0.1); sums_['sky'] += box_(60., 0.25)
     print('PSF normalization: 1 within %.2f arcsec; integral within it %.5f, over the whole sky %.4f, over 63 x 63 pixels %.4f, over the stamp %.4f' %
           (RNORM, sums_['norm'], sums_['sky'], sums_['b63'], sums_['stamp']), flush=True)
     hdr = dict(GAIADR=(fppaths.gaia_release(), 'Gaia release of the reference stars'), INSTRUME=('LSSTCam' if INSTR == 'lsst' else 'DECam', 'camera'), RUWEMAX=(RUWE_MAX, 'Gaia stars used: RUWE below this'), IPDFMAX=(IPD_MULTI_MAX, '[%] Gaia stars used: ipd_frac_multi_peak at most this'), EXPNUM=(a.expnum, 'exposure number (LSSTCam: visit)'), BAND=(band, 'filter'), LREF=(LREF[band], '[nm] reference wavelength'),
@@ -2813,6 +2953,12 @@ if __name__ == '__main__':
                ENC_SKY=(sums_['sky'], 'integral of the PSF over the whole sky (extrapolated wings)'),
                ENC_B63=(sums_['b63'], 'sum of the PSF over 63 x 63 pixels (the DR11 PSFEx stamp)'),
                ENC_STMP=(sums_['stamp'], 'sum of the PSF over the fitted stamp'),
+               WINGPROF=(CTX.get('wingprof') is not None, 'wing fraction from the bright stars of the visit'),
+               OUTER=(CTX.get('outer') is not None, 'fixed outer light added outside the small-scale map'), OUTERF=(fppaths.relpath(os.path.abspath(CTX['outer'].fn)) if CTX.get('outer') is not None else 'none', 'its file (fp_outer.py)'),
+               OUTFWHM=(float(CTX['outer'].kern[0]) if CTX.get('outer') is not None and CTX['outer'].kern else 0., '[arcsec] core of the visit for the convolution of OUTERF (0: ANA_FWHM)'), OUTBETA=(float(CTX['outer'].kern[1]) if CTX.get('outer') is not None and CTX['outer'].kern else 0., 'its Moffat beta (0: ANA_BETA)'),
+               SPKAMP=(float(CTX['outer'].spk[0]) if CTX.get('outer') is not None else 1., 'strength of the diffraction spikes / that of OUTERF, 9 arcsec from the star'), SPKSLOPE=(float(CTX['outer'].spk[1]) if CTX.get('outer') is not None else 0., 'it goes as (distance / 9 arcsec)^SPKSLOPE'),
+               OUTEDGE=(float(CTX.get('oedge', 0.)), '[1/pixel] edge of the core: added OUTEDGE (r / 4 arcsec)^-7'),
+               OUTQ0=(float(CTX.get('outq0', 0.)), '[deg] position angle of telescope up at the boresight'), OUTRA=(float(next(iter(CTX['geo'].values()))['rb']), '[deg] boresight'), OUTDEC=(float(next(iter(CTX['geo'].values()))['db']), '[deg] boresight'),
                RCORE=(RCORE, '[arcsec] radius of the small-scale PSF map'),
                MAPRULE=(MAPRULE, 'small-scale PSF map and stamps: seeing rule, or fixed / set by hand'),
                QFWHM=(float(QFWHM), '[arcsec] quick FWHM of the mean star image used by the seeing rule (0: not used)'),
@@ -2901,7 +3047,7 @@ if __name__ == '__main__':
         smooth_.append(v_.T.reshape(2, *g_['node_xi'].shape))
     ahdr = dict(GAIADR=(fppaths.gaia_release(), 'Gaia release of the reference stars'), INSTRUME=('LSSTCam' if INSTR == 'lsst' else 'DECam', 'camera'), EXPNUM=(a.expnum, 'exposure number (LSSTCam: visit)'), BAND=(band, 'filter'), MJD=(float(G0_['mjd']), 'mid-exposure'),
                 RA_BORE=(float(G0_['rb']), '[deg] tangent point of (xi, eta): the boresight'), DEC_BORE=(float(G0_['db']), '[deg] tangent point'),
-                HA_BORE=(float(G0_['ha_b']), '[deg] hour angle of the boresight at mid-exposure'), SITELAT=(SITE_LAT, '[deg] latitude of the telescope'),
+                HA_BORE=(float(G0_['ha_b']), '[deg] RA(zenith) - RA_BORE, mid-exposure, ICRS'), ZENDEC=(float(G0_['zlat']), '[deg] ICRS Dec of the zenith'), SITELAT=(SITE_LAT, '[deg] latitude of the telescope'),
                 PRESSURE=(float(G0_['pressure']), '[hPa] header PRESSURE'), OUTTEMP=(float(G0_['outtemp']), '[C] header OUTTEMP'),
                 REFSCALE=(float(G0_['sc']), 'refraction scale (PRESSURE/1013.25) (288.15/(OUTTEMP+273.15))'),
                 LREF=(LREF[band], '[nm] reference wavelength'), REFGR=(REFCOL[0], '[mag] g-r of the reference star'), REFRZ=(REFCOL[1], '[mag] r-z of the reference star'),
@@ -2912,12 +3058,18 @@ if __name__ == '__main__':
                 WCSSCALE=(WSCALE, '[deg] scale of the polynomial variables'),
                 WCSRES=(max(CTX['geo'][c_]['wres'] for c_ in gn_), '[pixel] largest residual of the polynomials from the WCS'),
                 ASTROMAP=(a.astro_map, 'per-exposure map in SMOOTH: gp or mean'), GPKERN=(a.gp_kernel if a.astro_map == 'gp' else 'none', 'kernel of the Gaussian process'),
+                MAPGMAX=(a.map_gmax if a.map_gmax is not None else 19.5, '[mag] faint limit of the map stars, ' + ('Gaia G' if a.map_gmax is not None else 'band of the exposure')),
                 BPRP_ZP=(BPRP_ZP, '[mag] added to the library BP-RP (AB) to match Gaia BP-RP'),
                 PIXSCALE=(PIX, '[arcsec] nominal pixel'), DATE=(datetime.date.today().isoformat(), 'written'), CODE=('fp_psf6.py', 'fitter, legacypipe.forward'))
     ahdr['CCDAST'] = (a.ccd_astro, 'per-CCD offset and linear terms in SMOOTH: off, affine')
+    if INSTR == 'lsst':
+        from legacypipe.forward import fp_wcs
+        sol_ = fp_wcs.find_solution('lsst', a.expnum, a.calib_run); solh_ = fp_wcs.solution_hdus(sol_)
+        ahdr['ASTROMV'] = (3, 'format: PSF fitter, with our exposure solution (EXPSOL)'); ahdr['WCSFROM'] = ('static model', 'HDU WCS is ours, no pipeline WCS')
     fpio.write_astrom(outfile('astrom'), ahdr, gn_, [CTX['geo'][c_] for c_ in gn_], smooth_, WDEG,
                       files=[('static_map', fppaths.relpath(a.static_map) if a.static_map else 'none'), ('star_library', fppaths.relpath(starlib_file(band))),
                              ('psf', fppaths.relpath(os.path.abspath(outfile('psf'))))])
+    if INSTR == 'lsst': fp_wcs.append_solution(outfile('astrom'), solh_)
     print('astrometry file written: %i CCDs, smooth correction rms %.1f mas (E) %.1f mas (N) over the nodes (%.0f s)' %
           (len(gn_), np.concatenate([v_[0].ravel() for v_ in smooth_]).std(), np.concatenate([v_[1].ravel() for v_ in smooth_]).std(), time.time() - tg_), flush=True)
     if ccdmaps:
@@ -3004,7 +3156,7 @@ if __name__ == '__main__':
               ' || ' + '  '.join('%5.2f' % ((np.sum(T[k][q]) - np.sum(T[k2][q])) / max(dout, 1)) for k, k2 in zip(kall, kin)), flush=True)
     print('flux-weighted reduced chi2 (pixels weighted by the mean PSF; does not depend on the stamp size; 1 for a correct model), held-out Gaia stars, median, position fixed (refitted):')
     for mlab, ms in [('mag<17', T['g'] < 17), ('17-18', (T['g'] >= 17) & (T['g'] < 18)), ('mag<18', T['g'] < 18), ('18-19', (T['g'] >= 18) & (T['g'] < 19)), ('19-20', (T['g'] >= 19) & (T['g'] < 20))]:
-        q = hb & ms & np.isfinite(T['chi2w_ours']) & np.isfinite(T['chi2w_psfex'])
+        q = hb & ms & np.isfinite(T['chi2w_ours']) & (np.isfinite(T['chi2w_psfex']) | (stars[0]['m_psfex'] is None))
         if q.sum() < 5: continue
         print('  weighted %-6s N %5i | psfex %5.2f (%5.2f) | ours %5.2f (%5.2f) | effective pixels %.0f' % (mlab, q.sum(), np.median(T['chi2w_psfex'][q]), np.median(T['chi2wfree_psfex'][q]),
               np.median(T['chi2w_ours'][q]), np.median(T['chi2wfree_ours'][q]), np.median(T['neff'][q])), flush=True)

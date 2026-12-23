@@ -122,7 +122,7 @@ STAR_DESC = dict(expnum='DECam exposure number', ccd='CCD name', sid='Gaia sourc
                  chi2infree_psfex='chi^2 within RIN pixels, PSFEx, position refitted',
                  g='magnitude in the exposure band (DR11 flux; Gaia G if not positive)', gmag_gaia='Gaia G',
                  gr='g-r used for the SED (NaN unless from two DECam colors)',
-                 sedsrc='SED from: 3 g-r & r-z, 2 one DECam color, 1 Gaia BP-RP, 0 ref star',
+                 sedsrc='SED from: 3 g-r & r-z, 2 one DECam color, 1 Gaia BP-RP, 0 ref star; +10: with Gaia spectrum',
                  xi='focal-plane offset from boresight, East', eta='focal-plane offset from boresight, North',
                  airmass='airmass of the exposure', eper='zeropoint conversion, counts (ADU) per nanomaggy',
                  dof='unmasked pixels in the stamp minus 2',
@@ -304,7 +304,8 @@ def write_astrom(fn, header, names, geo, smooth, wdeg, files=()):
             'the model star is drawn. (1) Tangent-plane offsets (xi East, eta North) [deg] of the position from (RA_BORE, '
             'DEC_BORE) (gnomonic projection). (2) HDU WCS, per CCD: 0-indexed pixel x = sum_t CX[t] u^I v^J and y likewise '
             'with CY, u = (xi - XI0) / WCSSCALE, v = (eta - ETA0) / WCSSCALE, exponents (I, J) of term t in HDU WCS_TERMS. '
-            'This reproduces the calibrated WCS of the image to WCSRES pixel. (3) The static astrometric map (file in HDU '
+            'This reproduces, to WCSRES pixel, the WCS the fit started from: for DECam that of the image; with WCSFROM = static model '
+            'our own, from the solution of the exposure in HDUs EXPSOL and EXPOLY (forward/fp_wcs.py). (3) The static astrometric map (file in HDU '
             'FILES; pixels; its HDU CCDNAME-BAND, bilinear between bins of BINNING pixels) times STATAMP is added at (x, y). '
             '(4) HDU SMOOTH, the smooth correction of this exposure [mas East, North] (zero point, polynomial and the '
             'turbulence map), interpolated bilinearly between nodes at the position of step 3, node k on pixel k NODESTEP '

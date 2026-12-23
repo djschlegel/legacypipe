@@ -52,14 +52,19 @@ c.wing, wsave = None, c.wing
 for rr in (0., 0.5, 1., 2., 3.):
     add('ANA_R%.1f' % rr, c.ana(np.array(rr * rr)), '', 'D1: analytic profile A(r) at r = %.1f arcsec (no wing table)' % rr)
 c.wing = wsave
-for rr in (3., 5., 10., 20.):
+for rr in (3., 5., 10., 20.) if c.wing is not None else ():
     add('WING_R%.0f' % rr, c.wing_at(np.array(rr * rr))[0], '', 'D2: wing table at r = %.0f arcsec' % rr)
-qt = c.quad_tables(p['xi'], p['eta'])
-for (ae, an) in ((2., 0.), (1.5, 1.5), (0., 4.)):
+qt = c.quad_tables(p['xi'], p['eta']) if c.wingq is not None else None
+for (ae, an) in ((2., 0.), (1.5, 1.5), (0., 4.)) if qt is not None else ():
     add('QUAD_%.1f_%.1f' % (ae, an), c.quad_term(qt, np.array(ae), np.array(an)), '', 'D3: wing quadrupole at (E, N) = (%.1f, %.1f) arcsec' % (ae, an))
 g = c.grid_at(p['xi'], p['eta'], m3, lop).reshape(c.ng, c.ng); m0 = c.ng // 2
 for (i, j) in ((0, 0), (1, 0), (0, 1), (3, -2)):
     add('GRID_%+d_%+d' % (i, j), g[m0 + j, m0 + i], '', 'D4: small-scale map at the node %+d East, %+d North of the center' % (i, j))
+if c.pca is not None:
+    M_ = c.pca_outer(p['xi'], p['eta'], sed[0], dE, dN, c.grid_at(p['xi'], p['eta'], m3, lop))[0]; h_ = M_.shape[0] // 2
+    add('PAF', np.rad2deg(c.field_north(p['xi'], p['eta'])), 'deg', 'D5: position angle at the star of the second axis of the wing maps')
+    for (i, j) in ((10, 0), (0, 10), (12, 12), (-15, 15), (0, -25)):
+        add('WMAP_%+d_%+d' % (i, j), M_[h_ + j, h_ + i], '', 'D5: wing maps convolved with the core, node %+d East, %+d North of the star' % (i, j))
 add('IX', r['ix'], 'pixel', 'E: stamp center pixel x = round(X)'); add('IY', r['iy'], 'pixel', 'E: stamp center pixel y = round(Y)')
 for j in range(-3, 4):
     for i in range(-3, 4):

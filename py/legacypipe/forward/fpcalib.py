@@ -2,12 +2,13 @@
 Per-exposure PSF and astrometry calibrations from the focal-plane forward
 model (legacypipe.forward.fp_psf6 writes them; legacypipe.forward.fprender reads
 and renders them), for use in place of the PsfEx models and on top of the
-calibrated WCS.
+calibrated WCS (DECam) or with the WCS of our own static model (LSSTCam,
+legacypipe.lsstcam.LsstCamImage.get_wcs).
 
 Which calibrations are used is set by one of
 
     $LEGACYPIPE_FORWARD_RUN        camera=run pairs, e.g. "decam=dr11-v1" or
-                                   "decam=dr11-v1,lsstcam=dp2-v1": the run directories
+                                   "decam=dr11-v1,lsstcam=dp2-v4": the run directories
                                    $FORWARD_CALIB_DIR/<camera>/<run> (layout: fppaths.py)
     $LEGACYPIPE_FORWARD_CALIB_DIR  one run directory given outright (test sets;
                                    takes precedence)
@@ -198,7 +199,8 @@ def sed_inputs(color):
         def c(a, b):
             v = color.color(a, b)
             return nan if v is None else float(v)
-        return (c('g', 'r'), c('r', 'z'), c('g', 'z'), nan)
+        b = getattr(color, 'bprp', None)
+        return (c('g', 'r'), c('r', 'z'), c('g', 'z'), nan if b is None else float(b))
     try:
         v = float(color)
     except (TypeError, ValueError):
@@ -206,8 +208,12 @@ def sed_inputs(color):
     return (nan, nan, nan, v if np.isfinite(v) else nan)
 
 def color_key(color):
-    '''Hashable key of a source color, for caches.'''
-    return tuple(None if not np.isfinite(v) else round(v, 3) for v in sed_inputs(color))
+    '''Hashable key of a source color, for caches; a source with its own Gaia BP/RP spectrum has its own key.'''
+    return tuple(None if not np.isfinite(v) else round(v, 3) for v in sed_inputs(color)) + (getattr(color, 'xpid', None),)
+
+def source_sed(cal, color):
+    '''The SED of a source for fprender: library templates nearest in its colors, blended with its Gaia BP/RP spectrum if it has one.'''
+    return cal.sed_xp(cal.sed(*sed_inputs(color)), getattr(color, 'xp', None))
 
 # ---------------------------------------------------------------------------
 # Astrometry
@@ -287,7 +293,7 @@ class FpAstromCorr(object):
         v = self._ccache.get(k)
         if v is None:
             cal = get_fp_calib(self.expnum)
-            v = cal.centroid_scalars(cal.sed(*sed_inputs(color)))
+            v = cal.centroid_scalars(source_sed(cal, color))
             self._ccache[k] = v
         return v
 
@@ -371,7 +377,7 @@ class FpPsfModel(object):
 
     def at_ccd(self, x, y, color=None):
         cal = get_fp_calib(self.expnum)
-        sed = None if color is None else cal.sed(*sed_inputs(color))
+        sed = None if color is None else source_sed(cal, color)
         img = cal.psf_image(self.ccdname, float(x), float(y), half=self.half, sed=sed)
         return img * halo_taper(self.half, cal.pix)
 
@@ -485,7 +491,9 @@ def get_fp_psf(expnum, ccdname, normalizePsf=False, w=2046, h=4094):
         return None
     cal = get_fp_calib(expnum)
     fw = float(cal.h['QFWHM']) if 'QFWHM' in cal.h else float(cal.h['ANA_FWHM'])
-    model = FpPsfModel(expnum, ccdname, fwhm=fw / cal.pix)
+    # with the fixed outer light the stamp reaches the outer edge of the taper (8 arcsec) for any pixel size; else 63 x 63 pixels, as PsfEx
+    half = PSF_HALF if cal.outstat is None else int(np.ceil((HALO_R1 + 0.1) / cal.pix))
+    model = FpPsfModel(expnum, ccdname, half=half, fwhm=fw / cal.pix)
     cls = NormalizedFpPixelizedPsf if normalizePsf else FpPixelizedPsf
     psf = cls(None, psfex=model)
     info('Focal-plane PSF model for expnum %i %s: FWHM %.2f arcsec' % (expnum, ccdname.strip(), fw))

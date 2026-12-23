@@ -8,6 +8,11 @@ Model, per star i on CCD c of exposure e:    t_i = A_e [ f_i + H_e(f_i) ] + b_e,
         axis points to the zenith.  The tangent point is moved to the sky position of the focal-plane origin and refitted.
   P_c   static polynomial per CCD and filter (total degree --deg in u = (x - XC)/XS, v = (y - YC)/YS): pixel to focal-plane
         coordinates [arcsec].  It holds the optical distortion and the mean position, rotation and scale of each CCD.
+        --form joint:  P_c = Q_c(u, v) + F(q) + E(x, y).  Q_c: polynomial of degree --deg (2) per CCD; q = QAFF . (1, u, v): a
+        fixed affine per CCD (the affine part of Q_c at the fourth pass; columns QAFFX, QAFFY of POLY).  F, the same for all CCDs: a polynomial in q / RSCALE, terms of degree above --deg up to --fpdeg (7),
+        plus a radial table (--rknots knots in r = |q - RCEN|, linear interpolation, displacement along the radius, with
+        no odd power of r up to --fpdeg in it and a weak pull to zero, --rridge).  E, the same for all CCDs: a value per bin of --edgebin columns plus a value per bin of
+        rows, for each axis (the bin of pixel x is floor((x + 0.5) / EDGEBIN)), with no polynomial of degree --deg.
   A_e, b_e   2x2 matrix and offset per exposure (pointing, rotation, scale, shear, linear part of refraction).
   H_e   polynomial per exposure in the focal-plane position, terms of degree 2 to --expdeg (default 4), in arcsec: the
         distortion changes from exposure to exposure with the state of the optics (LSSTCam: 30 to 40 mas, mostly degree 2;
@@ -36,7 +41,7 @@ carried to the focal plane by the affine map of that CCD (DECam: pixel (-358, 20
 of the cubic distortion term in five filters; --origin CCD,x,y).  The tangent point of an exposure is the sky position
 of that origin (RA_CEN, DEC_CEN in the output).
 Solved by alternating linear least squares (exposures, then CCDs, then color terms) with 5-sigma clipping.
-usage: python -m legacypipe.forward.fp_distort STARDIR OUT.fits [--deg 7] [--iters 8] [--half 0|1] [--gmax 19] [--bin 64] [--threads 1] [--night 1] [--mjd LO,HI]
+usage: python -m legacypipe.forward.fp_distort STARDIR OUT.fits [--deg 7] [--iters 8] [--half 0|1] [--gmax 19] [--bin 64] [--threads 1] [--night 1] [--mjd LO,HI] [--exclude TABLE] [--form joint]
 STARDIR holds e, c, x, y, az, alt, col, g (.npy, one value per star), exposures.ecsv and meta.json (fp_distort_decam.py,
 fp_distort_lsst.py)."""
 import sys, os, json, time, argparse, numpy as np
@@ -74,17 +79,24 @@ def gaia_release():
     from legacypipe.forward import fppaths
     return fppaths.gaia_release()
 
-def gaia_astrom_ok(pmra, pmdec, parallax, params=None, unreliable=None):
+def gaia_astrom_ok(pmra, pmdec, parallax, params=None, unreliable=None, excess_noise=None, pgalaxy=None):
     """Gaia stars usable as astrometric references: a proper motion and a parallax (a missing value is 0 or NaN in the
-    catalog files) and, where the catalog has the columns (DR4), a single-star solution with five or six parameters
+    catalog files) and, where the catalog has the columns, (DR4) a single-star solution with five or six parameters
     (astrometric_params 31 or 95: the solutions with an acceleration or an orbit do not move on a straight line) that is
-    not flagged unreliable_astrometry."""
+    not flagged unreliable_astrometry, and (to keep galaxies out) astrometric_excess_noise < GAIA_AEN_MAX [mas] and
+    classprob_dsc_combmod_galaxy < GAIA_PGAL_MAX.  Tested with DESI DR1 spectra matched to DR4 (studies/gaia_refstar_eval.py):
+    without the last two cuts 83% of the extended galaxies with 18 < G < 19 pass, with them 1.5%, at the cost of 0.6% of the
+    stars.  Quasars are not removed.  A missing excess noise or class probability (0 or NaN) passes."""
     ok = np.isfinite(pmra) & np.isfinite(pmdec) & np.isfinite(parallax) & ((pmra != 0) | (pmdec != 0))
     if params is not None: ok &= (params == 31) | (params == 95)
     if unreliable is not None: ok &= np.char.strip(np.asarray(unreliable).astype(str)) != 'True'
+    with np.errstate(invalid='ignore'):
+        if excess_noise is not None: ok &= ~(np.asarray(excess_noise) >= GAIA_AEN_MAX)
+        if pgalaxy is not None: ok &= ~(np.asarray(pgalaxy) >= GAIA_PGAL_MAX)
     return ok
 
-GAIA_EXTRA = ('ASTROMETRIC_PARAMS', 'UNRELIABLE_ASTROMETRY')        # DR4 only
+GAIA_AEN_MAX = 1.0; GAIA_PGAL_MAX = 0.5
+GAIA_EXTRA = ('ASTROMETRIC_PARAMS', 'UNRELIABLE_ASTROMETRY', 'ASTROMETRIC_EXCESS_NOISE', 'CLASSPROB_DSC_COMBMOD_GALAXY')        # used where the catalog has them (the first two: DR4 only)
 def gaia_read_pix(p, cols, gmax, color=False):
     """Reference stars of one HEALPix pixel (nside 32, nested) of the Gaia catalog, $FORWARD_GAIA_DIR/healpix/healpix-<NNNNN>.fits,
     with G < gmax that pass gaia_astrom_ok; with color=True only stars that have a BP-RP.  Returns the columns `cols`
@@ -105,7 +117,8 @@ def gaia_read_pix(p, cols, gmax, color=False):
         g = F.read(columns=['PHOT_G_MEAN_MAG'])['PHOT_G_MEAN_MAG']; rows = np.flatnonzero((g < gmax) & (g > 0))
         G = F.read(columns=need, rows=rows) if len(rows) else F.read(columns=need, rows=[0])[:0]
     ok = (G['PHOT_G_MEAN_MAG'] < gmax) & (G['PHOT_G_MEAN_MAG'] > 0) & gaia_astrom_ok(G['PMRA'], G['PMDEC'], G['PARALLAX'], G['ASTROMETRIC_PARAMS'] if 'ASTROMETRIC_PARAMS' in x else None,
-                                                                                   G['UNRELIABLE_ASTROMETRY'] if 'UNRELIABLE_ASTROMETRY' in x else None)
+                                                                                   G['UNRELIABLE_ASTROMETRY'] if 'UNRELIABLE_ASTROMETRY' in x else None,
+                                                                                       G['ASTROMETRIC_EXCESS_NOISE'] if 'ASTROMETRIC_EXCESS_NOISE' in x else None, G['CLASSPROB_DSC_COMBMOD_GALAXY'] if 'CLASSPROB_DSC_COMBMOD_GALAXY' in x else None)
     if color: ok &= np.isfinite(G['BP_RP']) & (G['BP_RP'] != 0)
     return G[ok][list(cols)]
 
@@ -147,6 +160,11 @@ def main():
     ap.add_argument('--gmax', type=float, default=19.); ap.add_argument('--bin', type=int, default=64); ap.add_argument('--maxexp', type=int, default=0); ap.add_argument('--threads', type=int, default=1)
     ap.add_argument('--mjd', default=''); ap.add_argument('--origin', default=''); ap.add_argument('--steps', default=''); ap.add_argument('--expdeg', type=int, default=4); ap.add_argument('--night', type=int, default=1); ap.add_argument('--nightmin', type=int, default=200)
     ap.add_argument('--weather', type=int, default=1); ap.add_argument('--stretch', type=int, default=1); ap.add_argument('--crange', default='-1.0,2.4'); ap.add_argument('--cstep', type=float, default=0.2); ap.add_argument('--ktan3', type=int, default=1)
+    ap.add_argument('--exclude', default=''); ap.add_argument('--form', default='ccd'); ap.add_argument('--fpdeg', type=int, default=7); ap.add_argument('--rridge', type=float, default=1e-4); ap.add_argument('--rknots', type=int, default=64); ap.add_argument('--rcen', default=''); ap.add_argument('--edgebin', type=int, default=16)
+    ap.add_argument('--mask', default='', help='table of CCD regions (ccdname, x0, x1, y0, y1 in 0-indexed pixels, inclusive; optional band, name, mjd_min): stars there are dropped, or with mjd_min > 0 kept without weight from that date on')
+    ap.add_argument('--ivlclip', type=int, default=0, help='1: the affine per CCD and interval is fitted to the stars within 5 sigma of the median residual of that CCD and interval (finds steps larger than the clip)')
+    ap.add_argument('--edgemin', type=float, default=0., help='joint form: an edge-profile bin with fewer stars than this fraction of the median bin takes the value of the nearest bin with enough stars (0: off)')
+    ap.add_argument('--localclip', type=int, default=0, help='1: the 5-sigma clip of the static fit is taken about the median residual of the 64-pixel bin of the star')
     a = ap.parse_args(); t0 = time.time(); D = a.stardir
     from astropy.table import Table
     from astropy.io import fits
@@ -154,7 +172,20 @@ def main():
     e = np.asarray(L('e')); g = np.asarray(L('g')); keep = (g < a.gmax) & np.isfinite(np.asarray(L('col')))
     if a.half >= 0: keep &= (e % 2 == a.half)
     if a.maxexp: keep &= (e < a.maxexp)
+    if a.exclude:                                                         # exposures left out: a table with the exposure key and, optionally, a logical column 'dense' (LSSTCam: dp2_density.py)
+        X_ = Table.read(a.exclude); ids_ = np.asarray(X_[M['expkey']])[np.asarray(X_['dense'], bool)] if 'dense' in X_.colnames else np.asarray(X_[M['expkey']]); ex_ = np.isin(np.asarray(E[M['expkey']]), ids_); keep &= ~ex_[e]
+        print('excluded: %d of %d exposures (%s)' % (ex_.sum(), len(E), os.path.basename(a.exclude)), flush=True)
     if a.mjd: lo_, hi_ = [float(v_) for v_ in a.mjd.split(',')]; mj_ = np.asarray(E['mjd'], dtype=float); keep &= ((mj_ >= lo_) & (mj_ < hi_))[e]      # exposures of one epoch
+    tmask = []                                                            # regions masked from a date on: (name, CCD, x0, x1, y0, y1, mjd_min)
+    if a.mask:
+        Mk = Table.read(a.mask); c_ = np.asarray(L('c')); x_ = np.asarray(L('x')); y_ = np.asarray(L('y')); nd_ = 0
+        for r_ in Mk:
+            if 'band' in Mk.colnames and str(r_['band']).strip() not in ('', '*', M['band']): continue
+            if str(r_['ccdname']).strip() not in M['ccdnames']: continue
+            ci_ = M['ccdnames'].index(str(r_['ccdname']).strip()); mj_ = float(r_['mjd_min']) if 'mjd_min' in Mk.colnames else 0.
+            if mj_ > 0: tmask.append((str(r_['name']).strip() if 'name' in Mk.colnames else 'region', ci_, float(r_['x0']), float(r_['x1']), float(r_['y0']), float(r_['y1']), mj_))
+            else: m_ = (c_ == ci_) & (x_ >= r_['x0']) & (x_ <= r_['x1']) & (y_ >= r_['y0']) & (y_ <= r_['y1']); nd_ += int((m_ & keep).sum()); keep &= ~m_
+        print('mask %s: %d stars dropped; %d regions without weight from a date on' % (os.path.basename(a.mask), nd_, len(tmask)), flush=True); del c_, x_, y_
     c = np.asarray(L('c'))[keep]; o = np.argsort(c, kind='stable'); idx = np.flatnonzero(keep)[o]; del keep, o
     e = e[idx]; c = np.asarray(L('c'))[idx].astype(np.int64); g = g[idx]; x = np.asarray(L('x'))[idx].astype(float); y = np.asarray(L('y'))[idx].astype(float)
     az = np.asarray(L('az'))[idx]; alt = np.asarray(L('alt'))[idx]; col = np.asarray(L('col'))[idx].astype(float); col -= np.median(col)
@@ -188,6 +219,10 @@ def main():
     print('start from exposure %s (%d stars, %d CCDs)' % (E[M['expkey']][er], cnt[er].sum(), have.sum()), flush=True)
     cr0, cr1 = [float(v_) for v_ in a.crange.split(',')]; kn0 = int(np.floor(cr0 / a.cstep + 1e-9)); knots = a.cstep * np.arange(kn0, int(np.ceil(cr1 / a.cstep - 1e-9)) + 1); nk = len(knots); k0 = -kn0      # knot k0: c = 0
     okr = (col >= knots[0]) & (col <= knots[-1]); cj = np.clip(np.floor((col - knots[0]) / a.cstep).astype(np.int64), 0, nk - 2); cf = np.clip((col - knots[cj]) / a.cstep, 0., 1.)
+    tm_sel = []                                                           # stars of the regions masked from a date on: kept, never fitted
+    for nm_, ci_, x0_, x1_, y0_, y1_, mj_ in tmask:
+        sl_ = slice(cs[ci_], cs[ci_ + 1]); ii_ = np.flatnonzero((x[sl_] >= x0_) & (x[sl_] <= x1_) & (y[sl_] >= y0_) & (y[sl_] <= y1_) & (np.asarray(E['mjd'], dtype=float)[e[sl_]] >= mj_)) + cs[ci_]; okr[ii_] = False; tm_sel.append(ii_)
+    if tmask: print('masked from a date on: %d stars in %d regions' % (sum(len(v_) for v_ in tm_sel), len(tmask)), flush=True)
     CT = np.zeros((3, nk)); gam = 0.; STR = np.eye(2); cstride = max(1, n // 20000000); csub = (np.arange(n) % cstride).astype(np.int8)        # tables D, L1, L3 at the knots; KTAN3; camera stretch
     w = okr.astype(float); px = np.zeros(n); py = np.zeros(n); ctx = np.zeros(n); cty = np.zeros(n); kc = np.zeros(3); okc = have[c]
     nights, ni = np.unique(np.floor(np.asarray(E['mjd'], dtype=float) - 0.7).astype(int), return_inverse=True); nn = len(nights); kn = ni[e] * nc + c
@@ -200,6 +235,13 @@ def main():
     gcell = np.clip(((gv * M['ys'] + M['yc']) // 1024).astype(int), 0, int(np.ceil(M['ny'] / 1024)) - 1) * int(np.ceil(M['nx'] / 1024)) + np.clip(((gu * M['xs'] + M['xc']) // 1024).astype(int), 0, int(np.ceil(M['nx'] / 1024)) - 1)
     ORIGIN = dict(decam=('N4', -358., 2022.), lsstcam=('R22_S11', 2036., 2000.))        # one focal-plane origin per camera, for every filter: a pixel position on one CCD
     oname, opx, opy = a.origin.split(',') if a.origin else ORIGIN[M['camera']]; opx, opy = float(opx), float(opy); oref = M['ccdnames'].index(oname); tmg = [(i_, j_) for i_ in range(8) for j_ in range(8 - i_) if i_ + j_ >= 2]
+    JOINT = a.form == 'joint'; RCEN = dict(decam=(60., 18.), lsstcam=(0., 0.)); RMAXF = dict(decam=4080., lsstcam=7800.)[M['camera']]; RTAB = dict(decam=3960., lsstcam=6980.)[M['camera']]     # joint form: center of the radial table [arcsec from the origin], scale of the polynomial, last knot of the table
+    rcen = np.array([float(v_) for v_ in a.rcen.split(',')]) if a.rcen else np.array(RCEN[M['camera']]); k00, k10, k01 = terms(deg).index((0, 0)), terms(deg).index((1, 0)), terms(deg).index((0, 1))
+    ftm = [(i_, j_) for i_ in range(a.fpdeg + 1) for j_ in range(a.fpdeg + 1 - i_) if i_ + j_ > deg]; nf = len(ftm); nrk = a.rknots; rk = np.linspace(0., RTAB, max(nrk, 2))
+    rpw = [p_ for p_ in (1, 3, 5, 7, 9) if p_ <= max(a.fpdeg, deg)]; RNb = np.linalg.qr(np.stack([(rk / RTAB) ** p_ for p_ in rpw], 1), mode='complete')[0][:, len(rpw):] if nrk else np.zeros((0, 0))
+    nr = RNb.shape[1]; mg = 2 * nf + nr; gsol = np.zeros(mg); eb = a.edgebin; ncb = int(np.ceil(M['nx'] / max(eb, 1))); nrb = int(np.ceil(M['ny'] / max(eb, 1))); ECOL = np.zeros((ncb, 2)); EROW = np.zeros((nrb, 2)); ECN = np.zeros(ncb); ERN = np.zeros(nrb)
+    if JOINT: kcol = np.clip(np.floor((x + 0.5) / max(eb, 1)).astype(np.int32), 0, ncb - 1); krow = np.clip(np.floor((y + 0.5) / max(eb, 1)).astype(np.int32), 0, nrb - 1); fq = np.zeros((2, n)); exy = np.zeros((2, n))
+    JS = dict(PQ=None)                                                    # joint form: the fixed affine per CCD that gives the argument q of the common terms
     def radial_center(cellcount):
         # focal position of the origin pixel under the affine map of its CCD, from the joint fit of an affine per CCD and one
         # polynomial of degree 7 in focal position to P_c on a grid (the decomposition of the final file, fp_distort_tpv.py)
@@ -227,6 +269,14 @@ def main():
     def skyres(A, b):
         fx, fy = px + ctx + dnx + hx, py + cty + dny + hy
         return xi - (A[e, 0, 0] * fx + A[e, 0, 1] * fy + b[e, 0]), eta - (A[e, 1, 0] * fx + A[e, 1, 1] * fy + b[e, 1])
+    nbxL = int(np.ceil(M['nx'] / 64)); nbyL = int(np.ceil(M['ny'] / 64)); kbl = (np.clip((y // 64).astype(np.int32), 0, nbyL - 1) * nbxL + np.clip((x // 64).astype(np.int32), 0, nbxL - 1)) if a.localclip else None
+    def locmed(r_, bins_, m_):                                            # at every star: median of r_ over the stars m_ of its 64-pixel bin (0 where fewer than 30)
+        id_ = np.flatnonzero(m_); med_ = np.zeros(nbxL * nbyL)
+        if len(id_):
+            o_ = np.argsort(bins_[id_], kind='stable'); bs_ = bins_[id_][o_]; rs_ = r_[id_][o_]; b0_ = np.searchsorted(bs_, np.arange(nbxL * nbyL)); b1_ = np.searchsorted(bs_, np.arange(nbxL * nbyL), side='right')
+            for k_ in np.flatnonzero(b1_ - b0_ >= 30): med_[k_] = np.median(rs_[b0_[k_]:b1_[k_]])
+        return med_[bins_]
+    if a.ivlclip and nint: OI = np.argsort(ki, kind='stable'); IB0 = np.searchsorted(ki[OI], np.arange(nint * nc)); IB1 = np.searchsorted(ki[OI], np.arange(nint * nc), side='right')
     nmin = max(100., 0.2 * np.median(nst[nst > 0])); evalP(); A, b, oke = solve_exp(w * okc)
     for it in range(a.iters):
         Ai = np.linalg.inv(A); dx, dy = xi - b[e, 0], eta - b[e, 1]
@@ -240,22 +290,89 @@ def main():
             B = basis(u[sl], v[sl], deg); T = np.stack([qx[sl] - ctx[sl] - dnx[sl] - hx[sl], qy[sl] - cty[sl] - dny[sl] - hy[sl]], 1); gd = m & (w[sl] > 0) if have[ci] else m
             for rep in range(2 if it == 0 else 1):
                 Bg = B[gd]; cf = np.linalg.solve(Bg.T @ Bg, Bg.T @ T[gd]); F = B @ cf; r = T - F
-                sx, sy = mad(r[gd, 0]), mad(r[gd, 1]); gd = m & (np.abs(r[:, 0]) < 5 * sx) & (np.abs(r[:, 1]) < 5 * sy)
+                rl = r - np.stack([locmed(r[:, 0], kbl[sl], m), locmed(r[:, 1], kbl[sl], m)], 1) if a.localclip else r
+                sx, sy = mad(rl[gd, 0]), mad(rl[gd, 1]); gd = m & (np.abs(rl[:, 0]) < 5 * sx) & (np.abs(rl[:, 1]) < 5 * sy)
             P[ci] = cf.T; have[ci] = True; w[sl] = gd; px[sl] = F[:, 0]; py[sl] = F[:, 1]
-        with ThreadPool(a.threads) as tp: tp.map(ccd_fit, range(nc))
+        def joint_fit():                                                  # joint form: polynomial per CCD + the terms common to all CCDs in one solve, then the edge profiles
+            CH = 200000
+            if JS['PQ'] is None and (it >= 3 or it == a.iters - 1): JS['PQ'] = np.stack([P[:, :, k00], P[:, :, k10], P[:, :, k01]], 2).copy()      # fixed from here on: the common terms are then linear in their coefficients
+            Pa = JS['PQ'] if JS['PQ'] is not None else np.stack([P[:, :, k00], P[:, :, k10], P[:, :, k01]], 2).copy()
+            def jbasis(ci, s0, s1):                                       # common columns for stars s0:s1 of a CCD; argument q: the fixed affine of the CCD (before it is fixed: of the last pass)
+                uu, vv = u[s0:s1], v[s0:s1]; q0 = Pa[ci, 0, 0] + Pa[ci, 0, 1] * uu + Pa[ci, 0, 2] * vv; q1 = Pa[ci, 1, 0] + Pa[ci, 1, 1] * uu + Pa[ci, 1, 2] * vv
+                a_, b_ = q0 / RMAXF, q1 / RMAXF; Gp = np.stack([a_ ** i_ * b_ ** j_ for i_, j_ in ftm], 1) if nf else np.zeros((s1 - s0, 0))
+                if not nr: return Gp, np.zeros((s1 - s0, 0)), np.zeros((s1 - s0, 0))
+                d0, d1 = q0 - rcen[0], q1 - rcen[1]; r_ = np.hypot(d0, d1); t_ = np.clip(r_ / RTAB, 0., 1.) * (nrk - 1); kk = np.minimum(t_.astype(np.int64), nrk - 2); fr_ = t_ - kk
+                Hh = np.zeros((s1 - s0, nrk)); ar_ = np.arange(s1 - s0); Hh[ar_, kk] = 1. - fr_; Hh[ar_, kk + 1] = fr_; Hn = Hh @ RNb; ri = 1. / np.maximum(r_, 1e-6)
+                return Gp, Hn * (d0 * ri)[:, None], Hn * (d1 * ri)[:, None]
+            def jacc(ci):
+                if not have[ci] or (ue[cs[ci]:cs[ci + 1]] & (w[cs[ci]:cs[ci + 1]] > 0)).sum() < 20 * nt: return None
+                Ncc = np.zeros((nt, nt)); rc = np.zeros((nt, 2)); Ncg = np.zeros((2, nt, mg)); Ngg = np.zeros((mg, mg)); rg = np.zeros(mg)
+                for s0 in range(cs[ci], cs[ci + 1], CH):
+                    s1 = min(s0 + CH, cs[ci + 1]); mm_ = ue[s0:s1] & (w[s0:s1] > 0)
+                    if not mm_.any(): continue
+                    B = basis(u[s0:s1], v[s0:s1], deg)[mm_]; Gp, Hx, Hy = [g_[mm_] for g_ in jbasis(ci, s0, s1)]
+                    T0 = (qx[s0:s1] - ctx[s0:s1] - dnx[s0:s1] - hx[s0:s1] - exy[0, s0:s1])[mm_]; T1 = (qy[s0:s1] - cty[s0:s1] - dny[s0:s1] - hy[s0:s1] - exy[1, s0:s1])[mm_]
+                    Ncc += B.T @ B; rc[:, 0] += B.T @ T0; rc[:, 1] += B.T @ T1; BG = B.T @ Gp; Ncg[0, :, :nf] += BG; Ncg[1, :, nf:2 * nf] += BG; Ncg[0, :, 2 * nf:] += B.T @ Hx; Ncg[1, :, 2 * nf:] += B.T @ Hy
+                    GG = Gp.T @ Gp; Ngg[:nf, :nf] += GG; Ngg[nf:2 * nf, nf:2 * nf] += GG; GX = Gp.T @ Hx; GY = Gp.T @ Hy; Ngg[:nf, 2 * nf:] += GX; Ngg[2 * nf:, :nf] += GX.T; Ngg[nf:2 * nf, 2 * nf:] += GY; Ngg[2 * nf:, nf:2 * nf] += GY.T
+                    Ngg[2 * nf:, 2 * nf:] += Hx.T @ Hx + Hy.T @ Hy; rg[:nf] += Gp.T @ T0; rg[nf:2 * nf] += Gp.T @ T1; rg[2 * nf:] += Hx.T @ T0 + Hy.T @ T1
+                return Ncc, rc, Ncg, Ngg, rg
+            with ThreadPool(a.threads) as tp: acc = tp.map(jacc, range(nc))
+            S_ = np.zeros((mg, mg)); rs_ = np.zeros(mg); X_ = {}
+            for ci, r_ in enumerate(acc):                                 # the per-CCD coefficients are eliminated
+                if r_ is None: have[ci] = False; continue
+                Ncc, rc, Ncg, Ngg, rg = r_; X = np.linalg.solve(Ncc, np.concatenate([Ncg[0], Ncg[1], rc], 1)); X_[ci] = X
+                S_ += Ngg - Ncg[0].T @ X[:, :mg] - Ncg[1].T @ X[:, mg:2 * mg]; rs_ += rg - Ncg[0].T @ X[:, 2 * mg] - Ncg[1].T @ X[:, 2 * mg + 1]
+            if nr: S_[2 * nf:, 2 * nf:] += a.rridge * np.median(np.diag(S_)[2 * nf:]) * np.eye(nr)        # the table takes only what the polynomials cannot: a weak pull to zero fixes the nearly free smooth part
+            g_ = np.zeros(mg); d_ = np.diag(S_).copy(); us_ = d_ > 1e-14 * max(d_.max(), 1e-300) if mg else np.zeros(0, bool)
+            if us_.any(): sc_ = np.sqrt(d_[us_]); g_[us_] = np.linalg.lstsq(S_[np.ix_(us_, us_)] / sc_[:, None] / sc_[None, :], rs_[us_] / sc_, rcond=1e-10)[0] / sc_
+            gsol[:] = g_
+            for ci, X in X_.items(): P[ci, 0] = X[:, 2 * mg] - X[:, :mg] @ g_; P[ci, 1] = X[:, 2 * mg + 1] - X[:, mg:2 * mg] @ g_
+            def jeval(ci):
+                if ci not in X_: return
+                for s0 in range(cs[ci], cs[ci + 1], CH):
+                    s1 = min(s0 + CH, cs[ci + 1]); B = basis(u[s0:s1], v[s0:s1], deg); Gp, Hx, Hy = jbasis(ci, s0, s1)
+                    fq[0, s0:s1] = B @ P[ci, 0] + Gp @ g_[:nf] + Hx @ g_[2 * nf:]; fq[1, s0:s1] = B @ P[ci, 1] + Gp @ g_[nf:2 * nf] + Hy @ g_[2 * nf:]
+            with ThreadPool(a.threads) as tp: tp.map(jeval, range(nc))
+            inx = np.zeros(nc, bool); inx[list(X_)] = True; gd_ = ue & (w > 0) & inx[c]; rx_ = qx - ctx - dnx - hx - fq[0]; ry_ = qy - cty - dny - hy - fq[1]; dE = 0.
+            if eb:                                                        # edge profiles: mean residual per bin of columns and per bin of rows, alternating; no polynomial of the per-CCD degree
+                kc_, kr_ = kcol[gd_], krow[gd_]; ncol = np.bincount(kc_, minlength=ncb).astype(float); nrow = np.bincount(kr_, minlength=nrb).astype(float); Ec = np.zeros((ncb, 2)); Er = np.zeros((nrb, 2))
+                for k_, r1 in enumerate((rx_[gd_], ry_[gd_])):
+                    for rep_ in range(3):
+                        Ec[:, k_] = np.bincount(kc_, weights=r1 - Er[kr_, k_], minlength=ncb) / np.maximum(ncol, 1.); Er[:, k_] = np.bincount(kr_, weights=r1 - Ec[kc_, k_], minlength=nrb) / np.maximum(nrow, 1.)
+                if a.edgemin > 0:                                         # bins with (almost) no stars: the value of the nearest bin that has them
+                    for Ev, nv in ((Ec, ncol), (Er, nrow)):
+                        okb = nv >= a.edgemin * np.median(nv)
+                        if okb.any() and not okb.all(): ib = np.flatnonzero(okb); jb = np.flatnonzero(~okb); Ev[jb] = Ev[ib[np.abs(jb[:, None] - ib[None, :]).argmin(1)]]; nv[jb] = 0.
+                ECN[:] = ncol; ERN[:] = nrow
+                for Ev, nv, sz, cen_, scl in ((Ec, ncol, ncb, M['xc'], M['xs']), (Er, nrow, nrb, M['yc'], M['ys'])):
+                    tt = ((np.arange(sz) + 0.5) * eb - 0.5 - cen_) / scl; Bp = np.stack([tt ** p_ for p_ in range(deg + 1)], 1); sw_ = np.sqrt(nv)[:, None]; Ev -= Bp @ np.linalg.lstsq(Bp * sw_, Ev * sw_, rcond=None)[0]
+                dE = 1e3 * np.sqrt(np.mean((Ec - ECOL) ** 2)); ECOL[:] = Ec; EROW[:] = Er; exy[0] = Ec[kcol, 0] + Er[krow, 0]; exy[1] = Ec[kcol, 1] + Er[krow, 1]
+            dtot = 1e3 * np.sqrt(np.mean((fq[0] + exy[0] - px)[gd_] ** 2 + (fq[1] + exy[1] - py)[gd_] ** 2)); px[:] = fq[0] + exy[0]; py[:] = fq[1] + exy[1]; rx_ -= exy[0]; ry_ -= exy[1]
+            for ci in X_:
+                sl = slice(cs[ci], cs[ci + 1]); m = ue[sl]; gd = m & (w[sl] > 0); r0_ = rx_[sl] - locmed(rx_[sl], kbl[sl], m) if a.localclip else rx_[sl]; r1_ = ry_[sl] - locmed(ry_[sl], kbl[sl], m) if a.localclip else ry_[sl]
+                sx, sy = mad(r0_[gd]), mad(r1_[gd]); w[sl] = m & (np.abs(r0_) < 5 * sx) & (np.abs(r1_) < 5 * sy)
+            Rt = 1e3 * (RNb @ g_[2 * nf:]) if nr else np.zeros(1)
+            print('    joint static fit: %d CCDs, %d common terms (%d not constrained); radial table rms %.2f mas (%.2f to %.2f); edge profiles rms %.2f / %.2f mas along columns, %.2f / %.2f along rows, changed by %.3f mas; static position of the stars changed by %.3f mas rms%s'
+                  % (len(X_), mg, mg - int(us_.sum()), Rt.std(), Rt.min(), Rt.max(), *(1e3 * ECOL.std(0)), *(1e3 * EROW.std(0)), dE, dtot, '' if JS['PQ'] is None else '; argument fixed'), flush=True)
+        if not JOINT or it == 0:
+            with ThreadPool(a.threads) as tp: tp.map(ccd_fit, range(nc))
+        if JOINT: joint_fit()
         okc = have[c]
         # gauge
         k10 = terms(deg).index((1, 0)); k01 = terms(deg).index((0, 1)); k00 = terms(deg).index((0, 0))
         J = np.mean([[[P[ci, 0, k10] / M['xs'], P[ci, 0, k01] / M['ys']], [P[ci, 1, k10] / M['xs'], P[ci, 1, k01] / M['ys']]] for ci in np.flatnonzero(have)], 0)
         sc = np.sqrt(abs(np.linalg.det(J)))
-        if a.stretch and it >= 1:                                         # stretch common to the exposures: into the static model
+        last = JOINT and it == a.iters - 1                                # joint form: the last pass keeps the gauge, so that the common terms just fitted stay exact
+        if a.stretch and it >= 1 and not last:                            # stretch common to the exposures: into the static model
             Nb = np.median(sqrtm_sym(np.einsum('eji,ejk->eik', A[use], A[use])), 0); Nb = 0.5 * (Nb + Nb.T); STR = Nb @ STR / np.sqrt(np.linalg.det(Nb)); STR = 0.5 * (STR + STR.T); STR /= np.sqrt(np.linalg.det(STR))
-        G = sc * STR @ np.linalg.inv(J); P = np.einsum('ab,cbt->cat', G, P)
+        G = np.eye(2) if last else sc * STR @ np.linalg.inv(J); P = np.einsum('ab,cbt->cat', G, P)
         if it == 0: o0 = P[have][:, :, k00].mean(0)
-        elif it in (1, 2): o0, krad, RSc = radial_center(np.bincount(kcell[w > 0], minlength=NC)); dcen = dcen + o0      # origin fixed after two passes; the tangent points follow at it = 3
+        elif it in (1, 2): o0 = (np.array([(opx - M['xc']) / M['xs'], (opy - M['yc']) / M['ys'], 1.]) @ np.stack([P[oref, :, k10], P[oref, :, k01], P[oref, :, k00]]) if JOINT else radial_center(np.bincount(kcell[w > 0], minlength=NC))[0]); dcen = dcen + o0      # origin fixed after two passes; the tangent points follow at it = 3
         else: o0 = np.zeros(2)
         P[:, :, k00] -= o0
         A = A @ np.linalg.inv(G); b = b + A @ o0; px, py = G[0, 0] * px + G[0, 1] * py - o0[0], G[1, 0] * px + G[1, 1] * py - o0[1]
+        if JOINT and not last: exy = G @ exy; ECOL[:] = ECOL @ G.T; EROW[:] = EROW @ G.T          # the common terms are refitted at the next pass; the edge profiles, subtracted there, follow the gauge
+        if JOINT and JS['PQ'] is not None and not last: JS['PQ'] = np.einsum('ab,cbk->cak', G, JS['PQ']); JS['PQ'][:, :, 0] -= o0
         # color terms from the focal-plane residuals
         Ai = np.linalg.inv(A); dx, dy = xi - b[e, 0], eta - b[e, 1]; qx = Ai[e, 0, 0] * dx + Ai[e, 0, 1] * dy; qy = Ai[e, 1, 0] * dx + Ai[e, 1, 1] * dy
         gd = (w > 0) & okc & use[e]; rho2 = (px * px + py * py) / 3600. ** 2
@@ -285,10 +402,20 @@ def main():
         if a.night:                                                       # offset of each CCD in each night
             eax = np.zeros(n); eay = np.zeros(n)
             if nint:                                                      # affine per CCD in each interval between steps
-                kg = ki[gd]; ug = u[gd]; vg = v[gd]; Sb = lambda wt=None: np.bincount(kg, weights=wt, minlength=nint * nc).reshape(nint, nc)
+                gi_ = gd
+                if a.ivlclip:                                             # stars within 5 sigma of the median residual of their CCD and interval, whatever the static clip did
+                    base_ = okc & use[e] & okr; mi_ = np.zeros((2, nint * nc)); bs_ = base_[OI]; gi_ = base_.copy()
+                    for k_, f_ in enumerate((qx - px - ctx - hx, qy - py - cty - hy)):
+                        fs_ = f_[OI]
+                        for q_ in np.flatnonzero(IB1 - IB0 >= 200):
+                            v_ = fs_[IB0[q_]:IB1[q_]][bs_[IB0[q_]:IB1[q_]]]
+                            if len(v_) >= 200: mi_[k_, q_] = np.median(v_)
+                        d_ = f_ - mi_[k_][ki]; gi_ &= np.abs(d_) < 5 * mad(d_[base_][::37]); del fs_, d_
+                    del bs_, base_
+                kg = ki[gi_]; ug = u[gi_]; vg = v[gi_]; Sb = lambda wt=None: np.bincount(kg, weights=wt, minlength=nint * nc).reshape(nint, nc)
                 NM = np.empty((nint, nc, 3, 3)); EN = Sb(); NM[:, :, 0, 0] = Sb(ug * ug); NM[:, :, 0, 1] = NM[:, :, 1, 0] = Sb(ug * vg); NM[:, :, 0, 2] = NM[:, :, 2, 0] = Sb(ug)
                 NM[:, :, 1, 1] = Sb(vg * vg); NM[:, :, 1, 2] = NM[:, :, 2, 1] = Sb(vg); NM[:, :, 2, 2] = EN; oki = EN >= 3000; NM[~oki] = np.eye(3); RM_ = np.zeros((nint, nc, 3, 2))
-                for k, f in enumerate((qx - px - ctx - hx, qy - py - cty - hy)): fg = f[gd]; RM_[:, :, 0, k] = Sb(ug * fg); RM_[:, :, 1, k] = Sb(vg * fg); RM_[:, :, 2, k] = Sb(fg)
+                for k, f in enumerate((qx - px - ctx - hx, qy - py - cty - hy)): fg = f[gi_]; RM_[:, :, 0, k] = Sb(ug * fg); RM_[:, :, 1, k] = Sb(vg * fg); RM_[:, :, 2, k] = Sb(fg)
                 RM_[~oki] = 0.; so = np.linalg.solve(NM, RM_); EA = np.stack([np.stack([so[:, :, 2, k], so[:, :, 0, k], so[:, :, 1, k]], -1) for k in (0, 1)], 2)        # (interval, CCD, axis, [1, u, v])
                 cen = np.stack([P[:, 0, k00], P[:, 1, k00], np.ones(nc)], 1)
                 for j in range(nint):
@@ -337,6 +464,13 @@ def main():
         print('fraction of the color refraction left in the zenith residual, bins of %s: %s' % (nm_, ', '.join(o_)), flush=True)
     del mdl
     fx = 1e3 * (Ai[e, 0, 0] * dx + Ai[e, 0, 1] * dy - px - ctx - dnx - hx); fy = 1e3 * (Ai[e, 1, 0] * dx + Ai[e, 1, 1] * dy - py - cty - dny - hy)     # focal-plane residual [mas]
+    MKR = []                                                              # median residual of the stars masked from a date on, per region and interval
+    for (nm_, ci_, x0_, x1_, y0_, y1_, mj_), ii_ in zip(tmask, tm_sel):
+        ii_ = ii_[use[e[ii_]] & okc[ii_] & np.isfinite(fx[ii_])]; iv_ = (ki[ii_] // nc) if nint else np.zeros(len(ii_), int)
+        for j_ in np.unique(iv_):
+            s_ = ii_[iv_ == j_]
+            if len(s_) >= 50: MKR.append((nm_, M['ccdnames'][ci_], x0_, x1_, y0_, y1_, mj_, int(j_), len(s_), float(np.median(fx[s_])), float(np.median(fy[s_]))))
+    if MKR: print('regions masked from a date on: %d region-intervals; median residual of their stars: rms %.1f / %.1f mas, largest %.1f mas' % (len(MKR), np.std([r_[9] for r_ in MKR]), np.std([r_[10] for r_ in MKR]), max(max(abs(r_[9]), abs(r_[10])) for r_ in MKR)), flush=True)
     for lo, hi in ((0, 15), (15, 16), (16, 17), (17, 18), (18, 19), (19, 30)):
         m = gd & (g >= lo) & (g < hi)
         if m.sum() > 100: print('G %2d-%2d: %9d stars, residual %.2f / %.2f mas (focal-plane x / y)' % (lo, hi, m.sum(), mad(fx[m]), mad(fy[m])), flush=True)
@@ -378,7 +512,13 @@ def main():
         def demean(f):
             mu = np.bincount(key[gd], weights=f[gd], minlength=ne * nc) / np.maximum(cn2, 1.); return (f - mu[key])[gd & (cn2[key] >= 30)]
         print('after removing the mean per CCD and exposure: pipeline %.2f / %.2f mas, ours %.2f / %.2f' % (mad(demean(cx)), mad(demean(cy)), mad(demean(fx)), mad(demean(fy))), flush=True)
+    if os.environ.get('FP_DISTORT_DUMP'):                                 # sample of stars with their static positions, to check a reader of the final file (studies/static_check.py)
+        ii = np.flatnonzero(gd)[::max(1, int(gd.sum()) // 300000)]; np.savez(a.out.replace('.fits', '-dump.npz'), c=c[ii], x=x[ii], y=y[ii], px=px[ii], py=py[ii])
     h = fits.Header(); h['CAMERA'] = M['camera']; h['BAND'] = M['band']; h['DEGREE'] = (deg, 'total degree of the polynomial per CCD')
+    if a.mask: h['MASK'] = (os.path.basename(a.mask), 'table of masked CCD regions')
+    if a.ivlclip: h['IVLCLIP'] = (1, 'interval terms fitted about the median of CCD and interval')
+    if a.localclip: h['LOCCLIP'] = (1, 'static clip about the median of the 64-pixel bin')
+    if a.edgemin > 0: h['EDGEMIN'] = (a.edgemin, 'edge bins below this fraction of the median: nearest bin')
     for k_, v_, c_ in (('XC', M['xc'], '[pixel] u = (x - XC) / XS'), ('XS', M['xs'], '[pixel]'), ('YC', M['yc'], '[pixel] v = (y - YC) / YS'), ('YS', M['ys'], '[pixel]'),
                        ('SCALE', sc, '[arcsec/pixel] mean scale at the CCD centers'), ('KDCR', 1e3 * kc[0], '[mas per mag of BP-RP] slope of COLOR.DCR at c = 0'), ('KTAN3', gam, 'color refraction times (1 + KTAN3 tan^2 z)'),
                        ('KLAT1', 1e3 * kc[1], '[mas/deg per mag of BP-RP] slope of COLOR.LAT1 at c = 0'), ('KLAT3', 1e3 * kc[2], '[mas/deg^3 per mag of BP-RP] slope of COLOR.LAT3'),
@@ -391,7 +531,11 @@ def main():
                        ('ORIGPX', opx, '[pixel] counted from 0, under the affine map of that CCD'), ('ORIGPY', opy, '[pixel]'), ('PTSOURCE', 'header' if wsrc.any() else 'nominal', 'pressure, temperature per exposure: EXPOSURES'),
                        ('RMSX', mad(fx[gd]), '[mas] robust scatter per star, focal x'), ('RMSY', mad(fy[gd]), '[mas] robust scatter per star, focal y'), ('BINNING', nb, '[pixel] bins of RESMAP')):
         h[k_] = (v_, c_)
-    for s_ in __doc__.split('\n')[5:42]: h['COMMENT'] = s_[:72]
+    h['FORM'] = (a.form, 'ccd: P_c = POLY; joint: POLY + FPOLY + RADIAL + EDGE')
+    if JOINT:
+        for k_, v_, c_ in (('FPDEG', a.fpdeg, 'degree of FPOLY'), ('RSCALE', RMAXF, '[arcsec] FPOLY terms (qx/RSCALE)^FU (qy/RSCALE)^FV'), ('RCENX', float(rcen[0]), '[arcsec] center of RADIAL in the focal plane'),
+                           ('RCENY', float(rcen[1]), '[arcsec]'), ('EDGEBIN', eb, '[pixel] bins of EDGECOL, EDGEROW: floor((x+0.5)/EDGEBIN)')): h[k_] = (v_, c_)
+    for s_ in __doc__.split('\n')[5:47]: h['COMMENT'] = s_[:72]
     h['COMMENT'] = 'POLY: focal x = sum_k COEFX[k] u^PU[k] v^PV[k], same for y [arcsec]'
     tm = terms(deg); pc = [fits.Column('CCDNAME', '12A', array=np.array(M['ccdnames'])), fits.Column('USED', 'L', array=have), fits.Column('NSTAR', 'J', array=np.diff(cs)),
           fits.Column('COEFX', '%dD' % nt, unit='arcsec', array=P[:, 0]), fits.Column('COEFY', '%dD' % nt, unit='arcsec', array=P[:, 1])]
@@ -400,6 +544,7 @@ def main():
           fits.Column('MJD', 'D', unit='d', array=np.asarray(E['mjd'], dtype=float)),
           fits.Column('RMS', 'E', unit='mas', array=1e3 * np.sqrt(r2)), fits.Column('PRESSURE', 'E', unit='hPa', array=Pe), fits.Column('TEMPER', 'E', unit='deg_C', array=Te), fits.Column('MEASURED', 'L', array=wsrc)]
     if nh: ec.append(fits.Column('H', '%dD' % (2 * nh), unit='arcsec', dim='(2,%d)' % nh, array=H))
+    if JOINT: pc += [fits.Column('QAFFX', '3D', unit='arcsec', array=JS['PQ'][:, 0]), fits.Column('QAFFY', '3D', unit='arcsec', array=JS['PQ'][:, 1])]
     hd = [fits.PrimaryHDU(header=h), fits.BinTableHDU.from_columns(pc, name='POLY'),
           fits.BinTableHDU.from_columns([fits.Column('PU', 'J', array=np.array([t[0] for t in tm])), fits.Column('PV', 'J', array=np.array([t[1] for t in tm]))], name='TERMS'),
           fits.ImageHDU(RM, name='RESMAP'), fits.ImageHDU(RN, name='RESN'), fits.BinTableHDU.from_columns(ec, name='EXPOSURES'), fits.ImageHDU(CE, name='CCDEXP')]
@@ -421,6 +566,23 @@ def main():
                                              fits.Column('LAT3', 'D', unit='mas/deg^3', array=1e3 * CT[2]), fits.Column('NSTAR', 'K', array=np.bincount(np.clip(np.rint((col[gd] - knots[0]) / a.cstep).astype(np.int64), 0, nk - 1), minlength=nk))], name='COLOR'))
     hd[-1].header['COMMENT'] = 'Color terms at C = BP-RP - COLREF, linear interpolation, ends held outside.'; hd[-1].header['COMMENT'] = 'to zenith: DCR tan z (1 + KTAN3 tan^2 z) (P/PRESSURE) (TEMPER+273.15)/(T+273.15)'
     hd[-1].header['COMMENT'] = 'radial: (LAT1 + LAT3 rho^2) rho, rho [deg] the focal-plane radius'
+    if JOINT:
+        print('radial table [mas] at %d knots, 0 to %.0f arcsec: %s' % (len(rk), RTAB, ' '.join('%.1f' % v_ for v_ in (1e3 * (RNb @ gsol[2 * nf:]) if nr else np.zeros(len(rk))))), flush=True)
+        hd.append(fits.BinTableHDU.from_columns([fits.Column('FU', 'J', array=np.array([t_[0] for t_ in ftm])), fits.Column('FV', 'J', array=np.array([t_[1] for t_ in ftm])),
+                                                 fits.Column('COEFX', 'D', unit='arcsec', array=gsol[:nf]), fits.Column('COEFY', 'D', unit='arcsec', array=gsol[nf:2 * nf])], name='FPOLY'))
+        hd[-1].header['COMMENT'] = 'added to the focal position of every CCD: sum_k COEF[k] (qx/RSCALE)^FU[k] (qy/RSCALE)^FV[k]'; hd[-1].header['COMMENT'] = '(qx, qy) [arcsec] = QAFFX, QAFFY of POLY . (1, u, v)'
+        hd.append(fits.BinTableHDU.from_columns([fits.Column('R', 'D', unit='arcsec', array=rk), fits.Column('DR', 'D', unit='mas', array=1e3 * (RNb @ gsol[2 * nf:]) if nr else np.zeros(len(rk)))], name='RADIAL'))
+        hd[-1].header['COMMENT'] = 'displacement along the radius from (RCENX, RCENY): DR at r = |q - RCEN|,'; hd[-1].header['COMMENT'] = 'linear interpolation in R, the last value held outside'
+        hd.append(fits.ImageHDU((1e3 * ECOL.T).astype('f4'), name='EDGECOL')); hd[-1].header['BUNIT'] = 'mas'; hd[-1].header['COMMENT'] = '(axis, bin of columns): added to focal x, y for pixel x in the bin'
+        hd.append(fits.ImageHDU((1e3 * EROW.T).astype('f4'), name='EDGEROW')); hd[-1].header['BUNIT'] = 'mas'; hd[-1].header['COMMENT'] = '(axis, bin of rows): added to focal x, y for pixel y in the bin'
+        if eb and a.edgemin > 0:
+            hd.append(fits.ImageHDU(ECN.astype('i4'), name='EDGECOLN')); hd[-1].header['COMMENT'] = 'stars per bin of EDGECOL; 0: fewer than EDGEMIN of the median, value of the nearest bin'
+            hd.append(fits.ImageHDU(ERN.astype('i4'), name='EDGEROWN')); hd[-1].header['COMMENT'] = 'stars per bin of EDGEROW; 0: fewer than EDGEMIN of the median, value of the nearest bin'
+    if MKR:
+        hd.append(fits.BinTableHDU.from_columns([fits.Column('NAME', '24A', array=[r_[0] for r_ in MKR]), fits.Column('CCDNAME', '8A', array=[r_[1] for r_ in MKR])] + [fits.Column(n_, 'E', unit='pixel', array=[r_[k_] for r_ in MKR]) for k_, n_ in ((2, 'X0'), (3, 'X1'), (4, 'Y0'), (5, 'Y1'))]
+                                                + [fits.Column('MJD_MIN', 'D', unit='d', array=[r_[6] for r_ in MKR]), fits.Column('INTERVAL', 'J', array=[r_[7] for r_ in MKR]), fits.Column('NSTAR', 'J', array=[r_[8] for r_ in MKR]),
+                                                   fits.Column('DX', 'E', unit='mas', array=[r_[9] for r_ in MKR]), fits.Column('DY', 'E', unit='mas', array=[r_[10] for r_ in MKR])], name='MASKED'))
+        hd[-1].header['COMMENT'] = 'regions given no weight from MJD_MIN on: median focal-plane residual (DX, DY) of their stars'; hd[-1].header['COMMENT'] = 'per interval of INTERVALS, against the solution fitted without them'
     fits.HDUList(hd).writeto(a.out, overwrite=True); os.chmod(a.out, 0o640); print('wrote %s  (%.0f s)' % (os.path.basename(a.out), time.time() - t0)); print('DISTORTDONE')
 
 if __name__ == '__main__': main()

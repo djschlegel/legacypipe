@@ -12,6 +12,14 @@ L the Lanczos kernel of order 11, L(t) = sinc(t) sinc(t / 11) for |t| < 11, with
 WCS.  IMAGE header, TAN-SIP: u = x + 1 - CRPIX1, v = y + 1 - CRPIX2; U = u + sum A_pq u^p v^q, V = v + sum B_pq u^p v^q;
 (xi, eta) [deg] = PC (U, V); gnomonic deprojection about (CRVAL1, CRVAL2)."""
 import json, io, numpy as np
+
+# Mask planes of a Rubin visit image whose pixels get zero weight (inverse variance 0) in every fit.  REJECT_PLANES: the PSF
+# fitter (fp_lsst.py).  REJECT_BRICK: the brick reader (legacypipe/lsstcam.py) and the REJECT column that fp_imcal_lsst.py writes
+# into the image-calibration file: the same without SPIKE, which covers every pixel within 3 arcsec (radius) of stars brighter
+# than G about 14.6 and would drop them from the catalog.  Kept: DETECTION_EDGE, DETECTED, NOT_DEBLENDED, PARTLY_VIGNETTED.
+REJECT_PLANES = ('BAD', 'SATURATED', 'INTERPOLATED', 'COSMIC_RAY', 'SUSPECT', 'NO_DATA', 'VIGNETTED', 'UNMASKED_NAN',
+                 'ITL_DIP', 'SPIKE', 'CROSSTALK')
+REJECT_BRICK = tuple(p for p in REJECT_PLANES if p != 'SPIKE')
 N_L = 11
 def _sinc(t): return np.sinc(t)
 def lanczos(t, k1=None):

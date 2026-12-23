@@ -67,7 +67,7 @@ def main():
           fits.ImageHDU(MAP.reshape(nc, nby, nbx, 2).transpose(0, 3, 1, 2).astype('f4'), name='MAP'), fits.ImageHDU(RN, name='MAPN')]
     hd[2].header['COMMENT'] = 'TPV coefficients PV1_K, PV2_K for coordinates in degrees (same for every CCD)'; hd[3].header['COMMENT'] = 'CD: CD1_1, CD1_2, CD2_1, CD2_2; CRPIX counted from 0 (add 1 for a FITS header)'
     hd[4].header['BUNIT'] = 'mas'; hd[4].header['COMMENT'] = '(CCD, axis, ybin, xbin): added to q + G(q); zero where MAPN < 20'
-    for nm in ('INTERVALS', 'CCDINTERVAL', 'NIGHTS', 'CCDNIGHT', 'COLOR'):
+    for nm in ('INTERVALS', 'CCDINTERVAL', 'NIGHTS', 'CCDNIGHT', 'COLOR', 'MASKED'):
         if nm in F: hd.append(F[nm].copy())
     fits.HDUList(hd).writeto(out, overwrite=True); os.chmod(out, 0o640); print('   wrote', os.path.basename(out))
 

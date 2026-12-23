@@ -83,6 +83,7 @@ def rad(Tb, dl, r):
     n = len(Tb); re = (n - 1) * dl
     if r > re: return Tb[-1] * re ** 2 / r ** 2
     tau = r / dl; j0 = int(np.floor(tau)); return sum(Tb[min(max(j, 0), n - 1)] * K(tau - j) for j in range(j0 - 1, j0 + 3))
+WM = bool(ph.get('WINGPCA', False))          # wing maps (step D5): WING and WINGQ are then not used
 WG = fitsio.read(psf_fn, ext='WING'); wst = fitsio.read_header(psf_fn, ext='WING')['RSTEP']
 WQ = fitsio.read(psf_fn, ext='WINGQ'); qst = fitsio.read_header(psf_fn, ext='WINGQ')['RSTEP']
 qc = WQ['QC0'] + WQ['QCXI'] * xi + WQ['QCETA'] * eta; qs = WQ['QS0'] + WQ['QSXI'] * xi + WQ['QSETA'] * eta
@@ -107,6 +108,30 @@ def Gt(uE, uN):
         for bi in range(int(np.floor(gN)) - 1, int(np.floor(gN)) + 3):
             if 0 <= bi < ng: s_ += G[ai, bi] * K(gE - ai) * K(gN - bi)
     return s_
+# D5
+if WM:
+    import os
+    PC = fitsio.read(psf_fn, ext='WINGPCA'); pch = fitsio.read_header(psf_fn, ext='WINGPCA'); bf_ = os.path.join(os.environ['FORWARD_CALIB_DIR'], str(pch['BASISFN']).strip())
+    UU = idl(bf_, 'U'); g_ = fitsio.read_header(bf_, ext='U')['CDELT1']; nu = UU.shape[0]; cu = nu // 2; kh = pch['KHALF']
+    Uc = sum((PC['C0'][k] + PC['CXI'][k] * xi + PC['CETA'][k] * eta) * UU[:, :, k] for k in range(len(PC)))
+    Kc = np.zeros((2 * kh + 1, 2 * kh + 1))
+    for i in range(-kh, kh + 1):
+        for j in range(-kh, kh + 1):
+            for kk in range(len(wk)):
+                if wk[kk] > 0:
+                    uE, uN = i * g_ - DE[kk], j * g_ - DN[kk]; Kc[i + kh, j + kh] += wk[kk] * (A((uE - ph['ANA_CE']) ** 2 + (uN - ph['ANA_CN']) ** 2) + Gt(uE, uN))
+    Kc /= Kc.sum(); O = np.zeros((63, 63))
+    for i in range(-kh, kh + 1):
+        for j in range(-kh, kh + 1): O += Kc[i + kh, j + kh] * Uc[cu - 31 - i:cu + 32 - i, cu - 31 - j:cu + 32 - j]
+# position angle of the second map axis: the direction of increasing eta at the star, by central differences of A1
+B_ = np.array([np.subtract(gnom(ra + 1e-4 / np.cos(dec * d2r), dec), gnom(ra - 1e-4 / np.cos(dec * d2r), dec)), np.subtract(gnom(ra, dec + 1e-4), gnom(ra, dec - 1e-4))]).T
+vp = np.linalg.solve(B_, [0., 1.]); paf = np.arctan2(vp[0], vp[1]) + (fitsio.read_header(psf_fn, ext='WINGPCA').get('MAPPA', 0.) * d2r if WM else 0.)
+def Om(E, N):               # bilinear on the 63 x 63 nodes, 0 outside
+    E, N = E * np.cos(paf) - N * np.sin(paf), E * np.sin(paf) + N * np.cos(paf)
+    gx, gy = E / g_ + 31, N / g_ + 31; i, j = int(np.floor(gx)), int(np.floor(gy)); u, v = gx - i, gy - j
+    if i < 0 or j < 0 or i > 61 or j > 61: return 0.
+    return (1 - u) * (1 - v) * O[i, j] + u * (1 - v) * O[i + 1, j] + (1 - u) * v * O[i, j + 1] + u * v * O[i + 1, j + 1]
+def Tq(r): return 1. if r <= rc - tw else (0. if r >= rc else 0.5 * (1 + np.cos(np.pi * (r - rc + tw) / tw)))
 # E
 ix, iy = int(round(x)), int(round(y)); H = 15; U = np.zeros((2 * H + 1, 2 * H + 1)); ce, cn = ph['ANA_CE'], ph['ANA_CN']; ws = wk.sum()
 for pp in range(-H, H + 1):
@@ -115,8 +140,10 @@ for pp in range(-H, H + 1):
         for kk in range(len(wk)):
             if wk[kk] <= 0: continue
             uE, uN = sE - DE[kk], sN - DN[kk]; r2 = (uE - ce) ** 2 + (uN - cn) ** 2
-            v += wk[kk] * (A(r2) + rad(WG['DPROF'], wst, np.sqrt(r2)) + Gt(uE, uN))
-        v += ws * Qd(sE - (wk @ DE) / ws - ce, sN - (wk @ DN) / ws - cn)
+            if WM: qr = np.hypot(sE - (wk @ DE) / ws - ce, sN - (wk @ DN) / ws - cn); v += wk[kk] * (Tq(qr) * A(r2) + Gt(uE, uN))
+            else: v += wk[kk] * (A(r2) + rad(WG['DPROF'], wst, np.sqrt(r2)) + Gt(uE, uN))
+        if WM: v += ws * (1 - Tq(qr)) * Om(sE - (wk @ DE) / ws - ce, sN - (wk @ DN) / ws - cn)
+        else: v += ws * Qd(sE - (wk @ DE) / ws - ce, sN - (wk @ DN) / ws - cn)
         U[pp + H, qq + H] = v
 # F
 BA = fitsio.read(psf_fn, ext='BF_AMP'); CC = fitsio.read(psf_fn, ext='CCDS')
@@ -141,6 +168,9 @@ mine = dict(XI=xi, ETA=eta, XW=xw, YW=yw, SX=sx, SY=sy, J11=J[0, 0], J12=J[0, 1]
             W00=wk[0], LAM11=lk[11], TE=tE, TN=tN, DE00=DE[0], DN11=DN[11], SXX=m[0], SYY=m[1], SXY=m[2], LOPE=LE, LOPN=LN,
             GRID_p3_m2=G[c0 + 3, c0 - 2], SUM31=U.sum())
 mine['GRID_+3_-2'] = mine.pop('GRID_p3_m2')
+if WM:
+    mine['PAF'] = paf / d2r
+    for i, j in ((10, 0), (0, 10), (12, 12), (-15, 15), (0, -25)): mine['WMAP_%+d_%+d' % (i, j)] = O[31 + i, 31 + j]
 for i in range(-3, 4):
     for j in range(-3, 4):
         mine['U_%+d_%+d' % (i, j)] = U[H + i, H + j]; mine['BF_%+d_%+d' % (i, j)] = BF[H + i, H + j]
