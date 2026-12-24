@@ -4817,6 +4817,7 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
     #                     initialize_low_priority_args=())
 
     gpu_id_manager = None
+    pool_coadds = None
     if gpu_threads == 1:
         # Starting a single GPU thread: no need to use a Manager to coordinate GPU allocation
         pass
@@ -4870,6 +4871,12 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
                                 initargs=())
             mp = multiproc(None, pool=pool)
             kwargs.update(mp=mp)
+            # A second set of workers, for the coadds: after an hour of fits the first ones
+            # keep 0.5 to 1 GB each that no other process can use.  They are made now, while
+            # this process is small: made later, each would get its own copy of much of it.
+            if not gpu_id_manager and ('coadds' in stages or 'writecat' in stages):
+                pool_coadds = TrackingPool(threads, initializer=runbrick_init_cpu_worker,
+                                           initargs=())
 
     from astrometry.util.ttime import MemMeas
     StageTime.add_measurement_once(MemMeas)
@@ -4985,6 +4992,7 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
         initargs.update(bands=bands)
 
     def mystagefunc(stage, mp=None, **kwargs):
+        nonlocal pool, pool_coadds
         # Update the (pickled) survey output directory, so that running
         # with an updated --output-dir overrides the pickle file.
         picsurvey = kwargs.get('survey',None)
@@ -4997,6 +5005,14 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
             picsurvey.maskbits = survey.maskbits
 
         flush()
+        if (stage == 'coadds' and pool_coadds is not None
+            and getattr(mp, 'pool', None) is pool):
+            pool.close()
+            pool.join()
+            pool = pool_coadds
+            pool_coadds = None
+            mp.pool = pool
+            info('The coadds use the second set of worker processes')
         if mp is not None and threads is not None and threads > 1:
             # flush all workers too
             mp.map(flush, [[]] * threads)
@@ -5046,6 +5062,9 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
             pool.close()
             debug('pool.join()...')
             pool.join()
+        if pool_coadds is not None:
+            pool_coadds.close()
+            pool_coadds.join()
     debug('run_brick returning...')
 
     if gpu_id_manager:
