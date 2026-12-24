@@ -72,3 +72,121 @@ def pickled(key, build):
         return o
     with open(p, 'rb') as f:
         return pickle.load(f)
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------
+# Images passed between the main process and its workers without copying them through a pipe.
+#
+# A pool sends every argument and every result as a pickle through one pipe.  A brick with 100 images sends each image (0.2 GB) to the workers in every
+# stage, and gets back 0.3 GB of resampled pixels per image: with one process at the other end this takes longer than the work itself.  Arrays from
+#   share(a)            (main process) are kept in memory that has no name in a file system (memfd); a worker receives only "process, descriptor" and maps it.
+#                       What a worker writes to it stays with the worker, as it did with a pickled copy; what the main process writes reaches later tasks.
+#   returns(f, mp)      (the function f as it is given to the pool) are written by the worker to the directory of start(); the main process maps the file and removes it, so the memory is free when the
+#                       array is no longer used.
+# In a file (stage pickles, checkpoints) such an array is written as an ordinary one.
+import ctypes, mmap, weakref
+from multiprocessing.reduction import ForkingPickler
+
+class SharedArray(np.ndarray):
+    _ref = None                                   # views and results of calculations have no reference and are pickled as ordinary arrays
+    def __reduce_ex__(self, protocol):
+        return np.asarray(self).__reduce_ex__(protocol)
+    def __reduce__(self):
+        return np.asarray(self).__reduce__()
+
+_libc = ctypes.CDLL(None, use_errno=True); _libc.mmap.restype = ctypes.c_void_p
+_libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]; _libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+
+def _map(fd, size, offset=0, private=False):
+    """Memory of a file as a buffer.  Not mmap.mmap(): that keeps a descriptor open per map, and with more than 1024 of them select() in the pool fails"""
+    p = _libc.mmap(None, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_PRIVATE if private else mmap.MAP_SHARED, fd, offset)
+    if p is None or p == ctypes.c_void_p(-1).value:
+        raise OSError(ctypes.get_errno(), 'mmap')
+    b = (ctypes.c_char * size).from_address(p); weakref.finalize(b, _libc.munmap, p, size)
+    return b
+
+def _open(path, dtype, shape, once, offset=0):
+    dt = np.dtype(dtype); n = int(np.prod(shape)); fd = os.open(path, os.O_RDWR)
+    try:
+        if once: os.unlink(path)
+        m = _map(fd, n * dt.itemsize, offset, not once)
+    finally:
+        os.close(fd)
+    return np.frombuffer(m, dtype=dt, count=n).reshape(shape)
+
+def _reduce(a):
+    return np.asarray(a).__reduce_ex__(2) if a._ref is None else (_open, a._ref)
+ForkingPickler.register(SharedArray, _reduce)
+
+def _put(fd, a):
+    b = memoryview(np.ascontiguousarray(a)).cast('B'); k = 0
+    while k < len(b):
+        k += os.write(fd, b[k:k + (1 << 30)])
+
+def on():
+    d = os.environ.get(ENV)
+    return bool(d) and hasattr(os, 'memfd_create') and not os.environ.get('LEGACYPIPE_FORWARD_NOSHARE')
+
+class _Memory(object):
+    """One descriptor (memfd), closed when no array in it is left"""
+    def __init__(self, size):
+        self.fd = os.memfd_create('legacypipe'); self.path = '/proc/%i/fd/%i' % (os.getpid(), self.fd)
+        try:
+            os.posix_fallocate(self.fd, 0, max(size, 1))
+        except OSError:
+            os.close(self.fd); self.fd = -1; raise
+    def __del__(self):
+        if self.fd >= 0: os.close(self.fd)
+
+def share_all(A):
+    """A list of arrays in one piece of shared memory (one descriptor)"""
+    n = [a.nbytes + (-a.nbytes) % mmap.ALLOCATIONGRANULARITY for a in A]
+    try:
+        M = _Memory(sum(n))
+    except OSError:
+        return A
+    out = []; o = 0
+    for a, l in zip(A, n):
+        m = _map(M.fd, l, o); s = np.frombuffer(m, dtype=a.dtype, count=a.size).reshape(a.shape); s[...] = a; s = s.view(SharedArray)
+        s._ref = (M.path, a.dtype.str, a.shape, False, o); s._memory = M; out.append(s); o += l
+    return out
+
+def _ordinary(a):
+    return isinstance(a, np.ndarray) and a.size > 0 and getattr(a, '_ref', None) is None
+
+def share(a):
+    return share_all([a])[0] if on() and _ordinary(a) else a
+
+def result(a):
+    d = os.environ.get(ENV)
+    if a is None or not on() or a.size * a.itemsize < (1 << 20) or not os.path.isdir(d):
+        return a
+    fd, path = tempfile.mkstemp(prefix='result-', dir=d)
+    try:
+        _put(fd, a)
+    except OSError:                               # the memory file system is full
+        os.unlink(path); return a
+    finally:
+        os.close(fd)
+    s = np.empty(0, a.dtype).view(SharedArray); s._ref = (path, a.dtype.str, a.shape, True)
+    return s
+
+def results(r):
+    """The arrays of a tuple (also nested) as result()"""
+    return tuple(results(v) if isinstance(v, tuple) else result(v) if isinstance(v, np.ndarray) else v for v in r)
+
+class _Returns(object):
+    def __init__(self, f): self.f = f
+    def __call__(self, *a):
+        r = self.f(*a); return results(r) if isinstance(r, tuple) else r
+
+def returns(f, mp):
+    """The function f for a pool: its arrays come back through shared memory.  Without a pool (one process, or inside a worker) f itself"""
+    return _Returns(f) if getattr(mp, 'pool', None) is not None and on() else f
+
+def share_tims(tims):
+    """Pixels, errors and masks of the images of a brick, called by runbrick at the start of every stage"""
+    if not tims or not on():
+        return
+    L = [(tim, n) for tim in tims for n in ('data', 'inverr', 'dq') if _ordinary(getattr(tim, n, None))]
+    if L:
+        for (tim, n), s in zip(L, share_all([getattr(tim, n) for tim, n in L])): setattr(tim, n, s)

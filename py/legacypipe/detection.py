@@ -1,5 +1,6 @@
 import warnings
 import numpy as np
+from legacypipe.forward import coadd_accum, shared
 from legacypipe.survey import tim_get_resamp
 
 import logging
@@ -84,10 +85,17 @@ def detection_maps(tims, targetwcs, bands, mp, apodize=None, nsatur=None,
         satmaps = [None for b in bands]
 
     for band,Yo,Xo,incmap,inciv,sat in mp.imap_unordered(
-            _detmap, [(tim, targetwcs, apodize) for tim in tims]):
+            shared.returns(_detmap, mp), [(tim, targetwcs, apodize) for tim in tims]):
         if Yo is None:
             continue
         ib = ibands[band]
+        if coadd_accum.detection(Yo,Xo,incmap,inciv,sat, detmaps[ib], detivs[ib],
+                                 satmaps[ib] if nsatur is None else nsatmaps[ib],
+                                 None if nsatur is None else nmaps[ib],
+                                 0 if nsatur is None else satmax):
+            # compiled sums
+            del Yo,Xo,incmap,inciv,sat
+            continue
         detmaps[ib][Yo,Xo] += incmap * inciv
         detivs [ib][Yo,Xo] += inciv
         if sat is not None:

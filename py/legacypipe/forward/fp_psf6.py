@@ -77,7 +77,7 @@ p.add_argument('--max-fit', type=int, default=12000,
                help='at most this many Gaia stars in the fit (a random subset in dense fields; the rest are held out)')
 p.add_argument('--max-faint', type=int, default=5000, help='at most this many non-Gaia stars in the fit')
 p.add_argument('--no-faint', action='store_true', help='do not use the fainter non-Gaia point sources in the PSF fit')
-STATIC_MAP_DEFAULT = 'default'       # decam: decam/static/detmaps/detmap-<band>.fits (--wcs cp: decam/static/treerings/ringmaps-dr10.fits); lsst: lsstcam/static/sensormaps/sensormap-<band>.fits
+STATIC_MAP_DEFAULT = 'default'       # decam: decam/static/detmaps/v2/detmap-<band>.fits (--wcs cp: decam/static/treerings/ringmaps-dr10.fits); lsst: lsstcam/static/sensormaps/sensormap-<band>.fits
 p.add_argument('--wcs', default='own', choices=('own', 'cp'), help='DECam: own = our static model and exposure solution (fp_wcs.py; default); cp = the '
                     'WCS of the Community Pipeline, as in the fits before 2026-12-23.  LSSTCam always uses ours')
 p.add_argument('--static-map', default=STATIC_MAP_DEFAULT, help='FITS file of static astrometric offsets in CCD coordinates (tree rings, edge '
@@ -1403,7 +1403,7 @@ def load_stars(expnum):
                   os.path.basename(S_.static_fn), max(w_.residpix for w_ in CTX['ownwcs'].values()), '; no static solution: ' + ', '.join(no_) if no_ else ''), flush=True)
             if no_: ccds.cut(~np.isin(np.array([c_.strip() for c_ in ccds.ccdname]), no_))
             if a.static_map == STATIC_MAP_DEFAULT:
-                a.static_map = fppaths.static('decam', 'detmaps', 'detmap-%s.fits' % band)
+                a.static_map = fppaths.static("decam", "detmaps", "v2", "detmap-%s.fits" % band)
                 if not os.path.exists(a.static_map): print('no detector maps for %s (%s): none applied' % (band, a.static_map), flush=True); a.static_map = None
     from legacypipe.forward import fpio
     L = fpio.read_starlib(starlib_file(band))

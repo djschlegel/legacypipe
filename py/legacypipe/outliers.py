@@ -1,4 +1,5 @@
 import numpy as np
+from legacypipe.forward import coadd_accum, shared
 import fitsio
 import os
 from legacypipe.utils import EmptyContextManager
@@ -304,12 +305,16 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
             maximg[:,:] = -1e30
 
             results = mp.imap_unordered(
-                blur_resample_one, [(i_btim,tim,sig,targetwcs)
+                shared.returns(blur_resample_one, mp), [(i_btim,tim,sig,targetwcs)
                                     for i_btim,(tim,sig) in enumerate(zip(btims,addsigs))])
             for i_btim,r in results:
                 if r is None:
                     continue
                 Yo,Xo,iacc,wacc,macc = r
+                if coadd_accum.blur(Yo,Xo,iacc,wacc,macc, coimg,cow,masks,nimgs, minimg,maximg,minwt,maxwt):
+                    # compiled sums
+                    del Yo,Xo,iacc,wacc,macc,r
+                    continue
                 coimg[Yo,Xo] += iacc * wacc
                 cow  [Yo,Xo] += wacc
                 masks[Yo,Xo] |= macc
@@ -346,9 +351,11 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
             #     plt.title('SATUR, BLEED veto (%s band)' % band)
             #     ps.savefig()
 
+            coimg, cow, veto = [shared.share(a) for a in (coimg, cow, veto)]
             R = mp.imap(
                 compare_one, [(i_btim, tim, sig, targetwcs, coimg, cow, veto, make_badcoadds, plots,ps)
                               for i_btim,(tim,sig) in enumerate(zip(btims,addsigs))])
+            keep = (coimg, cow, veto)      # until the workers have read them
             del coimg, cow, veto
 
             badcoadd_pos = None
@@ -399,7 +406,7 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
 
                 extname = get_mask_extname(tim)
                 out.fits.write(mask, header=hdr, extname=extname)
-            del R
+            del R, keep
 
             if make_badcoadds:
                 badcoadd_pos /= np.maximum(badcon_pos, 1)
@@ -589,7 +596,7 @@ def blur_resample_one(X):
         return i_tim, None
     del img
     blurnorm = 1./(2. * np.sqrt(np.pi) * sig)
-    wt = tim.getInvvar()[Yi,Xi] / (blurnorm**2)
+    wt = tim.getInvvar()[Yi,Xi] / np.float32(blurnorm**2)
     return i_tim, (Yo, Xo, rimg, wt, tim.dq[Yi,Xi])
 
 def patch_from_coadd(coimgs, targetwcs, bands, tims, mp=None):

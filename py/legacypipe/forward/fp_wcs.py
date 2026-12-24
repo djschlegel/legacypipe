@@ -130,17 +130,17 @@ def find_solution(camera, visit, run=None):
         tried.append('%s: ASTROMV %s' % (r, v))
     raise RuntimeError('no solution on our static model for %s %s (%s): write one with legacypipe.forward.fp_distort_export --only %s' % (camera, visit, '; '.join(tried), visit))
 
-def sip_from_poly(pix2sky, W, H, order=7):
+def sip_from_poly(pix2sky, W, H, order=DEG, inverse=None):
     """FITS header (dict) of a TAN-SIP WCS fitted to pix2sky(x, y) -> (ra, dec) [0-indexed pixels, vectors]: forward polynomials
-    of degree `order`, inverse ones of degree order + 1.  Returns (header, largest residual forward [pixel], inverse [pixel])."""
+    of degree `order`, inverse ones of degree `inverse` (default order + 1, at most 9, the limit of the Sip object).  Returns (header, largest residual forward [pixel], inverse [pixel])."""
     ng = 24; c = 0.5 - 0.5 * np.cos(np.pi * (np.arange(ng) + 0.5) / ng); X, Y = [v.ravel() for v in np.meshgrid(c * (W - 1), c * (H - 1))]; xc, yc = 0.5 * (W - 1), 0.5 * (H - 1); s = 0.5 * max(W, H)
     r0, d0 = [float(v[0]) for v in pix2sky(np.array([xc]), np.array([yc]))]; ra, dec = pix2sky(X, Y); xi, eta, _ = gnom(ra, dec, r0, d0); I = np.stack([xi, eta], 1); u, v = (X - xc) / s, (Y - yc) / s
     T = lambda n, lo: [(i, j) for i in range(n + 1) for j in range(n + 1 - i) if i + j >= lo]; B = lambda a, b, t: np.stack([a ** i * b ** j for i, j in t], 1)
     t = T(order, 1); C = np.linalg.lstsq(B(u, v, t), I, rcond=None)[0]; CD = np.array([C[t.index((1, 0))], C[t.index((0, 1))]]).T / s; Ci = np.linalg.inv(CD); K = C @ Ci.T          # K: A, B [pixel] in scaled u, v
-    U = (I @ Ci.T) / s; tp = T(order + 1, 0); Kp = np.linalg.lstsq(B(U[:, 0], U[:, 1], tp), np.stack([u, v], 1) * s - U * s, rcond=None)[0]
+    U = (I @ Ci.T) / s; inverse = min(order + 1, 9) if inverse is None else inverse; tp = T(inverse, 0); Kp = np.linalg.lstsq(B(U[:, 0], U[:, 1], tp), np.stack([u, v], 1) * s - U * s, rcond=None)[0]
     rf = np.abs(B(u, v, t) @ K - I @ Ci.T).max(); ri = np.abs(U * s + B(U[:, 0], U[:, 1], tp) @ Kp - np.stack([u, v], 1) * s).max()
     h = dict(CTYPE1='RA---TAN-SIP', CTYPE2='DEC--TAN-SIP', CUNIT1='deg', CUNIT2='deg', RADESYS='ICRS', EQUINOX=2000., CRVAL1=r0, CRVAL2=d0, CRPIX1=xc + 1., CRPIX2=yc + 1., CD1_1=CD[0, 0], CD1_2=CD[0, 1], CD2_1=CD[1, 0], CD2_2=CD[1, 1],
-             A_ORDER=order, B_ORDER=order, AP_ORDER=order + 1, BP_ORDER=order + 1)
+             A_ORDER=order, B_ORDER=order, AP_ORDER=inverse, BP_ORDER=inverse)
     for (i, j), k in zip(t, K):
         if i + j >= 2: h['A_%d_%d' % (i, j)] = k[0] / s ** (i + j); h['B_%d_%d' % (i, j)] = k[1] / s ** (i + j)
     for (i, j), k in zip(tp, Kp): h['AP_%d_%d' % (i, j)] = k[0] / s ** (i + j); h['BP_%d_%d' % (i, j)] = k[1] / s ** (i + j)

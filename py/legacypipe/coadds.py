@@ -5,6 +5,7 @@ from astrometry.util.resample import resample_with_wcs, OverlapError
 from legacypipe.bits import DQ_BITS
 from legacypipe.survey import tim_get_resamp
 from legacypipe.utils import copy_header_with_wcs
+from legacypipe.forward import coadd_accum, shared
 
 from photutils.aperture import CircularAperture, aperture_photometry
 
@@ -464,6 +465,11 @@ class Coadd(object):
         self.targetwcs = targetwcs
 
     def accumulate(self, tim, itim, Yo,Xo,iv,im,mo,bmo,dq, mjd_args, cb_data):
+        if (not self.psf_images and
+            coadd_accum.coadd(self, tim, itim, Yo,Xo,iv,im,mo,bmo,dq, mjd_args, DQ_BITS)):
+            # compiled sums
+            self.mod_callback_data.append((itim, cb_data))
+            return
         # invvar-weighted image
         self.cowimg[Yo,Xo] += iv * im
         self.cow   [Yo,Xo] += iv
@@ -595,7 +601,7 @@ class Coadd(object):
         if self.do_max:
             self.maximg[Yo,Xo] = np.maximum(self.maximg[Yo,Xo], im * (iv>0))
 
-        self.mod_callback_data.append(cb_data)
+        self.mod_callback_data.append((itim, cb_data))
 
     def finish(self):
         tinyw = 1e-30
@@ -740,9 +746,10 @@ def make_coadds(tims, bands, targetwcs,
         # surface-brightness correction
         tim.sbscale = (targetwcs.pixel_scale() / tim.subwcs.pixel_scale())**2
 
-    # We create one iterator per band to do the tim resampling.  These all run in
-    # parallel when multi-processing.
-    imaps = []
+    # The tims are resampled in parallel when multi-processing.  A band's images are
+    # started only when the band before it is nearly done, so that the resampled
+    # images of the later bands do not pile up in memory.
+    band_args = []
     for band in bands:
         args = []
         for itim,tim in enumerate(tims):
@@ -761,10 +768,7 @@ def make_coadds(tims, bands, targetwcs,
                 cb_args = mod_callback_args[itim]
             args.append((itim,tim,mo,bmo,lanczos,targetwcs,sbscale,
                          mod_callback,cb_args))
-        if mp is not None:
-            imaps.append(mp.imap_unordered(_resample_one, args))
-        else:
-            imaps.append(map(_resample_one, args))
+        band_args.append(args)
 
     # Args for aperture photometry
     apargs = []
@@ -784,7 +788,7 @@ def make_coadds(tims, bands, targetwcs,
     if plots:
         allresids = []
 
-    for iband,(band,timiter) in enumerate(zip(bands, imaps)):
+    for iband,(band,timiter) in enumerate(zip(bands, _staggered(mp, band_args))):
         debug('Computing coadd for band', band)
 
         coadd = Coadd(band, H, W, detmaps, have_mods, have_blobmods, unweighted, ngood,
@@ -832,7 +836,9 @@ def make_coadds(tims, bands, targetwcs,
         if psf_images:
             C.psf_imgs.append(coadd.psf_img)
         if mod_callback:
-            C.mod_callback_data.append(coadd.mod_callback_data)
+            # in the order of the tims, not in the order in which the workers finished
+            C.mod_callback_data.append([d for _,d in sorted(coadd.mod_callback_data,
+                                                            key=lambda x: x[0])])
         if xy:
             C.T.nobs   [:,iband] = coadd.nobs   [iy,ix]
             C.T.anymask[:,iband] = coadd.ormask [iy,ix]
@@ -852,15 +858,22 @@ def make_coadds(tims, bands, targetwcs,
             with np.errstate(divide='ignore'):
                 imsigma = 1.0/np.sqrt(coadd.cow)
             imsigma[mask] = 0.
+            imsigma = shared.share(imsigma)
+            mask = shared.share(mask)
+            cowimg = shared.share(coadd.cowimg)
+            if have_mods:
+                coresid = shared.share(coadd.coresid)
+            if have_blobmods:
+                coblobresid = shared.share(coadd.coblobresid)
 
             for irad,rad in enumerate(apertures):
-                apargs.append((irad, band, rad, coadd.cowimg, imsigma, mask,
+                apargs.append((irad, band, rad, cowimg, imsigma, mask,
                                True, apxy))
                 if have_mods:
-                    apargs.append((irad, band, rad, coadd.coresid, None, None,
+                    apargs.append((irad, band, rad, coresid, None, None,
                                    False, apxy))
                 if have_blobmods:
-                    apargs.append((irad, band, rad, coadd.coblobresid, None, None,
+                    apargs.append((irad, band, rad, coblobresid, None, None,
                                    False, apxy))
 
         if callback is not None:
@@ -1118,6 +1131,32 @@ def _make_coadds_plots_1(im, band, mods, mo, iv, unweighted,
     plt.suptitle(tim.name + ': %.2f' % (tim.time.toYear()))
     ps.savefig()
     allresids.append((tim.time.toYear(), tim.name, rgbimg,rgbmod,thisres))
+
+def _staggered(mp, band_args):
+    # Iterators over the resampled images of each band; the work of a band is given
+    # to the workers when they are about to finish that of the previous band.
+    if mp is None:
+        for args in band_args:
+            yield map(_resample_one, args)
+        return
+    its = {}
+    nworkers = getattr(mp.pool, '_processes', 1)
+    def start(i):
+        if i < len(band_args) and not i in its:
+            its[i] = mp.imap_unordered(shared.returns(_resample_one, mp), band_args[i])
+    def results(i):
+        start(i)
+        if len(band_args[i]) < nworkers:
+            start(i+1)
+        n = len(band_args[i])
+        for k,r in enumerate(its[i]):
+            if n - (k+1) < nworkers:
+                start(i+1)
+            yield r
+            del r
+        del its[i]
+    for i in range(len(band_args)):
+        yield results(i)
 
 def _resample_one(args):
     (itim,tim,mod,blobmod,lanczos,targetwcs,sbscale,

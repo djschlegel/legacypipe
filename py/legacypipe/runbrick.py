@@ -2824,7 +2824,9 @@ def stage_coadds(survey=None, bands=None, version_header=None, targetwcs=None,
     Nreg = len(Ireg)
     reg_cat = [cat[i] for i in Ireg]
     reg_blob = T.blob[Ireg]
-    both_args = [(reg_cat, reg_blob, blobmap, frozen_galaxies, ps, plots)
+    from legacypipe.forward import shared
+    shared_blobmap = shared.share(blobmap)
+    both_args = [(reg_cat, reg_blob, shared_blobmap, frozen_galaxies, ps, plots)
                  for tim in tims]
 
     # source pixel positions to probe depth maps, etc
@@ -4993,6 +4995,10 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
         staget0 = StageTime()
         if memlog is not None:
             memlog.stage(stage)
+        if threads is not None and threads > 1:
+            # images reach the workers through shared memory
+            from legacypipe.forward import shared
+            shared.share_tims(kwargs.get('tims'))
         R = stagefunc(stage, mp=mp, **kwargs)
         flush()
         if mp is not None and threads is not None and threads > 1:

@@ -49,6 +49,17 @@ def gnomonic(ra, dec, rb, db):
     return (np.rad2deg(np.cos(de_) * np.sin(r_ - rb_) / cosc),
             np.rad2deg((np.cos(db_) * np.sin(de_) - np.sin(db_) * np.cos(de_) * np.cos(r_ - rb_)) / cosc))
 
+_CLIB = []
+def _clib():
+    """The compiled loops of fp_render.c (library of cpu_one_source.py), or None"""
+    if not _CLIB:
+        L = None
+        try:
+            from legacypipe.forward import cpu_one_source; L = cpu_one_source.LIB
+        except ImportError: pass                    # the renderer also works alone, without tractor
+        _CLIB.append(L if L is not None and hasattr(L, 'render_map') else None)
+    return _CLIB[0]
+
 def _grid_interp(img, x, y, step, first=0.):
     """Bilinear interpolation of img[..., ny, nx] whose node k is on pixel first + k step (constant beyond the outer nodes).
     x, y scalars or arrays; returns img.shape[:-2] + x.shape."""
@@ -431,9 +442,18 @@ class Calib(object):
         py, px = np.mgrid[-half:half + 1, -half:half + 1]; ox = (px - (x - ix)).ravel().astype(float); oy = (py - (y - iy)).ravel().astype(float)
         keep = wk > 0; w = wk[keep]; dE = dE[keep]; dN = dN[keep]
         sE = J[0, 0] * ox + J[0, 1] * oy; sN = J[1, 0] * ox + J[1, 1] * oy
-        uE = sE[None, :] - dE[:, None]; uN = sN[None, :] - dN[:, None]
-        aE = uE - self.prm[6]; aN = uN - self.prm[7]
-        if grad:
+        L = None if grad or self.wing is not None else _clib()
+        if L is not None:
+            import ctypes
+            ci, cd, cp = ctypes.c_int, ctypes.c_double, lambda v: v.ctypes.data_as(ctypes.c_void_p); n_ = len(sE); w, dE, dN = [np.ascontiguousarray(v, float) for v in (w, dE, dN)]
+            fwhm, beta, fw, aw, bw, norm = [float(v) for v in self.prm[:6]]; a2 = np.full(len(w), (fwhm / (2. * np.sqrt(2. ** (1. / beta) - 1.))) ** 2); c1 = norm * self.pix ** 2 * (1. - fw) * (beta - 1.) / (np.pi * a2); c2 = norm * self.pix ** 2 * fw * (bw - 1.) / (np.pi * aw ** 2)
+            m = np.empty(n_); eE = dE + self.prm[6]; eN = dN + self.prm[7]; z = np.empty(1)
+            L.render_ana(ci(n_), cp(sE), cp(sN), ci(len(w)), cp(w), cp(eE), cp(eN), cp(c1), cp(a2), cd(beta), cd(c2), cd(aw ** 2), cd(bw), ci(0), cp(m), cp(z), cp(z))
+        else:
+            uE = sE[None, :] - dE[:, None]; uN = sN[None, :] - dN[:, None]
+            aE = uE - self.prm[6]; aN = uN - self.prm[7]
+        if L is not None: pass
+        elif grad:
             av, dv = self.ana(aE ** 2 + aN ** 2, deriv=True); m = (w[:, None] * av).sum(axis=0); wd = w[:, None] * dv * (-2.)
             mx = (wd * (aE * J[0, 0] + aN * J[1, 0])).sum(axis=0); my = (wd * (aE * J[0, 1] + aN * J[1, 1])).sum(axis=0)
         else:
@@ -460,6 +480,10 @@ class Calib(object):
                 mx = mx - ws * (fE * J[0, 0] + fN * J[1, 0]); my = my - ws * (fE * J[0, 1] + fN * J[1, 1])
             else:
                 m = m + ws * self.quad_term(quad, qE, qN)
+        if L is not None:
+            v = np.empty(n_); g_ = np.ascontiguousarray(grid, float)
+            L.render_map(ci(n_), cp(sE), cp(sN), ci(len(w)), cp(w), cp(dE), cp(dN), cd(self.gs), cd(self.rga), ci(self.ng), cp(g_), ci(0), cp(v), cp(z), cp(z))
+            return (m + v).reshape(2 * half + 1, 2 * half + 1)
         ng = self.ng; P2 = grid.reshape(ng, ng); gx = (uE + self.rga) / self.gs; gy = (uN + self.rga) / self.gs; q = np.arange(-1, 3)
         inn = None
         if not grad:

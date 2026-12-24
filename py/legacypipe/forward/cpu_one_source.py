@@ -18,7 +18,7 @@ from tractor import ProfileGalaxy, PointSource, LinearPhotoCal
 SO = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_one_source.so')
 def build():
     import subprocess
-    subprocess.check_call(['gcc', '-O3', '-march=x86-64-v3', '-ffast-math', '-fopenmp-simd', '-shared', '-fPIC', '-o', SO + '.new', SO.replace('_one_source.so', 'one_source.c'), SO.replace('_one_source.so', 'fp_render.c'), '-lmvec', '-lm']); os.replace(SO + '.new', SO)
+    subprocess.check_call(['gcc', '-O3', '-march=x86-64-v3', '-ffast-math', '-fopenmp-simd', '-shared', '-fPIC', '-o', SO + '.new', SO.replace('_one_source.so', 'one_source.c'), SO.replace('_one_source.so', 'fp_render.c'), SO.replace('_one_source.so', 'coadd_accum.c'), '-lmvec', '-lm']); os.replace(SO + '.new', SO)
 
 def _load():
     if os.environ.get('LEGACYPIPE_FORWARD_NOLIB') or not os.path.exists(SO): return None
