@@ -60,17 +60,21 @@ class Outer(object):
         """HALO: r and convolved light times r^2.7 (to 22 arcsec).  POLAR_<typ>: convolved over unconvolved light, function of (dx, dy) in the detector frame;
         1 beyond 22 arcsec."""
         key = (round(float(fwhm), 3), round(float(beta), 2), typ)
-        if key not in self._cv:
-            from scipy.interpolate import RegularGridInterpolator
-            a = np.arange(-130, 131) * 0.2; X, Y = np.meshgrid(a, a); r = np.hypot(X, Y); a2 = (key[0] / 2.) ** 2 / (2. ** (1. / key[1]) - 1.); K = (1. + r ** 2 / a2) ** -key[1]; K[r > 6.] = 0.
-            s = (self.halo(r) if typ is None else self.polar_at(X, Y, np.maximum(r, 1e-3), typ)) * self._inner(r, self.R[0]); f = lambda M: np.fft.rfft2(np.fft.ifftshift(M)); n = s.shape
-            c = np.fft.irfft2(np.fft.rfft2(s) * f(K / K.sum()), n)
-            if typ is None:            # HALO may pass through zero: the convolved profile itself, not a ratio
-                q = r.ravel() < 22.; i = np.rint(r / 0.1).astype(int).ravel()[q]; m = np.bincount(i); o = m > 0; x = np.bincount(i, weights=r.ravel()[q])[o] / m[o]
-                self._cv[key] = (x, np.bincount(i, weights=c.ravel()[q])[o] / m[o] * np.maximum(x, .1) ** 2.7); return self._cv[key]
-            g = np.where((np.abs(s) > 1e-3 * np.abs(s).max() * (np.maximum(r, 1.) / 1.) ** -4.), c / np.where(s == 0, 1., s), 1.); g = np.clip(g, 0.5, 2.); w = np.clip((22. - r) / 4., 0., 1.); g = 1. + w * (g - 1.)
+        if key not in self._cv and typ is not None:
+            # 0.5 MB for every exposure and detector type: in a runbrick job one copy for all processes (shared.py)
+            from scipy.interpolate import RegularGridInterpolator; from legacypipe.forward import shared
+            a = np.arange(-130, 131) * 0.2; g = shared.arrays('outer-%s-%.3f-%.2f-%s' % ((self.fn,) + key), lambda: dict(g=self._ratio(key, typ)))['g']
             self._cv[key] = RegularGridInterpolator((a, a), g, bounds_error=False, fill_value=1.)
+        elif key not in self._cv: self._cv[key] = self._ratio(key, typ)
         return self._cv[key]
+    def _ratio(self, key, typ):
+        a = np.arange(-130, 131) * 0.2; X, Y = np.meshgrid(a, a); r = np.hypot(X, Y); a2 = (key[0] / 2.) ** 2 / (2. ** (1. / key[1]) - 1.); K = (1. + r ** 2 / a2) ** -key[1]; K[r > 6.] = 0.
+        s = (self.halo(r) if typ is None else self.polar_at(X, Y, np.maximum(r, 1e-3), typ)) * self._inner(r, self.R[0]); f = lambda M: np.fft.rfft2(np.fft.ifftshift(M)); n = s.shape
+        c = np.fft.irfft2(np.fft.rfft2(s) * f(K / K.sum()), n)
+        if typ is None:            # HALO may pass through zero: the convolved profile itself, not a ratio
+            q = r.ravel() < 22.; i = np.rint(r / 0.1).astype(int).ravel()[q]; m = np.bincount(i); o = m > 0; x = np.bincount(i, weights=r.ravel()[q])[o] / m[o]
+            return x, np.bincount(i, weights=c.ravel()[q])[o] / m[o] * np.maximum(x, .1) ** 2.7
+        g = np.where((np.abs(s) > 1e-3 * np.abs(s).max() * (np.maximum(r, 1.) / 1.) ** -4.), c / np.where(s == 0, 1., s), 1.); g = np.clip(g, 0.5, 2.); w = np.clip((22. - r) / 4., 0., 1.); return 1. + w * (g - 1.)
     def halo_conv(self, r, fwhm, beta):
         v = self.halo(r)
         if not self.conv: return v

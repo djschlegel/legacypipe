@@ -214,6 +214,15 @@ def returns(f, mp):
     """The function f for a pool: its arrays come back through shared memory.  Without a pool (one process, or inside a worker) f itself"""
     return _Returns(f) if getattr(mp, 'pool', None) is not None and on() else f
 
+_trimmed = [0.]
+def trim(every=200.):
+    """Give free memory of this process back to the system, once per "every" seconds.  Without it a worker that fits blobs of very different size for an hour holds twice what it uses"""
+    t = time.time()
+    if t - _trimmed[0] > every:
+        _trimmed[0] = t
+        try: _libc.malloc_trim(0)
+        except AttributeError: pass
+
 def share_tims(tims):
     """Pixels, errors and masks of the images of a brick, called by runbrick at the start of every stage"""
     if not tims or not on():

@@ -2579,6 +2579,8 @@ def _bounce_one_blob(X):
                                (result.by0 >= y0) * (result.by0 < y1))
                 debug('Blob_unique cut kept', len(result), 'of', ntot, 'sources')
 
+        from legacypipe.forward import shared
+        shared.trim()
         return dict(brickname=brickname, iblob=iblob, result=result)
 
     except QuitNowException as q:
