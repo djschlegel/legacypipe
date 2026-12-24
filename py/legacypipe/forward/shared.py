@@ -94,7 +94,7 @@ def pickled(key, build):
 #   returns(f, mp)      (the function f as it is given to the pool) are written by the worker to the directory of start(); the main process maps the file and removes it, so the memory is free when the
 #                       array is no longer used.
 # In a file (stage pickles, checkpoints) such an array is written as an ordinary one.
-import ctypes, mmap, weakref
+import ctypes, mmap, time, weakref
 from multiprocessing.reduction import ForkingPickler
 
 class SharedArray(np.ndarray):
@@ -115,6 +115,24 @@ def _map(fd, size, offset=0, private=False):
     b = (ctypes.c_char * size).from_address(p); weakref.finalize(b, _libc.munmap, p, size)
     return b
 
+# Results that the main process has received and not yet used.  When the workers are faster than it is, these pile up (they are mapped, not yet read, so no
+# process shows them in its memory): above LIMIT bytes the main process makes the file "full", and a worker with a new result waits, 30 s at most.
+LIMIT = float(os.environ.get('LEGACYPIPE_FORWARD_RESULTS_GB', 8)) * 1e9
+_held = [0, False]; import threading; _lock = threading.RLock()
+
+def _account(n):
+    with _lock:
+        _held[0] += n; full = _held[0] > (0.7 if _held[1] else 1.) * LIMIT
+        if full == _held[1]: return
+        _held[1] = full; p = os.path.join(os.environ.get(ENV) or ROOT, 'full')
+        try:
+            if full: open(p, 'w').close()
+            else: os.unlink(p)
+        except OSError: pass
+
+def _hold(m, n):
+    _account(n); weakref.finalize(m, _account, -n)
+
 def _open(path, dtype, shape, once, offset=0):
     dt = np.dtype(dtype); n = int(np.prod(shape)); fd = os.open(path, os.O_RDWR)
     try:
@@ -122,6 +140,7 @@ def _open(path, dtype, shape, once, offset=0):
         m = _map(fd, n * dt.itemsize, offset, not once)
     finally:
         os.close(fd)
+    if once: _hold(m, n * dt.itemsize)
     return np.frombuffer(m, dtype=dt, count=n).reshape(shape)
 
 def _reduce(a):
@@ -163,6 +182,8 @@ def result(a):
     d = os.environ.get(ENV)
     if a is None or not on() or a.size * a.itemsize < (1 << 20) or not os.path.isdir(d):
         return a
+    t = time.time()
+    while os.path.exists(os.path.join(d, 'full')) and time.time() - t < 30.: time.sleep(0.02)
     fd, path = tempfile.mkstemp(prefix='result-', dir=d)
     try:
         _put(fd, a)

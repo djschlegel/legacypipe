@@ -239,6 +239,16 @@ def sed_inputs(color):
 
 def color_key(color):
     '''Hashable key of a source color, for caches; a source with its own Gaia BP/RP spectrum has its own key.'''
+    d = getattr(color, '__dict__', None)
+    if d is None:
+        return _color_key(color)
+    # kept with the color; the spectrum and BP-RP are attached after it is made
+    k = d.get('_key')
+    if k is None or k[0] is not d.get('xpid') or k[1] is not d.get('bprp'):
+        k = color._key = (d.get('xpid'), d.get('bprp'), _color_key(color))
+    return k[2]
+
+def _color_key(color):
     return tuple(None if not np.isfinite(v) else round(v, 3) for v in sed_inputs(color)) + (getattr(color, 'xpid', None),)
 
 def source_sed(cal, color):
@@ -339,7 +349,30 @@ class FpAstromCorr(object):
             dn += L * eta
         return de, dn
 
+    def _tables(self):
+        # arguments of astrom_delta (one_source.c), or False without the library
+        from legacypipe.forward import cpu_one_source as c1
+        import ctypes
+        L = c1.LIB
+        if L is None or not hasattr(L, 'astrom_delta'):
+            self._ct = False
+            return False
+        i, d = ctypes.c_int, ctypes.c_double
+        T = [np.ascontiguousarray(a, t) for a, t in ((self.tot, np.float32), (self.refr, float), (self.jinv, float), (self.lat, float))]
+        out = np.zeros(2)
+        self._ct = (L.astrom_delta, T, d, (c1._p(T[0]), i(self.tot.shape[1]), i(self.tot.shape[2]), d(self.f0), d(self.fstep)),
+                    (c1._p(T[1]), c1._p(T[2]), i(self.refr.shape[1]), i(self.refr.shape[2]), d(self.c0), d(self.cstep)), c1._p(T[3]), (d(self.rb), d(self.db)), out, c1._p(out), [i(0), i(1), i(2)])
+        return self._ct
+
     def delta_pix(self, x, y, color=None, ra=None, dec=None):
+        t = self.__dict__.get('_ct')
+        if t is None:
+            t = self._tables()
+        if t:
+            f, _, d, a, b, lat, bore, out, po, n = t
+            A, B = (0., 0.) if color is None else self._scalars(color)
+            f(d(x), d(y), *a, n[0 if color is None else 1 if ra is None else 2], *b, d(A), d(B), lat, d(0. if ra is None else math.radians(ra)), d(0. if dec is None else math.radians(dec)), *bore, po)
+            return float(out[0]), float(out[1])
         I = self._interp
         dx = float(I(self.tot[0], x, y, self.f0, self.fstep))
         dy = float(I(self.tot[1], x, y, self.f0, self.fstep))

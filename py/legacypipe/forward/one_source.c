@@ -93,3 +93,41 @@ void normal(int nprof, int npos, int ny, int nx, const float *S, const float *pi
         }
     }
 }
+
+/* Transform of a mixture of centered Gaussians at the frequencies v (evenly spaced from 0) and w: tractor's gaussian_fourier_transform_zero_mean.  Along a
+   row each Gaussian follows from its neighbor by two multiplications.  Returns -1 for more than 64 Gaussians. */
+int mog_ft(int K, const double *amp, const double *var, int nv, const double *v, int nw, const double *w, double *out) {
+    const double t = -2. * M_PI * M_PI, h = nv > 1 ? v[1] : 0.; double q[64], A[64], B[64], D[64]; if (K > 64) return -1;
+    for (int k = 0; k < K; k++) { A[k] = t * var[4 * k] * h * h; B[k] = 2. * t * var[4 * k + 1] * h; D[k] = t * var[4 * k + 3]; q[k] = exp(2. * A[k]); }
+    for (int j = 0; j < nw; j++) {
+        double e[64], r[64], *o = out + (long) j * nv; const double y = w[j];
+        #pragma omp simd
+        for (int k = 0; k < K; k++) { e[k] = amp[k] * exp(D[k] * y * y); r[k] = exp(A[k] + B[k] * y); }
+        for (int i = 0; i < nv; i++) {
+            double s = 0.;
+            #pragma omp simd reduction(+:s)
+            for (int k = 0; k < K; k++) { s += e[k]; e[k] *= r[k]; r[k] *= q[k]; }
+            o[i] = s;
+        }
+    }
+    return 0;
+}
+
+static inline double bil_f(const float *m, int nx, int ix, int iy, double tx, double ty) { const float *p = m + (long) iy * nx + ix; return (1 - tx) * (1 - ty) * p[0] + tx * (1 - ty) * p[1] + (1 - tx) * ty * p[nx] + tx * ty * p[nx + 1]; }
+static inline double bil_d(const double *m, int nx, int ix, int iy, double tx, double ty) { const double *p = m + (long) iy * nx + ix; return (1 - tx) * (1 - ty) * p[0] + tx * (1 - ty) * p[1] + (1 - tx) * ty * p[nx] + tx * ty * p[nx + 1]; }
+static inline void node(double x, double y, double x0, double step, int nx, int ny, int *ix, int *iy, double *tx, double *ty) {
+    double fx = (x - x0) / step, fy = (y - x0) / step; fx = fx > 0. ? fx : 0.; fy = fy > 0. ? fy : 0.; if (fx > nx - 1.000001) fx = nx - 1.000001; if (fy > ny - 1.000001) fy = ny - 1.000001;
+    *ix = (int) fx; *iy = (int) fy; *tx = fx - *ix; *ty = fy - *iy;
+}
+/* fpcalib.FpAstromCorr.delta_pix: tot (2, fny, fnx) [pixel]; for a source with a color (chrom) refr (2, ny, nx), jinv (4, ny, nx), its two numbers A, B, and ra, dec, rb, db [rad] */
+void astrom_delta(double x, double y, const float *tot, int fny, int fnx, double f0, double fstep, int chrom, const double *refr, const double *jinv, int ny, int nx, double c0, double cstep,
+                  double A, double B, const double *lat, double ra, double dec, double rb, double db, double *out) {
+    int ix, iy; double tx, ty; long n = (long) fny * fnx; node(x, y, f0, fstep, fnx, fny, &ix, &iy, &tx, &ty); out[0] = bil_f(tot, fnx, ix, iy, tx, ty); out[1] = bil_f(tot + n, fnx, ix, iy, tx, ty);
+    if (!chrom) return;
+    n = (long) ny * nx; node(x, y, c0, cstep, nx, ny, &ix, &iy, &tx, &ty); double de = A * bil_d(refr, nx, ix, iy, tx, ty), dn = A * bil_d(refr + n, nx, ix, iy, tx, ty);
+    if (B != 0. && chrom > 1) {
+        double c = sin(db) * sin(dec) + cos(db) * cos(dec) * cos(ra - rb), xi = cos(dec) * sin(ra - rb) / c * 180. / M_PI, eta = (cos(db) * sin(dec) - sin(db) * cos(dec) * cos(ra - rb)) / c * 180. / M_PI, r2 = xi * xi + eta * eta;
+        double L = B * (lat[0] + lat[1] * r2 + lat[2] * r2 * r2); de += L * xi; dn += L * eta;
+    }
+    out[0] += bil_d(jinv, nx, ix, iy, tx, ty) * de + bil_d(jinv + n, nx, ix, iy, tx, ty) * dn; out[1] += bil_d(jinv + 2 * n, nx, ix, iy, tx, ty) * de + bil_d(jinv + 3 * n, nx, ix, iy, tx, ty) * dn;
+}

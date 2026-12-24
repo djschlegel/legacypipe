@@ -10,7 +10,7 @@ The inner loops are in one_source.c (and those of the PSF fitter fp_psf6.py in f
   python -m legacypipe.forward.cpu_one_source --build
 Without it (or with $LEGACYPIPE_FORWARD_NOLIB set) the same is done in numpy, several times slower.
 """
-import os, ctypes
+import os, ctypes, math
 import numpy as np
 from scipy import fft as sfft
 from tractor import ProfileGalaxy, PointSource, LinearPhotoCal
@@ -26,7 +26,19 @@ def _load():
     except OSError: return None
     L.dchisq.restype = ctypes.c_double
     return L
-LIB = _load(); _i = ctypes.c_int; _f = ctypes.c_float; _p = lambda a: a.ctypes.data_as(ctypes.c_void_p)
+LIB = _load(); _i = ctypes.c_int; _f = ctypes.c_float; _v = ctypes.c_void_p
+def _p(a): return _v(a.__array_interface__['data'][0])          # the caller holds the array until the function returns
+
+def _fast_ft():
+    """Tractor's transform of a mixture of Gaussians by mog_ft (the same to 1e-13)"""
+    from tractor import mp_fourier
+    if LIB is None or not hasattr(LIB, 'mog_ft') or hasattr(mp_fourier, '_slow_ft'): return
+    slow = mp_fourier._slow_ft = mp_fourier.gaussian_fourier_transform_zero_mean
+    def ft(amp, var, v, w, out):
+        amp, var, v, w = [np.ascontiguousarray(a, np.float64) for a in (amp, var, v, w)]
+        if out.dtype != np.float64 or not out.flags.c_contiguous or v[0] != 0. or LIB.mog_ft(_i(len(amp)), _p(amp), _p(var), _i(len(v)), _p(v), _i(len(w)), _p(w), _p(out)) != 0: slow(amp, var, v, w, out)
+    mp_fourier.gaussian_fourier_transform_zero_mean = ft
+_fast_ft()
 
 _grid = {}
 def _freq(n):
@@ -36,8 +48,14 @@ def _freq(n):
     return _grid[n]
 
 def _lanczos(d):
-    x = np.arange(-3, 4) + d; o = np.zeros(7); k = (x != 0) & (np.abs(x) < 3); p = np.pi * x[k]; o[k] = 3. * np.sin(p) * np.sin(p / 3.) / p ** 2; o[x == 0] = 1.
-    return (o / o.sum()).astype(np.float32)
+    d = float(d); o = []
+    for i in range(-3, 4):
+        x = i + d
+        if x == 0.: o.append(1.)
+        elif abs(x) < 3.: p = math.pi * x; o.append(3. * math.sin(p) * math.sin(p / 3.) / p ** 2)
+        else: o.append(0.)
+    s = math.fsum(o)
+    return np.array([v / s for v in o], np.float32)
 
 def _shift(G, y0, y1, x0, x1, dx, dy):
     """G (..., n, n) moved by (dx, dy) pixels (whole pixels and a fraction), on rows y0:y1 and columns x0:x1; zero outside G."""
