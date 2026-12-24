@@ -6,7 +6,7 @@ handled by itself, only on the pixels that count, and only the normal equations 
 galaxy profiles as mixtures of Gaussians, transformed, times the transform of the PSF (small Gaussians) or convolved with its Gaussian approximation
 (large ones), moved by a fraction of a pixel with the Lanczos-3 kernel.
 
-The inner loops are in one_source.c.  Build the library once per system with
+The inner loops are in one_source.c (and those of the PSF fitter fp_psf6.py in fp_render.c, in the same library).  Build the library once per system with
   python -m legacypipe.forward.cpu_one_source --build
 Without it (or with $LEGACYPIPE_FORWARD_NOLIB set) the same is done in numpy, several times slower.
 """
@@ -18,7 +18,7 @@ from tractor import ProfileGalaxy, PointSource, LinearPhotoCal
 SO = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_one_source.so')
 def build():
     import subprocess
-    subprocess.check_call(['gcc', '-O3', '-march=x86-64-v3', '-ffast-math', '-fopenmp-simd', '-shared', '-fPIC', '-o', SO + '.new', SO.replace('_one_source.so', 'one_source.c'), '-lm']); os.replace(SO + '.new', SO)
+    subprocess.check_call(['gcc', '-O3', '-march=x86-64-v3', '-ffast-math', '-fopenmp-simd', '-shared', '-fPIC', '-o', SO + '.new', SO.replace('_one_source.so', 'one_source.c'), SO.replace('_one_source.so', 'fp_render.c'), '-lmvec', '-lm']); os.replace(SO + '.new', SO)
 
 def _load():
     if os.environ.get('LEGACYPIPE_FORWARD_NOLIB') or not os.path.exists(SO): return None

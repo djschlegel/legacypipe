@@ -6,7 +6,8 @@
   from (RCENX, RCENY) (HDU RADIAL); EDGE: one value per bin of columns and one per bin of rows, the same for all CCDs
   (HDUs EDGECOL, EDGEROW); MAP: mean star residual per CCD in bins of BINNING pixels, bilinear (HDU MAP).
 The per-interval and per-night terms of each CCD and the color terms (HDU COLOR) are copied from the fit.
-Reader: legacypipe.forward.fp_static.StaticModel.      usage: python -m legacypipe.forward.fp_distort_joint FIT.fits OUT.fits"""
+Reader: legacypipe.forward.fp_static.StaticModel.      usage: python -m legacypipe.forward.fp_distort_joint FIT.fits OUT.fits [MAPBIN]
+MAPBIN: bins of MAP in pixels (default 64); a fit with finer bins (fp_distort --bin 16, for the detector maps) is averaged to it."""
 import sys, os, numpy as np
 from astropy.io import fits
 
@@ -19,11 +20,16 @@ def main():
         CD[c] = np.array([[AX[c, 1] / XS, AX[c, 2] / YS], [AY[c, 1] / XS, AY[c, 2] / YS]]) / 3600.
         q0 = np.array([AX[c, 0] - AX[c, 1] * XC / XS - AX[c, 2] * YC / YS, AY[c, 0] - AY[c, 1] * XC / XS - AY[c, 2] * YC / YS]); CRP[c] = -np.linalg.solve(CD[c] * 3600., q0)
     QX = PX[:, od].copy(); QY = PY[:, od].copy(); QX[:, :3] -= AX; QY[:, :3] -= AY; RN = F['RESN'].data; MAP = np.where(RN[:, None] >= 20, F['RESMAP'].data, 0.).astype('f4'); G = F['FPOLY'].data
+    k_ = max(1, (int(sys.argv[3]) if len(sys.argv) > 3 else 64) // h['BINNING'])
+    if k_ > 1:      # average of the fine bins, weighted by their numbers of stars
+        n_ = F['RESN'].data.astype('f8'); m_ = np.where(n_[:, None] > 0, F['RESMAP'].data, 0.) * n_[:, None]; c_, ny, nx = n_.shape; ny //= k_; nx //= k_
+        RN = n_[:, :ny * k_, :nx * k_].reshape(c_, ny, k_, nx, k_).sum((2, 4)); MAP = m_[:, :, :ny * k_, :nx * k_].reshape(c_, 2, ny, k_, nx, k_).sum((3, 5)) / np.maximum(RN, 1)[:, None]
+        MAP = np.where(RN[:, None] >= 20, MAP, 0.).astype('f4'); RN = RN.astype(F['RESN'].data.dtype)
     ho = fits.Header()
     for kk in ('CAMERA', 'BAND', 'FORM', 'XC', 'XS', 'YC', 'YS', 'SCALE', 'STRETCH1', 'STRETCH2', 'STRETCH3', 'KDCR', 'KTAN3', 'KLAT1', 'KLAT3', 'COLREF', 'LAMBDA', 'PRESSURE', 'TEMPER', 'NWEATHER', 'NEXP', 'GAIADR', 'NSTAR', 'GMAX', 'EXPDEG', 'RFIELD',
                'RMSX', 'RMSY', 'ORIGINX', 'ORIGINY', 'ORIGCCD', 'ORIGPX', 'ORIGPY', 'PTSOURCE', 'RSCALE', 'RCENX', 'RCENY', 'EDGEBIN'):
         if kk in h: ho[kk] = (h[kk], h.comments[kk])
-    ho['FDEGREE'] = (h['FPDEG'], 'degree of the function G'); ho['BINNING'] = (h['BINNING'], '[pixel] bins of MAP'); ho['PIXZERO'] = (0, 'pixel coordinates count from 0 (tractor convention)'); ho['SOURCE'] = os.path.basename(fn)
+    ho['FDEGREE'] = (h['FPDEG'], 'degree of the function G'); ho['BINNING'] = (h['BINNING'] * k_, '[pixel] bins of MAP'); ho['PIXZERO'] = (0, 'pixel coordinates count from 0 (tractor convention)'); ho['SOURCE'] = os.path.basename(fn)
     for s_ in __doc__.split('\n')[1:9]: ho['COMMENT'] = s_[:72]
     ho['COMMENT'] = 'Order: q from CCDS; f = q + DPOLY + G(q) + RADIAL + EDGE + MAP; then color,'; ho['COMMENT'] = 'interval and night terms as in the fit.'
     hd = [fits.PrimaryHDU(header=ho),

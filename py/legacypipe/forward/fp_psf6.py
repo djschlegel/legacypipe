@@ -509,6 +509,33 @@ def psf_sums(P0, prm, W=None):
             hb = nb * PIX / 2.; out[key] += np.sum(w0[(np.abs(wE) <= hb) & (np.abs(wN) <= hb)]) * scw
     return {k: float(v) for k, v in out.items()}
 
+def _lib():
+    """The compiled inner loops (fp_render.c, in the library of cpu_one_source.py), or None: then numpy does the same, 20 times slower."""
+    if 'clib' not in CTX:
+        import ctypes
+        from legacypipe.forward import cpu_one_source as c1
+        L = c1.LIB; CTX['clib'] = L if L is not None and hasattr(L, 'render_map') else None
+        if CTX['clib'] is not None: L.operator_map.restype = ctypes.c_long
+        else: print('fp_psf6: no compiled library (python -m legacypipe.forward.cpu_one_source --build); slow numpy loops', flush=True)
+    return CTX['clib']
+
+class _Workers(object):
+    """Pool for work per star: threads when the compiled loops are there (they run outside Python's lock, and nothing is copied between processes:
+    with 20 to 60 GB in the parent, starting processes and returning their results cost more than the work), processes otherwise."""
+    def __init__(self, nproc):
+        from multiprocessing import get_context; from multiprocessing.pool import ThreadPool
+        self.P = ThreadPool(min(nproc, 16)) if _lib() is not None else get_context('fork').Pool(nproc, initializer=_pool_threads, initargs=(nproc,))
+    def __enter__(self): return self.P
+    def __exit__(self, *x): self.P.terminate()
+
+def _bins(wts, dE, dN):
+    wts = np.asarray(wts, float); keep = wts > 0
+    return [np.ascontiguousarray(v) for v in (wts[keep], np.asarray(dE, float)[keep], np.asarray(dN, float)[keep])]
+
+def _cargs():
+    import ctypes
+    return ctypes.c_int, ctypes.c_double, (lambda v: v.ctypes.data_as(ctypes.c_void_p))
+
 def ana_render(fx, fy, J, wts, dE, dN, prm, sk2=None, grad=False):
     """The analytic profile of a star on its stamp: SED-weighted sum over wavelength bins, each displaced by
     (dE, dN); with grad=True also d/d(fx), d/d(fy).  Evaluated at every stamp pixel, so it covers the wings."""
@@ -517,6 +544,13 @@ def ana_render(fx, fy, J, wts, dE, dN, prm, sk2=None, grad=False):
     s2 = 1. if sk2 is None else np.asarray(sk2, float)[keep][:, None]
     ox = (PX - fx).ravel(); oy = (PY - fy).ravel()
     sE = J[0, 0] * ox + J[0, 1] * oy; sN = J[1, 0] * ox + J[1, 1] * oy
+    L = _lib()
+    if L is not None:
+        ci, cd, cp = _cargs(); w_, eE, eN = np.ascontiguousarray(w_), dE_ + prm[6], dN_ + prm[7]; fwhm, beta, fw, aw, bw, norm = prm[:6]; q = len(sE)
+        a2 = (fwhm / (2. * np.sqrt(2. ** (1. / beta) - 1.))) ** 2 * (np.ones(len(w_)) if sk2 is None else s2.ravel()); c1 = norm * PIX ** 2 * (1. - fw) * (beta - 1.) / (np.pi * a2); c2 = norm * PIX ** 2 * fw * (bw - 1.) / (np.pi * aw ** 2)
+        m, gE, gN = np.empty(q), np.empty(q if grad else 1), np.empty(q if grad else 1)
+        L.render_ana(ci(q), cp(sE), cp(sN), ci(len(w_)), cp(w_), cp(eE), cp(eN), cp(c1), cp(a2), cd(beta), cd(c2), cd(aw ** 2), cd(bw), ci(int(grad)), cp(m), cp(gE), cp(gN))
+        return (m, gE * J[0, 0] + gN * J[1, 0], gE * J[0, 1] + gN * J[1, 1]) if grad else m
     uE = sE[None, :] - dE_[:, None] - prm[6]; uN = sN[None, :] - dN_[:, None] - prm[7]      # prm[6:8]: center offset (E, N)
     r2 = uE ** 2 + uN ** 2
     if not grad:
@@ -593,12 +627,17 @@ def set_outer(stars):
         f_, b_, w_, aw_, bw_, n_ = an_[:6]; a2_ = (f_ / 2. / np.sqrt(2. ** (1. / b_) - 1.)) ** 2
         return n_ * PIX ** 2 * ((1. - w_) * (b_ - 1.) / (np.pi * a2_) * (1. + r2 / a2_) ** (-b_) + w_ * (bw_ - 1.) / (np.pi * aw_ ** 2) * (1. + r2 / aw_ ** 2) ** (-bw_))
     for s in stars:
-        ox = (PX - s['fx']).ravel(); oy = (PY - s['fy']).ravel(); J = s['J']; E = J[0, 0] * ox + J[0, 1] * oy; N = J[1, 0] * ox + J[1, 1] * oy; w = outer_window(np.hypot(E, N)); m = np.zeros(len(ox)); k = w > 0
-        tt = fp_outer.field_tel(s['xi'], s['eta'], q0); fac = O.field_factor(np.hypot(*tt), s['ccd'])
-        m[k] = w[k] * PIX ** 2 * O.density(E[k], N[k], up_pa(s['ra'], s['dec'], (G['rb'], G['db']), q0), fw, be, ox[k], oy[k], s['ccd'], tt, fac)
-        if CTX.get('oedge'): m[k] += w[k] * CTX['oedge'] * ((E[k] ** 2 + N[k] ** 2) / 16.) ** -3.5
-        if an_ is not None and fac != 1.: m[k] += w[k] * (fac - 1.) * wing_(E[k] ** 2 + N[k] ** 2)
-        s['mo'] = m.astype(np.float32)
+        # the slow part (density) depends on the position and the core profile only: kept until one of them changes
+        ck = (s['fx'], s['fy'], fw, be, q0, tuple(np.ravel(s['J'])), getattr(O, 'spk', None)); c_ = s.get('_mo0')
+        if c_ is None or c_[0] != ck:
+            ox = (PX - s['fx']).ravel(); oy = (PY - s['fy']).ravel(); J = s['J']; E = J[0, 0] * ox + J[0, 1] * oy; N = J[1, 0] * ox + J[1, 1] * oy; w = outer_window(np.hypot(E, N)); k = np.flatnonzero(w > 0)
+            tt = fp_outer.field_tel(s['xi'], s['eta'], q0); fac = O.field_factor(np.hypot(*tt), s['ccd'])
+            m0 = w[k] * PIX ** 2 * O.density(E[k], N[k], up_pa(s['ra'], s['dec'], (G['rb'], G['db']), q0), fw, be, ox[k], oy[k], s['ccd'], tt, fac)
+            c_ = s['_mo0'] = (ck, k, m0, w[k], E[k] ** 2 + N[k] ** 2, fac)
+        _, k, v, wk_, r2_, fac = c_
+        if CTX.get('oedge'): x_ = 16. / r2_; v = v + wk_ * CTX['oedge'] * (x_ * x_ * x_ * np.sqrt(x_))
+        if an_ is not None and fac != 1.: v = v + wk_ * (fac - 1.) * wing_(r2_)
+        m = np.zeros(PX.size, np.float32); m[k] = v; s['mo'] = m
     x = np.arange(-RNORM, RNORM + 1e-6, 0.05); X, Y = np.meshgrid(x, x); r = np.hypot(X, Y); k = (r <= RNORM) & (r > RCORE - a.taper); t = [None] if not O.polar else [next(c for c, v in O.type.items() if v == ty) for ty in O.polar]
     CTX['oenc'] = float(np.mean([np.sum(outer_window(r[k]) * O.density(X[k], Y[k], 0., fw, be, X[k], Y[k], c_)) * 0.05 ** 2 for c_ in t]))
     CTX['oenc'] += CTX.get('oedge', 0.) / PIX ** 2 * float(np.sum(outer_window(r[k]) * (r[k] ** 2 / 16.) ** -3.5) * 0.05 ** 2)
@@ -676,6 +715,13 @@ def operator(fx, fy, J, wts, dE, dN, grid=None):
     wts = wts[keep]; dE = np.asarray(dE, float)[keep]; dN = np.asarray(dN, float)[keep]
     ox = (PX - fx).ravel(); oy = (PY - fy).ravel()
     sE = J[0, 0] * ox + J[0, 1] * oy; sN = J[1, 0] * ox + J[1, 1] * oy      # arcsec
+    L = _lib()
+    if L is not None:
+        ci, cd, cp = _cargs(); w_, eE, eN = _bins(wts, dE, dN); q = len(sE); cap = 16 * q * len(w_); ptr = np.empty(q + 1, np.int32); col = np.empty(cap, np.int32); val = np.empty(cap); T_ = np.ascontiguousarray(TAPER, float)
+        import ctypes
+        nz = L.operator_map(ci(q), cp(sE), cp(sN), ci(len(w_)), cp(w_), cp(eE), cp(eN), cd(GSA), cd(RGA), ci(NG), cp(T_), ctypes.c_long(cap), cp(ptr), cp(col), cp(val), cp(np.zeros(NP)))
+        assert nz >= 0
+        return sp.csr_matrix((val[:nz].copy(), col[:nz].copy(), ptr), shape=(n * n, NP))
     gx = (sE[None, :] - dE[:, None] + RGA) / GSA; gy = (sN[None, :] - dN[:, None] + RGA) / GSA
     q = np.arange(-1, 3)
     jx = np.floor(gx).astype(int)[..., None] + q; jy = np.floor(gy).astype(int)[..., None] + q
@@ -797,6 +843,11 @@ def render(fx, fy, J, wts, dE, dN, P, grad=False, grid=None):
     wts = wts[keep]; dE = np.asarray(dE, float)[keep]; dN = np.asarray(dN, float)[keep]
     ox = (PX - fx).ravel(); oy = (PY - fy).ravel()
     sE = J[0, 0] * ox + J[0, 1] * oy; sN = J[1, 0] * ox + J[1, 1] * oy
+    L = _lib()
+    if L is not None:
+        ci, cd, cp = _cargs(); w_, eE, eN = _bins(wts, dE, dN); q = len(sE); P2 = np.ascontiguousarray(P2, float); m, gX, gY = np.empty(q), np.empty(q if grad else 1), np.empty(q if grad else 1)
+        L.render_map(ci(q), cp(sE), cp(sN), ci(len(w_)), cp(w_), cp(eE), cp(eN), cd(GSA), cd(RGA), ci(NG), cp(P2), ci(int(grad)), cp(m), cp(gX), cp(gY))
+        return (m, -(gX * J[0, 0] + gY * J[1, 0]) / GSA, -(gX * J[0, 1] + gY * J[1, 1]) / GSA) if grad else m
     gx = (sE[None, :] - dE[:, None] + RGA) / GSA; gy = (sN[None, :] - dN[:, None] + RGA) / GSA   # (K, npix)
     q = np.arange(-1, 3)
     jx = np.floor(gx).astype(int)[..., None] + q; jy = np.floor(gy).astype(int)[..., None] + q   # (K, npix, 4)
@@ -952,7 +1003,12 @@ def astro_map_at(xi, eta, ccd=None):
     if m[0] == 'gp':
         xy, sol = m[1], m[2]
         P = np.array([xi ** i * eta ** j for i in range(4) for j in range(4 - i)]).T
+        L = _lib(); L = L if L is not None and hasattr(L, 'gp_sum') else None
         for k, (c, al, kfun) in enumerate(sol):
+            if L is not None and hasattr(kfun, 'par'):
+                ci, cd, cp = _cargs(); q = [np.ascontiguousarray(v, float) for v in (xi, eta, xy[:, 0], xy[:, 1], al)]; o = np.empty(len(xi))
+                L.gp_sum(ci(len(xi)), cp(q[0]), cp(q[1]), ci(len(al)), cp(q[2]), cp(q[3]), cp(q[4]), *[cd(float(v)) for v in kfun.par], cp(o)); out[:, k] = P @ c + o
+                continue
             for i0 in range(0, len(xi), 2000):
                 sl = slice(i0, i0 + 2000)
                 out[sl, k] = P[sl] @ c + kfun(xi[sl, None] - xy[None, :, 0], eta[sl, None] - xy[None, :, 1]) @ al
@@ -1614,7 +1670,7 @@ def refit_wings(stars, fs, Pt, var):
         if abs(fw1 - fw0) > 1e-4 or abs(CTX['oedge'] - ed0) > 1e-9: set_outer(stars)                 # its field term scales the wing
         from multiprocessing import get_context
         chunks = [c_ for c_ in np.array_split(np.arange(len(stars)), 4 * a.nproc) if len(c_)]
-        with get_context('fork').Pool(a.nproc, initializer=_pool_threads, initargs=(a.nproc,)) as P:
+        with _Workers(a.nproc) as P:
             for idx, res_ in zip(chunks, P.imap(_rerender, chunks)):
                 for i, ma_ in zip(idx, res_): stars[i]['ma'] = ma_
         print('    wing from the bright stars (%d rings, %.1f to %.1f arcsec): fraction %.4f -> %.4f, constant %+.2e per pixel, edge of the core %+.2e per pixel at 4 arcsec, chi %.2f; light left over / light %s  (%.0f s)' % (len(y_), WP['R'][q][0], WP['R'][-1], fw0, fw1, x_[1] * 1e-8, CTX['oedge'], np.sqrt(np.mean(rs_ ** 2)), ' '.join('%.1f:%+.0f%%' % (np.sqrt(r2_[k]), 100 * rs_[k] * e_[k] / WP['LIGHT'][q][k]) for k in range(0, len(r2_), 5)), time.time() - tw0), flush=True)
@@ -1650,7 +1706,7 @@ def refit_wings(stars, fs, Pt, var):
     CTX['rr'] = (stars, var)
     from multiprocessing import get_context
     chunks = [c_ for c_ in np.array_split(np.arange(len(stars)), 4 * a.nproc) if len(c_)]
-    with get_context('fork').Pool(a.nproc, initializer=_pool_threads, initargs=(a.nproc,)) as P:
+    with _Workers(a.nproc) as P:
         for idx, res_ in zip(chunks, P.imap(_rerender, chunks)):
             for i, ma_ in zip(idx, res_): stars[i]['ma'] = ma_
     print('    wing refit on %i stars, %i pixels outside the aperture: fraction %.4f -> %.4f, index %.3f -> %.3f (wings fall as r^-%.2f); '
@@ -1763,11 +1819,14 @@ def moment_map_image(step=1.0, half=69):
     then xi, `step` arcmin apart, centered on the boresight.  Same weights as at the stars, all fitting stars used."""
     if CTX.get('mom_store') is None: return None
     xy, Mi, vi, sigma = CTX['mom_store']; kd = cKDTree(xy); ax = np.arange(-half, half + 1) * step
-    img = np.zeros((3, len(ax), len(ax)), np.float64)
-    for j, y in enumerate(ax):
-        for i, x in enumerate(ax):
-            img[:, j, i] = moment_at(np.array([x, y]), kd, xy, Mi, vi, sigma)[0]
+    from multiprocessing import get_context
+    CTX['momimg'] = (kd, xy, Mi, vi, sigma, ax)
+    with get_context('fork').Pool(a.nproc, initializer=_pool_threads, initargs=(a.nproc,)) as P: img = np.array(P.map(_moment_row, range(len(ax)), chunksize=2)).transpose(1, 0, 2)
     return img, step, sigma
+
+def _moment_row(j):
+    kd, xy, Mi, vi, sigma, ax = CTX['momimg']
+    return np.array([moment_at(np.array([x, ax[j]]), kd, xy, Mi, vi, sigma)[0] for x in ax]).T
 
 def fit_variant(stars, var, fitset, tag=None, Pt0=None, niter=None, mom=False):
     """One fit stage of the small-scale PSF map (the analytic profile is fixed): build the operators at the stars'
@@ -1784,7 +1843,7 @@ def fit_variant(stars, var, fitset, tag=None, Pt0=None, niter=None, mom=False):
     CTX['ops'] = (stars, var, Pt0)
     chunks = [c for c in np.array_split(np.arange(len(stars)), 4 * a.nproc) if len(c)]
     from multiprocessing import get_context
-    with get_context('fork').Pool(a.nproc, initializer=_pool_threads, initargs=(a.nproc,)) as P:
+    with _Workers(a.nproc) as P:
         for idx, res in zip(chunks, P.imap(_build_ops, chunks)):
             for i, (A_, ma_, f_, sky_, B_, mw_) in zip(idx, res):
                 stars[i]['A'] = A_; stars[i]['ma'] = ma_; stars[i]['f'] = f_; stars[i]['sky'] = sky_
@@ -1825,7 +1884,7 @@ def fit_variant(stars, var, fitset, tag=None, Pt0=None, niter=None, mom=False):
             # more than the work it would save
             npi_ = min(a.nproc, 16)
             chunks_ = [c for c in np.array_split(np.arange(len(fs)), 4 * npi_) if len(c)]
-            with get_context('fork').Pool(npi_, initializer=_pool_threads, initargs=(npi_,)) as P:
+            with _Workers(npi_) as P:
                 res_ = [r_ for part_ in P.map(_acc_inputs, chunks_) for r_ in part_]
             for s_, r_ in zip(fs, res_):
                 if r_[0] is not None: s_['_coo'] = (s_['A'],) + r_[0]      # kept until the operator is rebuilt
@@ -2073,7 +2132,7 @@ def fit_ccd_maps(stars, fitset, Pt, specs):
     tb = time.time()
     CTX['ops'] = (stars, 'chrom', Pt)
     chunks = [c for c in np.array_split(np.arange(len(stars)), 4 * a.nproc) if len(c)]
-    with get_context('fork').Pool(a.nproc, initializer=_pool_threads, initargs=(a.nproc,)) as P:
+    with _Workers(a.nproc) as P:
         for idx, res in zip(chunks, P.imap(_build_ops, chunks)):
             for i, (A_, ma_, f_, sky_, B_, mw_) in zip(idx, res):
                 stars[i]['A'] = A_; stars[i]['ma'] = ma_; stars[i]['f'] = f_; stars[i]['sky'] = sky_
@@ -2413,12 +2472,12 @@ def apply_gp_map(stars, tag, nfold=5):
             cc, t2_, craw, cvar = ccd_astro_fit(res, ci, uv, np.ones(n_, bool), len(cn_)); res = res - np.sum(DA * cc[ci], axis=1); cstore.append((cc, t2_, craw, cvar))
         if a.gp_kernel == 'iso':
             A_, L_, g_ = gp_iso_kernel(xy, res); k0 = A_; rs_ = 1.4826 * np.median(np.abs(res - np.median(res)))
-            kfun = lambda dx, dy, A_=A_, L_=L_, g_=g_: A_ * np.exp(-(np.hypot(dx, dy) / L_) ** g_)
+            kfun = lambda dx, dy, A_=A_, L_=L_, g_=g_: A_ * np.exp(-(np.hypot(dx, dy) / L_) ** g_); kfun.par = (0., 1., 1., A_, L_, g_)
             wins = lambda v_, rs_=rs_: np.clip(v_, -5 * rs_, 5 * rs_)          # outliers do not drive the interpolation
             kpar.append((np.sqrt(A_), L_ * 60., g_))
         elif a.gp_kernel == 'iso2':
             A1_, L1_, g_, A2_, L2_ = gp_iso2_kernel(xy, res); k0 = A1_ + A2_; rs_ = 1.4826 * np.median(np.abs(res - np.median(res)))
-            kfun = lambda dx, dy, A1_=A1_, L1_=L1_, g_=g_, A2_=A2_, L2_=L2_: A1_ * np.exp(-(np.hypot(dx, dy) / L1_) ** g_) + A2_ * np.exp(-(np.hypot(dx, dy) / L2_) ** 2)
+            kfun = lambda dx, dy, A1_=A1_, L1_=L1_, g_=g_, A2_=A2_, L2_=L2_: A1_ * np.exp(-(np.hypot(dx, dy) / L1_) ** g_) + A2_ * np.exp(-(np.hypot(dx, dy) / L2_) ** 2); kfun.par = (A1_, L1_, g_, A2_, L2_, 2.)
             wins = lambda v_, rs_=rs_: np.clip(v_, -5 * rs_, 5 * rs_)
             kpar.append((np.sqrt(A2_), L2_ * 60., 2.)); kpar2.append((np.sqrt(A1_), L1_ * 60., g_))
         else:
@@ -2537,6 +2596,10 @@ def _final_models(idx):
         out.append((u, c, b))
     return out
 
+def _smooth_grid(c_):
+    g_ = CTX['geo'][c_]; xi_, eta_ = g_['node_xi'].ravel(), g_['node_eta'].ravel()
+    return (fp_terms(xi_, eta_, a.deg).T @ CTX['apoly'] + astro_map_at(xi_, eta_, c_)).T.reshape(2, *g_['node_xi'].shape)
+
 def final_pass(stars, Pt, tag):
     """The model of the final state, as the calibration files describe it.  The stage that just ended built its model images
     before its last re-centering and its last updates of the moment map and of the brighter-fatter term.  Here (1) the
@@ -2555,9 +2618,9 @@ def final_pass(stars, Pt, tag):
             co = [[s['eta'] * 60. / stp + nh], [s['xi'] * 60. / stp + nh]]
             s['cm'] = np.array([map_coordinates(p, co, order=1, mode='constant')[0] for p in img]); nm_ += 1
     apoly = CTX['astpoly'] + np.outer(np.eye(NT)[0], CTX['astro_zp']); CTX['smooth_grid'] = {}
-    for c_ in sorted(CTX['geo']):
-        g_ = CTX['geo'][c_]; xi_, eta_ = g_['node_xi'].ravel(), g_['node_eta'].ravel()
-        CTX['smooth_grid'][c_] = (fp_terms(xi_, eta_, a.deg).T @ apoly + astro_map_at(xi_, eta_, c_)).T.reshape(2, *g_['node_xi'].shape)
+    t_ = [tfp, time.time()]; CTX['apoly'] = apoly; cc_ = sorted(CTX['geo'])
+    with _Workers(a.nproc) as P: CTX['smooth_grid'] = dict(zip(cc_, P.map(_smooth_grid, cc_, chunksize=1)))
+    t_.append(time.time())
     ids = CTX.get('amap_ids', set())
     for s in stars:
         if s['half'] >= 2 or id(s) in ids or s['ccd'] not in CTX['smooth_grid']: continue      # Gaia stars outside the map's training set
@@ -2565,7 +2628,7 @@ def final_pass(stars, Pt, tag):
         sm = np.array([map_coordinates(p, co, order=1, mode='nearest')[0] for p in CTX['smooth_grid'][s['ccd']]])      # [mas] East, North
         dp = np.linalg.solve(s['J0'], sm / 1000.); s['fx'] = s['fxp'] + dp[0]; s['fy'] = s['fyp'] + dp[1]
         s['map_mas'] = sm - s['ft'] @ apoly; ns_ += 1
-    CTX['fin'] = (stars, Pt); chunks = [c for c in np.array_split(np.arange(len(stars)), 4 * a.nproc) if len(c)]
+    t_.append(time.time()); CTX['fin'] = (stars, Pt); chunks = [c for c in np.array_split(np.arange(len(stars)), 4 * a.nproc) if len(c)]
     with get_context('fork').Pool(a.nproc, initializer=_pool_threads, initargs=(a.nproc,)) as P:
         res = P.map(_final_models, chunks)
     for idx, rr in zip(chunks, res):
@@ -2575,14 +2638,14 @@ def final_pass(stars, Pt, tag):
             if a.bf: s['bf'] = b; s['d'] = s['d0'] - b
             m = u * s['f'] + s['sky']
             s['chi2_' + tag] = np.sum(s['w'] * (s['d'] - m) ** 2); s['mod_' + tag] = m; s['skyfit_' + tag] = s['sky']
-    CTX['free'] = (stars, Pt, 'chrom'); chunks = [c for c in np.array_split(np.arange(len(stars)), a.nproc) if len(c)]
+    t_.append(time.time()); CTX['free'] = (stars, Pt, 'chrom'); chunks = [c for c in np.array_split(np.arange(len(stars)), a.nproc) if len(c)]
     with get_context('fork').Pool(a.nproc, initializer=_pool_threads, initargs=(a.nproc,)) as P:
         res = P.map(_free_fit, chunks)
     for idx, rr in zip(chunks, res):
         for i, r_ in zip(idx, rr):
             s = stars[i]; s['chi2free_' + tag], s['dx_' + tag], s['dy_' + tag], s['modfree_' + tag], s['skyfree_' + tag] = r_
     print('final pass: moment map from its grid for %i stars, position from the smooth-correction grid for %i Gaia stars; models, fluxes, chi2 and '
-          'position-refitted models recomputed from the final state (%.0f s)' % (nm_, ns_, time.time() - tfp), flush=True)
+          'position-refitted models recomputed from the final state (%.0f s: moment image %.0f, position grids %.0f, stars on the grids %.0f, models %.0f, refits %.0f)' % (nm_, ns_, time.time() - tfp, *np.diff(t_ + [time.time()])), flush=True)
 
 def mean_psf_weights(s, Pt):
     """Fraction of the star's flux in each stamp pixel for the mean PSF of the exposure: the analytic profile plus the

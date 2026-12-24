@@ -131,7 +131,8 @@ if __name__ == '__main__':
     keep = np.ones(len(y), bool); X3 = design(KB, False)
     for it in range(3):
         p_ = fit(X3, keep); keep = np.abs(y - X3 @ p_) * np.sqrt(wt) < 5.
-    groups = [(10.5, 13.), (13., 16.5)]; annuli = [(RMIN, 3.5), (3.5, 5.5), (5.5, 8.1)]; acc = {}
+    groups = [(10.5, 13.), (13., 16.5)]; annuli = [(max(RMIN, lo_), hi_) for lo_, hi_ in ((0., 3.5), (3.5, 5.5), (5.5, 8.1)) if hi_ > RMIN]      # in poor seeing the small-scale map reaches beyond 3.5 arcsec
+    acc = {}
     def add(name, res_, te):
         for g0, g1 in groups:
             for r0, r1 in annuli:
@@ -147,7 +148,7 @@ if __name__ == '__main__':
     for n in names:
         rows.append(tuple([expnum, band, n] + [acc[(n, g0, r0)][0] / max(acc[(n, g0, r0)][1], 1) for g0, g1 in groups for r0, r1 in annuli]
                           + [acc[(names[0], g0, r0)][1] for g0, g1 in groups for r0, r1 in annuli]))
-        print('  %-12s ' % n + ' '.join('%6.2f' % v for v in rows[-1][3:9]), flush=True)
+        print('  %-12s ' % n + ' '.join('%6.2f' % v for v in rows[-1][3:3 + len(groups) * len(annuli)]), flush=True)
     cn = ['chi2_G%g_r%g' % (g0, r0) for g0, g1 in groups for r0, r1 in annuli]
     t = Table(rows=rows, names=['expnum', 'band', 'model'] + cn + ['n' + c_[4:] for c_ in cn]); t.write(outfn, format='ascii.ecsv', overwrite=True)
     p_ = fit(X3, keep); C = np.zeros((KB, 3)); C[:, 0] = p_[:KB]
