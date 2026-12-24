@@ -3,6 +3,7 @@ import warnings
 import numpy as np
 from collections import Counter
 import fitsio
+from functools import reduce
 from astrometry.util.fits import fits_table, merge_tables
 
 import logging
@@ -102,8 +103,8 @@ def get_reference_sources(survey, targetwcs, bands,
                 #
                 debug('Merging SGA and Gaia entries...')
 
-                # FIXME - I just hard-coded Gaia DR3 for simplicity
-                Igal = np.flatnonzero(galaxies.ref_cat == 'G3')
+                # Look for G* = Gaia objects in the SGA, match with real Gaia cat
+                Igal = np.flatnonzero([str(r).startswith('G') for r in galaxies.ref_cat])
                 assert(np.all([str(r).startswith('G') for r in gaia.ref_cat]))
                 if len(Igal):
                     sga_cols = galaxies.get_columns()
@@ -209,16 +210,25 @@ def get_reference_sources(survey, targetwcs, bands,
 
     # ensure bool columns
     for col in ['refit_position', 'isbright', 'ismedium', 'islargegalaxy', 'issgafit', 'iscluster', 'isgaia',
-                'istycho', 'freezeparams', 'isresolved', 'ismcloud', 'ignore_source']:
+                'istycho', 'freezeparams', 'isresolved', 'ismcloud', 'ignore_source',
+                'set_galaxy_maskbit']:
         if not col in refs.get_columns():
             refs.set(col, np.zeros(len(refs), bool))
             debug('Adding False values for missing column "%s" in refs' % col)
 
-    # drop SGA-parent galaxies that are outside the brick area.
+    debug('freezeparams:', Counter(refs.freezeparams))
+
+    # We want to avoid keeping galaxies that are outside the brick and
+    # have source models that are not frozen.  This should only happen
+    # with the SGA-parent catalog.  But for the SGA-ellipse catalog,
+    # we also need to keep galaxies that are going to set MASKBITS
+    # values - RESOLVED and FIXGEO.
     keep = np.ones(len(refs), bool)
     keep[refs.islargegalaxy *
          np.logical_not(refs.in_bounds) *
-         np.logical_not(refs.freezeparams)] = False
+         np.logical_not(reduce(np.logical_or, [refs.freezeparams,
+                                               refs.isresolved,
+                                               refs.set_galaxy_maskbit]))] = False
     refs.cut(keep)
     del keep
     debug('Dropped non-frozen galaxies outside the brick:', len(refs), 'refs')
@@ -395,9 +405,10 @@ def fix_gaia(gaia, bands):
 
     # Including DECam griz, plus the bands we're actually processing
     bb = ['g','r','i','z']
-    for band in bands:
-        if not band in bb:
-            bb.append(band)
+    if bands is not None:
+        for band in bands:
+            if not band in bb:
+                bb.append(band)
     mags = gaia_to_decam(gaia, bb)
     for band,mag in zip(bb, mags):
         # no color terms - skip
@@ -655,7 +666,9 @@ def read_large_galaxies(survey, targetwcs, bands, clean_columns=True,
     galaxies.sources = np.empty(len(galaxies), object)
     galaxies.sources[:] = None
     if bands is not None:
-        galaxies.sources[:] = get_galaxy_sources(galaxies, bands)
+        # drop any with type=""
+        Iok = np.flatnonzero(galaxies.type != "")
+        galaxies.sources[Iok] = get_galaxy_sources(galaxies[Iok], bands)
 
     if clean_columns:
         keep_columns = ['ra', 'dec', 'radius', 'mag', 'ref_cat', 'ref_id', 'ba', 'pa',
@@ -977,7 +990,7 @@ def get_galaxy_sources(galaxies, bands):
                 src = typ(pos, bright, shape, sersic)
             else:
                 raise RuntimeError('Unknown SGA-ellipse source type "%s"' % typ)
-            debug('Created', src)
+            #debug('Created', src)
             if missing_band:
                 src.needs_initial_flux = True
             assert(np.isfinite(src.getLogPrior()))

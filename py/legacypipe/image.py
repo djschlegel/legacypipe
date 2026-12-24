@@ -6,6 +6,7 @@ from astrometry.util.file import trymakedirs
 from astrometry.util.fits import fits_table
 from tractor.splinesky import SplineSky
 from tractor import PixelizedPsfEx, PixelizedPSF
+from tractor.psfex import NormalizedPixelizedPsfEx
 from legacypipe.bits import DQ_BITS
 
 import logging
@@ -49,7 +50,9 @@ class LegacySurveyImage(object):
                  camera_setup=False):
         '''
         Create a new LegacySurveyImage object, from a LegacySurveyData object,
-        and one row of a CCDs fits_table object.
+        and one row of a CCDs fits_table object;
+        OR,
+        from a filename and HDU.
 
         You may not need to instantiate this class directly, instead using
         survey.get_image_object():
@@ -71,6 +74,16 @@ class LegacySurveyImage(object):
 
         Perhaps the most important method in this class is
         *get_tractor_image*.
+
+        legacy_zeropoints.py calls the constructor (via survey.get_image_object) with
+        args:
+            LegacySurveyImage(None, camera=camera, image_fn=image_fn, image_hdu=None)
+        in order to find calib files (sky, psf, etc),
+        and validate calib files.
+        Then it calls get_extension_list()
+
+        Then LegacySurveyImage() gets called again for each HDU, with
+        image_fn and image_hdu passed in.
 
         '''
         super().__init__()
@@ -197,6 +210,9 @@ class LegacySurveyImage(object):
         # for debugging purposes
         self.print_imgpath = '/'.join(self.imgfn.split('/')[-5:])
 
+    def needs_two_round_zeropointing(self):
+        return False
+
     def set_calib_filenames(self):
         # Calib filenames
         calibdir = self.survey.get_calib_dir()
@@ -221,6 +237,12 @@ class LegacySurveyImage(object):
     def set_ccdzpt(self, ccdzpt):
         self.ccdzpt = ccdzpt
 
+    # called from legacy_zeropoints: should we fit a transformation to the image
+    # header WCS's CD matrix?
+    # Options are None, "rotate", "shear"
+    def cd_transform_type(self):
+        return None
+
     # For pickling
     def __getstate__(self):
         # Can't pickle our cached _fits item.
@@ -242,7 +264,9 @@ class LegacySurveyImage(object):
     def override_ccd_table_types(self):
         return {}
 
-    def validate_version(self, *args, **kwargs):
+    def validate_version(self, typ, fn, *args, **kwargs):
+        if fn is not None:
+            return os.path.exists(fn)
         return True
 
     def compute_filenames(self):
@@ -401,7 +425,7 @@ class LegacySurveyImage(object):
         )
         return MAGLIM.get(self.band, (16.,20.))
 
-    def get_radec_bore(self, primhdr):
+    def get_radec_bore(self, primhdr, hdr):
         from astrometry.util.starutil_numpy import hmsstring2ra, dmsstring2dec
         # In some DECam exposures, RA,DEC are floating-point, but RA is in *decimal hours*.
         # In others, RA does not exist (eg CP/V4.8.2a/CP20160824/c4d_160825_062109_ooi_g_ls9.fits.fz)
@@ -495,8 +519,18 @@ class LegacySurveyImage(object):
         return hmsstring2ra(hastr)
 
     def get_pixscale(self, primhdr, hdr):
-        return 3600. * np.sqrt(np.abs(hdr['CD1_1'] * hdr['CD2_2'] -
-                                      hdr['CD1_2'] * hdr['CD2_1']))
+        # According to WCS "Paper 1"
+        # https://www.aanda.org/articles/aa/full/2002/45/aah3859/aah3859.html
+        # If any of the CDx_y cards exist, the rest are assumed 0.; else assume
+        # the PCx_y convention.
+        if ('CD1_1' in hdr) or ('CD1_2' in hdr) or ('CD2_1' in hdr) or ('CD2_2' in hdr):
+            return 3600. * np.sqrt(np.abs(hdr.get('CD1_1', 0.) * hdr.get('CD2_2', 0.) -
+                                          hdr.get('CD1_2', 0.) * hdr.get('CD2_1', 0.)))
+        # Here I'm just taking the geometric mean of the CDELTs, times the sqrt(det(PC)), not
+        # sure this is the best definition.
+        return 3600. * (np.sqrt(np.abs(hdr.get('CDELT1', 1.) * hdr.get('CDELT2', 1.))) *
+                        np.sqrt(np.abs(hdr.get('PC1_1', 0.) * hdr.get('PC2_2', 0.) -
+                                       hdr.get('PC1_2', 0.) * hdr.get('PC2_1', 0.))))
 
     # Used during zeropointing / annotation
     def get_cd_matrix(self, primhdr, hdr):
@@ -534,7 +568,7 @@ class LegacySurveyImage(object):
         '''
         return None
 
-    def zeropointing_completed(self, annfn, photomfn, ann, photom, hdr):
+    def zeropointing_completed(self, annfn, photomfn, ann, photom, hdr, **kwargs):
         '''
         Called after legacy_zeropoints has just written the "photom" and
         "annotated" files.  (The objects are passed as *ann* and *photom*,
@@ -679,12 +713,14 @@ class LegacySurveyImage(object):
         get_invvar = invvar
         primhdr = self.read_image_primary_header()
 
-        for fn,kw in [(self.imgfn, dict(data=primhdr)), (self.wtfn, {}), (self.dqfn, {})]:
+        for typ,fn,kw in [('image', self.imgfn, dict(data=primhdr)),
+                          ('weight', self.wtfn, {}),
+                          ('dq', self.dqfn, {})]:
             if fn is None:
                 continue
             debug('PLVER', self.plver, type(self.plver),
                   'PLPROCID', self.plprocid, type(self.plprocid), '; checking', fn)
-            if not self.validate_version(fn, 'primaryheader',
+            if not self.validate_version(typ, fn, 'primaryheader',
                                          self.expnum, self.plver, self.plprocid,
                                          cpheader=True, old_calibs_ok=old_calibs_ok, **kw):
                 raise RuntimeError('Version validation failed for filename %s (PLVER/PLPROCID)' % fn)
@@ -886,6 +922,8 @@ class LegacySurveyImage(object):
             debug('Median sky value & range', np.median(skymod), skymod.min(), skymod.max(), 'all finite', np.all(np.isfinite(skymod)))
             assert(np.all(np.isfinite(skymod)))
             if pixels:
+                debug('Median image value & quartiles:', np.median(img), np.percentile(img.ravel(), [25,75]))
+                debug('zpscale:', NanoMaggies.zeropointToScale(self.ccdzpt))
                 img -= skymod
             zsky = ConstantSky(0.)
             zsky.version = getattr(sky, 'version', '')
@@ -898,12 +936,35 @@ class LegacySurveyImage(object):
         orig_zpscale = zpscale = NanoMaggies.zeropointToScale(self.ccdzpt)
         if nanomaggies:
             # Scale images to Nanomaggies
+            debug('Scaling image to nanomaggies by dividing by zpscale = %g' % zpscale)
             img /= zpscale
             invvar = invvar * zpscale**2
             if not subsky:
                 sky.scale(1./zpscale)
             zpscale = 1.
             assert(np.all(np.isfinite(img)))
+
+            debug('sig1:', self.sig1)
+            q1,med,q2 = np.percentile(img.ravel(), [25,50,75])
+            debug('Image pixel quartiles:', q1, med, q2)
+            if plots:
+                plt.clf()
+                plt.subplot(2,1,1)
+                mn,mx = np.percentile(img.ravel(), [5,95])
+                n,b,p = plt.hist(img.ravel(), range=(mn,mx), bins=50)
+                plt.xlabel('(zpscaled) image pixel values')
+                ax = plt.axis()
+                xx = np.linspace(mn,mx,100)
+                sig1gauss = np.exp(-0.5 * (xx / self.sig1)**2)
+                plt.plot(xx, max(n) * sig1gauss / max(sig1gauss), 'r-', label='Gauss (sig1=%4g)' % (self.sig1))
+                plt.axis(ax)
+                plt.legend()
+                plt.subplot(2,1,2)
+                s = (img * np.sqrt(invvar))[invvar > 0]
+                mn,mx = np.percentile(s, [5,95])
+                plt.hist(s, range=(mn,mx), bins=50)
+                plt.xlabel('image pixel values * sqrt(invvar) (sigmas)')
+                ps.savefig()
 
         if constant_invvar:
             assert(nanomaggies)
@@ -1125,6 +1186,7 @@ class LegacySurveyImage(object):
         gal = SimpleGalaxy(pos, NanoMaggies(**{band:1.}))
         S = 32
         mm = ModelMask(int(x-S), int(y-S), 2*S+1, 2*S+1)
+        wcs = tim.getWcs()
         galmod = gal.getModelPatch(tim, modelMask=mm).patch
         #galmod = np.maximum(0, galmod)
         #galmod /= galmod.sum()
@@ -1343,7 +1405,7 @@ class LegacySurveyImage(object):
             if len(I) != 1:
                 continue
             if not self.validate_version(
-                    fn, 'table', self.expnum, self.plver, self.plprocid,
+                    'sky', fn, 'table', self.expnum, self.plver, self.plprocid,
                     data=T, old_calibs_ok=old_calibs_ok):
                 raise RuntimeError('Sky file %s did not pass consistency validation (PLVER, PLPROCID, EXPNUM)' % fn)
             Ti = T[I[0]]
@@ -1421,6 +1483,7 @@ class LegacySurveyImage(object):
         from tractor import PsfExModel
         tryfns = [self.survey.find_file('psf', img=self),
                   self.survey.find_file('psf-single', img=self)] + self.old_merged_psffns
+        tryfns = [fn for fn in tryfns if fn is not None]
         Ti = None
         header = None
         for fn in tryfns:
@@ -1435,7 +1498,7 @@ class LegacySurveyImage(object):
             if len(I) != 1:
                 continue
             if not self.validate_version(
-                    fn, 'table', self.expnum, self.plver, self.plprocid,
+                    'psf', fn, 'table', self.expnum, self.plver, self.plprocid,
                     data=T, old_calibs_ok=old_calibs_ok):
                 raise RuntimeError('Merged PSFEx file %s did not pass consistency validation (PLVER, PLPROCID, EXPNUM)' % fn)
             Ti = T[I[0]]
@@ -1551,12 +1614,19 @@ class LegacySurveyImage(object):
         return tmpimgfn,tmpmaskfn
 
     def run_se(self, imgfn, maskfn):
+        import tempfile
         trymakedirs(self.sefn, dir=True)
         with self.survey.get_se_dir() as sedir:
             # We write the SE catalog to a temp file then rename, to avoid
             # partially-written outputs.
             tmpfn = os.path.join(os.path.dirname(self.sefn),
                                  'tmp-' + os.path.basename(self.sefn))
+            #f,tmpfn = tempfile.mkstemp(dir=os.path.dirname(self.sefn),
+            #                           prefix='tmp-se',
+            #                           suffix='.fits')
+            #os.close(f)
+            #print('Using temp output filename for SE:', tmpfn)
+
             args = [
                 'source-extractor',
                 '-c', os.path.join(sedir, self.camera + '.se'),
@@ -2317,44 +2387,6 @@ def psfex_single_to_merged(infn, expnum, ccdname):
     for k in ['chi2', 'polzero1', 'polzero2', 'polscal1', 'polscal2']:
         T.set(k, T.get(k).astype(np.float64))
     return T
-
-# mixin
-class NormalizedPsf(object):
-    def getFourierTransform(self, px, py, radius):
-        fft, (cx,cy), shape, (v,w) = super().getFourierTransform(px, py, radius)
-        n = np.abs(fft[0][0])
-        if n != 0:
-            fft /= n
-        return fft, (cx,cy), shape, (v,w)
-
-    def getImage(self, px, py):
-        img = super().getImage(px, py)
-        n = np.sum(img)
-        if n != 0:
-            img /= n
-        return img
-
-    def _sampleImage(self, img, dx, dy, **kwargs):
-        xl,yl,img = super()._sampleImage(img, dx, dy, **kwargs)
-        n = img.sum()
-        if n != 0:
-            img /= n
-        return xl,yl,img
-
-class NormalizedPixelizedPsf(NormalizedPsf, PixelizedPSF):
-    def __str__(self):
-        return 'NormalizedPixelizedPSF'
-
-class NormalizedPixelizedPsfEx(NormalizedPsf, PixelizedPsfEx):
-    def __str__(self):
-        return 'NormalizedPixelizedPsfEx'
-
-    def constantPsfAt(self, x, y):
-        pix = self.psfex.at(x, y)
-        n = pix.sum()
-        if n != 0:
-            pix /= n
-        return NormalizedPixelizedPsf(pix, sampling=self.sampling)
 
 def fix_weight_quantization(wt, weightfn, ext, slc):
     '''

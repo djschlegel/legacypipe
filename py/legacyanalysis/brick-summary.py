@@ -25,29 +25,34 @@ list of "*-nexp-BAND.fits.gz" files, pulls the brick names out, and
 reads the corresponding tractor files.  This is kind of an odd way to
 do it, but I'm sure it made sense to me at the time.
 
-This takes long enough to run on a full data release that you might
-want to run multiple threads by hand, eg,
+This takes long enough to run on a full data release that it's helpful
+to split it into chunks.  For example, for DR11 we did 1-degree RA
+slices:
 
-(for B in 30; do python -u legacyanalysis/brick-summary.py -o dr4-brick-summary-$B.fits /global/projecta/projectdirs/cosmo/work/dr4b/coadd/$B*/*/*-nexp-*.fits.gz > bs-$B.log 2>&1; done) &
+(for ((b=0; b<360; b++)); do
+  B=$(printf %03i $b);
+  find /pscratch/sd/y/yifeiluo/dr11/south/coadd/$B/ -name "*-nexp-*.fits.fz" > nexp-files-$B.txt
+  echo "python -u legacyanalysis/brick-summary.py -o dr11-south-brick-summary-$B.fits --file-list nexp-files-$B.txt > bs-$B.log 2>&1 &";
+done) > jobs.txt
 
-for a set of B, and then
+You can either run those commands in jobs.txt, or create and run a qdo queue:
 
-python legacyanalysis/brick-summary.py --merge -o brick-summary-dr4.fits dr4-brick-summary-*.fits
+for s in $(seq 0 359); do printf "%03i\n" $s; done | qdo load summary -
 
-to merge them into one file, and
+create script summary.sh:
 
-python legacyanalysis/brick-summary.py --plot brick-summary-dr4.fits
+#! /bin/bash
+# B = three-digit degrees eg 001
+B=$1
+python -u legacyanalysis/brick-summary.py -o dr11-south-brick-summary-$B.fits --file-list nexp-files-$B.txt > bs-$B.log 2>&1
 
-to make a couple of plots.
+DISPLAY= QDO_BATCH_PROFILE=perlmutter-shifter-mem qdo launch summary 360 --cores_per_worker 1 --walltime=4:00:00 --batchqueue=premium --batchopts "--image=docker:legacysurvey/legacypipe:DR11.0.6 -A m3592" --script "../bin/summary.sh" --keep_env
 
-Or, run this to generate a list of command-lines that you can copy-n-paste:
+and then, when that finishes,
 
-for ((b=0; b<36; b++)); do B=$(printf %02i $b); echo "python -u legacyanalysis/brick-summary.py --dr5 -o dr5-brick-summary-$B.fits /project/projectdirs/cosmo/work/legacysurvey/dr5/DR5_out/coadd/$B*/*/*-nexp-*.fits.fz > bs-$B.log 2>&1 &"; done
-
-python legacyanalysis/brick-summary.py --merge -o survey-brick-dr5.fits dr5-brick-summary-*.fits
+python legacyanalysis/brick-summary.py --merge -o survey-bricks-dr11-south.fits dr11-south-brick-summary-???.fits
 
 '''
-
 
 def colorbar_axes(parent, frac=0.12, pad=0.03, aspect=20):
     pb = parent.get_position(original=True).frozen()
@@ -94,15 +99,18 @@ def add_brick_data(T, north):
 def depth_hist(opt):
     filename = opt.files[0]
     T = fits_table(filename)
-    north = 'north' in filename
+    #north = 'north' in filename
+    north = opt.north
 
     if north:
         surveys = dict(g='BASS', r='BASS', z='MzLS')
         hemi='north'
+        bands = ['g','r','z']
     else:
         surveys = dict(g='DECaLS', r='DECaLS', i='DECaLS', z='DECaLS')
         hemi='south'
-    dr = 'DR10'
+        bands = ['g','r','i','z']
+    dr = 'DR11'
 
     print('Read', len(T), 'bricks summarized in', opt.files[0])
     import pylab as plt
@@ -123,13 +131,15 @@ def depth_hist(opt):
     del bi
     del ibrick
 
-    print('Total sources:', sum(T.nobjs))
+    print('Maximum number of sources per brick:', np.max(T.nobjs))
+    print('Total sources:', sum(T.nobjs.astype(np.int64)))
     print('Approx area:', len(T)/16., 'sq deg')
     print('Area:', np.sum(T.area))
     print('g,r,z coverage:', sum((T.nexp_g > 0) * (T.nexp_r > 0) * (T.nexp_z > 0)) / 16.)
 
-    depthlo,depthhi = 21.5, 25.5
-    for band in 'griz':
+    #depthlo,depthhi = 21.5, 25.5
+    depthlo,depthhi = 22.0, 26.0
+    for band in bands:
         depth = T.get('psfdepth_%s' % band)
         nexp = T.get('nexp_%s' % band)
         lo,hi = depthlo-0.05, depthhi+0.05
@@ -171,6 +181,15 @@ def plots(opt):
     from astrometry.util.plotutils import antigray
     import tractor.sfd
 
+    north = opt.north
+    south = not north
+    griz = south
+    decam = south
+    if griz:
+        bands = ['g','r','i','z']
+    else:
+        bands = ['g','r','z']
+
     T = fits_table(opt.files[0])
     print('Read', len(T), 'bricks summarized in', opt.files[0])
     import pylab as plt
@@ -195,15 +214,15 @@ def plots(opt):
     print('Approx area:', len(T)/16., 'sq deg')
     print('Area:', np.sum(T.area))
     print('g,r,z coverage:', sum((T.nexp_g > 0) * (T.nexp_r > 0) * (T.nexp_z > 0)) / 16.)
-    print('g,r,i,z coverage:', sum((T.nexp_g > 0) * (T.nexp_r > 0) * (T.nexp_i > 0) * (T.nexp_z > 0)) / 16.)
+    if griz:
+        print('g,r,i,z coverage:', sum((T.nexp_g > 0) * (T.nexp_r > 0) * (T.nexp_i > 0) * (T.nexp_z > 0)) / 16.)
 
-    decam = True
-    if decam:
-        release = 'DECaLS DR10'
-    else: 
-        release = 'BASS+MzLS DR8'
+    if south:
+        release = 'DR11-south'
+    else:
+        release = 'DR11-north'
 
-    if decam:
+    if south:
         # DECam
         #ax = [360, 0, -21, 36]
         ax = [300, -60, -90, 36]
@@ -298,21 +317,24 @@ def plots(opt):
         [0.5], extent=[ax[1],ax[0],ax[2],ax[3]])
     plt.clf()
     print('DESI map contour obj:', C)
-    desi_map_boundaries = C.collections[0]
+    #desi_map_boundaries = C.collections[0]
+    desi_map_boundaries = C.allsegs[0]
     print('boundaries:', desi_map_boundaries)
-    paths = desi_map_boundaries.get_paths()
+    #paths = desi_map_boundaries.get_paths()
+    paths = desi_map_boundaries
     print('paths:', paths)
-    
+
     def desi_map_outline():
         # segs = desi_map_boundaries.get_segments()
         # for seg in segs:
         #     plt.plot(seg[:,0], seg[:,1], 'b-')
         for p in paths:
-            vv = []
-            for verts,code in p.iter_segments(curves=False):
-                #print('Vertices', verts, 'code', code)
-                vv.append(verts)
-            vv = np.array(vv)
+            # vv = []
+            # for verts,code in p.iter_segments(curves=False):
+            #     #print('Vertices', verts, 'code', code)
+            #     vv.append(verts)
+            # vv = np.array(vv)
+            vv = p
             print('vertices shape:', vv.shape)
             plt.plot(vv[:,0], vv[:,1], 'b-')
 
@@ -366,7 +388,7 @@ def plots(opt):
     #sys.exit(0)
     plt.clf()
     depthlo,depthhi = 22.0, 26.0
-    for band in 'griz':
+    for band in bands:
         depth = T.get('galdepth_%s' % band)
         ha = dict(histtype='step',  bins=50, range=(depthlo,depthhi))
         ccmap = dict(g='g', r='r', i='k', z='m')
@@ -378,7 +400,7 @@ def plots(opt):
     plt.title(release)
     plt.savefig('galdepths.png')
 
-    for band in 'griz':
+    for band in bands:
         depth = T.get('galdepth_%s' % band)
         nexp = T.get('nexp_%s' % band)
         #lo,hi = 22.0-0.05, 24.2+0.05
@@ -411,7 +433,7 @@ def plots(opt):
         plt.legend(loc='upper right')
         plt.savefig('depth-hist-%s.png' % band)
 
-    for band in 'griz':
+    for band in bands:
         plt.clf()
         desi_map()
         N = T.get('nexp_%s' % band)
@@ -633,6 +655,7 @@ def main():
     parser.add_argument('-o', '--out', dest='outfn', help='Output filename',
                       default='TMP/nexp.fits')
     parser.add_argument('--merge', action='store_true', help='Merge sub-tables')
+    parser.add_argument('--update', help='Update the given file with rows from the arguments')
     parser.add_argument('--north', action='store_true', default=False, help='Northern survey?')
     parser.add_argument('--plot', action='store_true', help='Plot results')
     parser.add_argument('--depth-hist', action='store_true', help='Depth histograms')
@@ -664,6 +687,24 @@ def main():
         print('Wrote', opt.outfn)
         return
 
+    if opt.update:
+        T = fits_table(opt.update)
+        print('Read', len(T), 'from', opt.update)
+        brickname_map = dict([(b,i) for i,b in enumerate(T.brickname)])
+        for fn in fns:
+            T2 = fits_table(fn)
+            print('Read', len(T2), 'from', fn)
+            add_brick_data(T2, opt.north)
+            I = np.array([brickname_map[b] for b in T2.brickname])
+            for col in T2.get_columns():
+                print('Updating', col)
+                T.get(col)[I] = T2.get(col)
+        # Update in_desi etc for the original file too
+        add_brick_data(T, opt.north)
+        T.writeto(opt.outfn)
+        print('Wrote', opt.outfn)
+        return
+
     if opt.plot:
         plots(opt)
         depth_hist(opt)
@@ -671,6 +712,11 @@ def main():
     if opt.depth_hist:
         depth_hist(opt)
         return
+
+    if opt.north:
+        bands = ['g','r','z']
+    else:
+        bands = ['g','r','i','z']
 
     fns.sort()
     print(len(fns), 'nexp files')
@@ -681,15 +727,6 @@ def main():
 
     brickset = set()
     bricklist = []
-    gn = []
-    rn = []
-    iin = []
-    zn = []
-
-    gnhist = []
-    rnhist = []
-    inhist = []
-    znhist = []
 
     nnhist = 11
 
@@ -704,33 +741,25 @@ def main():
     nser  = []
     ndup  = []
 
-    gpsfsize = []
-    rpsfsize = []
-    ipsfsize = []
-    zpsfsize = []
-
-    gpsfdepth = []
-    rpsfdepth = []
-    ipsfdepth = []
-    zpsfdepth = []
-    ggaldepth = []
-    rgaldepth = []
-    igaldepth = []
-    zgaldepth = []
+    psfsizes = []
+    psfdepths = []
+    galdepths = []
+    nhists = []
+    nlists = []
+    trans = []
+    cosky = []
+    for b in bands:
+        psfsizes.append([])
+        psfdepths.append([])
+        galdepths.append([])
+        nhists.append([])
+        nlists.append([])
+        trans.append([])
+        cosky.append([])
 
     wise_nobs = []
     wise_trans = []
-
     ebv = []
-    gtrans = []
-    rtrans = []
-    itrans = []
-    ztrans = []
-
-    gcosky = []
-    rcosky = []
-    icosky = []
-    zcosky = []
 
     bricks = fits_table('survey-bricks.fits.gz')
 
@@ -750,15 +779,14 @@ def main():
             try:
                 tfn = os.path.join(dirprefix, 'tractor', brick[:3], 'tractor-%s.fits'%brick)
                 print('Tractor filename', tfn)
-                T = fits_table(tfn, columns=['brick_primary', 'type',
-                                             'psfsize_g',  'psfsize_r',  'psfsize_i',  'psfsize_z',
-                                             'psfdepth_g', 'psfdepth_r', 'psfdepth_i', 'psfdepth_z',
-                                             'galdepth_g', 'galdepth_r', 'galdepth_i', 'galdepth_z',
-                                             'ebv',
-                                             'mw_transmission_g', 'mw_transmission_r', 'mw_transmission_i', 'mw_transmission_z',
-                                             'nobs_w1', 'nobs_w2', 'nobs_w3', 'nobs_w4',
-                                             'mw_transmission_w1', 'mw_transmission_w2', 'mw_transmission_w3', 'mw_transmission_w4'])
-                # we need tho primary header, not the table-hdu header!
+                cols = ['brick_primary', 'type', 'ebv',
+                        'nobs_w1', 'nobs_w2', 'nobs_w3', 'nobs_w4',
+                        'mw_transmission_w1', 'mw_transmission_w2',
+                        'mw_transmission_w3', 'mw_transmission_w4']
+                for b in bands:
+                    cols.extend(['psfsize_'+b, 'psfdepth_'+b, 'galdepth_'+b, 'mw_transmission_'+b])
+                T = fits_table(tfn, columns=cols)
+                # we need the primary header, not the table-hdu header!
                 #Thdr = T.get_header()
                 Thdr = fitsio.read_header(tfn)
             except:
@@ -770,15 +798,11 @@ def main():
 
             brickset.add(brick)
             bricklist.append(brick)
-            gn.append(0)
-            rn.append(0)
-            iin.append(0)
-            zn.append(0)
 
-            gnhist.append([0 for i in range(nnhist)])
-            rnhist.append([0 for i in range(nnhist)])
-            inhist.append([0 for i in range(nnhist)])
-            znhist.append([0 for i in range(nnhist)])
+            for arr in nhists:
+                arr.append([0 for i in range(nnhist)])
+            for arr in nlists:
+                arr.append(0)
 
             index = -1
             ibrick = np.nonzero(bricks.brickname == brick)[0][0]
@@ -797,20 +821,16 @@ def main():
             ndup.append(types['DUP'])
             print('N sources', nsrcs[-1])
 
-            gpsfsize.append(np.median(T.psfsize_g))
-            rpsfsize.append(np.median(T.psfsize_r))
-            ipsfsize.append(np.median(T.psfsize_i))
-            zpsfsize.append(np.median(T.psfsize_z))
-
-            gpsfdepth.append(np.median(T.psfdepth_g))
-            rpsfdepth.append(np.median(T.psfdepth_r))
-            ipsfdepth.append(np.median(T.psfdepth_i))
-            zpsfdepth.append(np.median(T.psfdepth_z))
-
-            ggaldepth.append(np.median(T.galdepth_g))
-            rgaldepth.append(np.median(T.galdepth_r))
-            igaldepth.append(np.median(T.galdepth_i))
-            zgaldepth.append(np.median(T.galdepth_z))
+            for arr,b in zip(psfsizes, bands):
+                arr.append(np.median(T.get('psfsize_'+b)))
+            for arr,b in zip(psfdepths, bands):
+                arr.append(np.median(T.get('psfdepth_'+b)))
+            for arr,b in zip(galdepths, bands):
+                arr.append(np.median(T.get('galdepth_'+b)))
+            for arr,b in zip(trans, bands):
+                arr.append(np.median(T.get('mw_transmission_'+b)))
+            for arr,b in zip(cosky, bands):
+                arr.append(Thdr.get('COSKY_'+b, 0.))
 
             wise_nobs.append(np.median(
                 np.vstack((T.nobs_w1, T.nobs_w2, T.nobs_w3, T.nobs_w4)).T,
@@ -821,17 +841,6 @@ def main():
                            T.mw_transmission_w3,
                            T.mw_transmission_w4)).T,
                            axis=0))
-
-            gtrans.append(np.median(T.mw_transmission_g))
-            rtrans.append(np.median(T.mw_transmission_r))
-            itrans.append(np.median(T.mw_transmission_i))
-            ztrans.append(np.median(T.mw_transmission_z))
-
-            gcosky.append(Thdr.get('COSKY_G', 0.))
-            rcosky.append(Thdr.get('COSKY_R', 0.))
-            icosky.append(Thdr.get('COSKY_I', 0.))
-            zcosky.append(Thdr.get('COSKY_Z', 0.))
-
             ebv.append(np.median(T.ebv))
 
             br = bricks[ibrick]
@@ -859,10 +868,11 @@ def main():
         filepart = filepart.replace('.fits.fz', '')
         band = filepart[-1]
         print('File:', filepart, 'band', band)
-        assert(band in 'griz')
+        assert(band in bands)
 
-        nlist,nhist = dict(g=(gn,gnhist), r=(rn,rnhist),
-                           i=(iin,inhist), z=(zn,znhist))[band]
+        i = bands.index(band)
+        nlist = nlists[i]
+        nhist = nhists[i]
 
         upix = fitsio.read(fn).flat[U]
         med = np.median(upix)
@@ -884,14 +894,10 @@ def main():
     T.brickname = np.array(bricklist)
     T.ra  = bricks.ra [ibricks]
     T.dec = bricks.dec[ibricks]
-    T.nexp_g = np.array(gn).astype(np.int16)
-    T.nexp_r = np.array(rn).astype(np.int16)
-    T.nexp_i = np.array(iin).astype(np.int16)
-    T.nexp_z = np.array(zn).astype(np.int16)
-    T.nexphist_g = np.array(gnhist).astype(np.int32)
-    T.nexphist_r = np.array(rnhist).astype(np.int32)
-    T.nexphist_i = np.array(inhist).astype(np.int32)
-    T.nexphist_z = np.array(znhist).astype(np.int32)
+    for arr,b in zip(nlists, bands):
+        T.set('nexp_'+b, np.array(arr).astype(np.int16))
+    for arr,b in zip(nhists, bands):
+        T.set('nexphist_'+b, np.array(arr).astype(np.int32))
     T.nobjs  = np.array(nsrcs).astype(np.int32)
     T.npsf   = np.array(npsf ).astype(np.int32)
     T.nsimp  = np.array(nsimp).astype(np.int32)
@@ -901,35 +907,25 @@ def main():
     T.ncomp  = np.array(ncomp).astype(np.int32)
     T.nser   = np.array(nser ).astype(np.int32)
     T.ndup   = np.array(ndup ).astype(np.int32)
-    T.psfsize_g = np.array(gpsfsize).astype(np.float32)
-    T.psfsize_r = np.array(rpsfsize).astype(np.float32)
-    T.psfsize_i = np.array(ipsfsize).astype(np.float32)
-    T.psfsize_z = np.array(zpsfsize).astype(np.float32)
+    for arr,b in zip(psfsizes, bands):
+        T.set('psfsize_'+b, np.array(arr).astype(np.float32))
     with np.errstate(divide='ignore'):
-        T.psfdepth_g = (-2.5*(-9.+np.log10(5.*np.sqrt(1. / np.array(gpsfdepth))))).astype(np.float32)
-        T.psfdepth_r = (-2.5*(-9.+np.log10(5.*np.sqrt(1. / np.array(rpsfdepth))))).astype(np.float32)
-        T.psfdepth_i = (-2.5*(-9.+np.log10(5.*np.sqrt(1. / np.array(ipsfdepth))))).astype(np.float32)
-        T.psfdepth_z = (-2.5*(-9.+np.log10(5.*np.sqrt(1. / np.array(zpsfdepth))))).astype(np.float32)
-        T.galdepth_g = (-2.5*(-9.+np.log10(5.*np.sqrt(1. / np.array(ggaldepth))))).astype(np.float32)
-        T.galdepth_r = (-2.5*(-9.+np.log10(5.*np.sqrt(1. / np.array(rgaldepth))))).astype(np.float32)
-        T.galdepth_i = (-2.5*(-9.+np.log10(5.*np.sqrt(1. / np.array(igaldepth))))).astype(np.float32)
-        T.galdepth_z = (-2.5*(-9.+np.log10(5.*np.sqrt(1. / np.array(zgaldepth))))).astype(np.float32)
-    for k in ['psfdepth_g', 'psfdepth_r', 'psfdepth_z', 'galdepth_g', 'galdepth_r', 'galdepth_z']:
-        v = T.get(k)
-        v[np.logical_not(np.isfinite(v))] = 0.
+        for arr,b in zip(psfdepths, bands):
+            d = (-2.5*(np.log10(5.*np.sqrt(1. / np.array(arr))) - 9)).astype(np.float32)
+            d[np.logical_not(np.isfinite(d))] = 0.
+            T.set('psfdepth_'+b, d)
+        for arr,b in zip(galdepths, bands):
+            d = (-2.5*(np.log10(5.*np.sqrt(1. / np.array(arr))) - 9)).astype(np.float32)
+            d[np.logical_not(np.isfinite(d))] = 0.
+            T.set('galdepth_'+b, d)
     T.ebv = np.array(ebv).astype(np.float32)
-    T.trans_g = np.array(gtrans).astype(np.float32)
-    T.trans_r = np.array(rtrans).astype(np.float32)
-    T.trans_i = np.array(itrans).astype(np.float32)
-    T.trans_z = np.array(ztrans).astype(np.float32)
-    T.cosky_g = np.array(gcosky).astype(np.float32)
-    T.cosky_r = np.array(rcosky).astype(np.float32)
-    T.cosky_i = np.array(icosky).astype(np.float32)
-    T.cosky_z = np.array(zcosky).astype(np.float32)
-    T.ext_g = -2.5 * np.log10(T.trans_g)
-    T.ext_r = -2.5 * np.log10(T.trans_r)
-    T.ext_i = -2.5 * np.log10(T.trans_i)
-    T.ext_z = -2.5 * np.log10(T.trans_z)
+    for arr,b in zip(trans, bands):
+        tr = np.array(arr)
+        T.set('trans_'+b, tr.astype(np.float32))
+        ext = -2.5 * np.log10(tr)
+        T.set('ext_'+b, ext.astype(np.float32))
+    for arr,b in zip(cosky, bands):
+        T.set('cosky_'+b, np.array(arr).astype(np.float32))
     T.wise_nobs = np.array(wise_nobs).astype(np.int16)
     T.trans_wise = np.array(wise_trans).astype(np.float32)
     T.ext_w1 = -2.5 * np.log10(T.trans_wise[:,0])

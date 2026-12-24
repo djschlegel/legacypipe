@@ -594,7 +594,12 @@ def forced_photom_one_ccd(survey, catsurvey_north, catsurvey_south, resolve_dec,
         Igaia, = np.nonzero(gaia.isgaia * gaia.pointsource)
         halostars = gaia[Igaia]
         moffat = True
-        _,halos = subtract_one((0, tim, halostars, moffat, old_calibs_ok))
+        radius_scaling = 1.
+
+        kw = survey.get_halo_kwargs()
+        radius_scaling = kw.get('radius_scaling', radius_scaling)
+
+        _,halos = subtract_one((0, tim, halostars, moffat, old_calibs_ok, radius_scaling))
         tim.data -= halos
         tim.setImage(tim.data)
 
@@ -936,6 +941,7 @@ def run_forced_phot(cat, tim, ceres=True, derivs=False, agn=False,
     if len(cat) == 0:
         return None
 
+    info('run_forced_phot: tim', tim, 'ceres?', ceres)
     if ps is not None:
         import pylab as plt
     opti = None
@@ -1446,7 +1452,7 @@ def run_forced_phot(cat, tim, ceres=True, derivs=False, agn=False,
                 F.full_fit_flux[i] = src2.getBrightness().getFlux(tim.band)
 
                 F.full_fit_dra_ivar [i] = 1./3600.**2 * (ivs[0] / cosdec**2)
-                F.full_fit_ddec_ivar[i] = 1./3600.**2 * (ivs[1] / cosdec**2)
+                F.full_fit_ddec_ivar[i] = 1./3600.**2 *  ivs[1]
                 F.full_fit_flux_ivar[i] = ivs[2]
 
                 _,x,y = tim.subwcs.radec2pixelxy(pos2.ra, pos2.dec)

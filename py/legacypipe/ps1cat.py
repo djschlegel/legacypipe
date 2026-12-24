@@ -70,6 +70,8 @@ class HealpixedCatalog(object):
 
 class ps1cat(HealpixedCatalog):
     ps1band = dict(g=0,r=1,i=2,z=3,Y=4,
+                   y=4,
+                   u=0,
                    # ODIN
                    N419=0,
                    N501=0,
@@ -84,6 +86,10 @@ class ps1cat(HealpixedCatalog):
                    M517=0,
                    # CaII H+K narrow-band
                    N395=0,
+                   # HSC-Niji
+                   M465=0,
+                   M413=0,
+                   M439=0,
     )
     def __init__(self,expnum=None,ccdname=None,ccdwcs=None):
         """Read PS1 or gaia sources for an exposure number + CCD name or CCD WCS
@@ -221,8 +227,6 @@ def ps1_to_decam(psmags, band):
         N673 = [ 0., -0.3456, 0.1334, -0.0146 ],
         # Merian
         N540 = [ 0.36270593, -0.40238762,  0.0551082 ],
-        # CFHT
-        CaHK = [0., 2.3],
         # IBIS -- from Arjun 2024-12-04
         # g-r
         M411 = [ 0.2226, -0.7799, 4.5390, -4.1288, 1.3112],
@@ -233,12 +237,48 @@ def ps1_to_decam(psmags, band):
 
         # DECam
         N395 = [ -0.0175,  1.9864,  1.3696, -1.2493],
-
         )[band]
 
     # Most are with respect to g-i, some are g-r...
     color = gi
-    if band in ['CaHK', 'M411', 'M438', 'M464', 'M490', 'M517']:
+    if band in ['CaHK', 'M411', 'M438', 'M464', 'M490', 'M517', 'M4376']:
+        color = gr
+
+    colorterm = np.zeros(len(color))
+    for power,coeff in enumerate(coeffs):
+        colorterm += coeff * color**power
+    return colorterm
+
+def ps1_to_cfht(psmags, band):
+    '''
+    psmags: 2-d array (Nstars, Nbands)
+    band: [grz]
+    '''
+    g_index = ps1cat.ps1band['g']
+    r_index = ps1cat.ps1band['r']
+    i_index = ps1cat.ps1band['i']
+    gmag = psmags[:,g_index]
+    rmag = psmags[:,r_index]
+    imag = psmags[:,i_index]
+    gi = gmag - imag
+    gr = gmag - rmag
+
+    coeffs = dict(
+        # CFHT
+        CaHK = [0., 2.3],
+        # copied from IBIS M438
+        #M4376 = [ 0.0698, -0.1430, 3.0168, -4.3361, 1.9309],
+        # Dustin Untitled506.ipynb
+        #M4376 = [-0.67363784,  1.74593002, -1.50902989,  0.60273151],
+        #M4376 = [-0.70428357,  1.86397213, -1.63278057,  0.63529793],
+        M4376 = [0., 0.78297466, -0.35050966,  0.17217672],
+        # M4112 = [0., 0.5214332 ,  1.1346899 , -0.54199758],
+        M4112 = [0., 0.89384292,  0.44214082, -0.19313273],
+    )[band]
+
+    # Default to g-i, some are g-r...
+    color = gi
+    if band in ['CaHK', 'M4376', 'M4112']:
         color = gr
 
     colorterm = np.zeros(len(color))
@@ -306,16 +346,51 @@ def ps1_to_hsc(psmags, band):
     '''
     # https://desi.lbl.gov/trac/wiki/DecamLegacy/Reductions/Photometric
     g_index = ps1cat.ps1band['g']
+    r_index = ps1cat.ps1band['r']
+    i_index = ps1cat.ps1band['i']
+    gmag = psmags[:,g_index]
+    rmag = psmags[:,r_index]
+    imag = psmags[:,i_index]
+    gi = gmag - imag
+    gr = gmag - rmag
+    color,coeffs = dict(
+        g = (gi, [ 0., 0., 0., 0.]),
+        r = (gi, [ 0., 0., 0., 0.]),
+        i = (gi, [ 0., 0., 0., 0.]),
+        z = (gi, [ 0., 0., 0., 0.]),
+        Y = (gi, [ 0., 0., 0., 0.]),
+        # HSC-Niji
+        # dustin's Untitled551.ipynb - fit on g-r ~ 0.2 to 1.3
+        #M413 = (gr, [0., 0.39638023,  1.20964987, -0.51595022]),
+        #M439 = (gr, [0., 1.63387439, -1.62560336,  0.80439618]),
+        #M465 = (gr, [0., 0.48310856, -1.05052386,  0.65253 ]),
+        #M490 = (gr, [0., -0.92511265, 1.01758452, -0.27369301]),
+        M413 = (gr, [-1.13604013,  0.56996799,  1.16956465, -0.55801394]),
+        M439 = (gr, [-0.77862867,  1.63387439, -1.62560336,  0.80439618]),
+        M465 = (gr, [-0.10798338,  0.48311343, -1.05052741,  0.65253024]),
+        M490 = (gr, [ 0.1697948,  -0.92507535,  1.01752611, -0.27366578]),
+    )[band]
+    colorterm = coeffs[0] + coeffs[1]*color + coeffs[2]*color**2 + coeffs[3]*color**3
+    return colorterm
+
+def ps1_to_lsst_comcam(psmags, band):
+    '''
+    psmags: 2-d array (Nstars, Nbands)
+    band: [grz]
+    '''
+    g_index = ps1cat.ps1band['g']
     i_index = ps1cat.ps1band['i']
     gmag = psmags[:,g_index]
     imag = psmags[:,i_index]
     gi = gmag - imag
     coeffs = dict(
-        g = [ 0., 0., 0., 0.],
-        r = [ 0., 0., 0., 0.],
-        i = [ 0., 0., 0., 0.],
-        z = [ 0., 0., 0., 0.],
-        Y = [ 0., 0., 0., 0.],
+        u = [ 0., 0., 0. ],
+        # These are from Dustin's notebook Untitled500.ipynb
+        g = [ -0.05036,  0.05517, -0.00968 ],
+        r = [  0.00607, -0.00549,  0.00045 ],
+        i = [  0.01103,  0.00003, -0.00381 ],
+        z = [  0.00206, -0.00007, -0.00089 ],
+        y = [ 0., 0., 0. ],
     )[band]
-    colorterm = coeffs[0] + coeffs[1]*gi + coeffs[2]*gi**2 + coeffs[3]*gi**3
+    colorterm = coeffs[0] + coeffs[1]*gi + coeffs[2]*gi**2
     return colorterm

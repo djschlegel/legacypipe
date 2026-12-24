@@ -17,7 +17,7 @@ _sav = {k: os.environ.pop(k) for k in ('LEGACYPIPE_FORWARD_CALIB_DIR', 'LEGACYPI
 print('without: psf: %s; wcs corr: %s' % (tim0.psf, type(tim0.wcs.astrom_corr).__name__))
 for (x, y) in ((1023, 2047), (200, 300), (1800, 3800)):
     t0 = time.time(); p = tim.psf.constantPsfAt(x, y); dt = time.time() - t0; q = tim0.psf.constantPsfAt(x, y)
-    a, b = p.getImage(x, y), q.getImage(x, y); yy, xx = np.mgrid[-31:32, -31:32]
+    a, b = p.getPixelCenteredImage(x, y), q.getPixelCenteredImage(x, y); yy, xx = np.mgrid[-31:32, -31:32]
     mom = lambda im_: (np.sum(im_ * xx) / im_.sum(), np.sum(im_ * yy) / im_.sum(), np.sqrt(np.sum(im_ * (xx ** 2 + yy ** 2)) / im_.sum() / 2.))
     print('  (%4i, %4i): ours %s sum %.4f peak %.4f centroid %+.3f %+.3f rms %.2f | PsfEx sum %.4f peak %.4f centroid %+.3f %+.3f rms %.2f | max diff %.4f | %.0f ms' %
           (x, y, type(p.pix).__name__, a.sum(), a.max(), *mom(a), b.sum(), b.max(), *mom(b), np.abs(a - b).max(), 1e3 * dt))

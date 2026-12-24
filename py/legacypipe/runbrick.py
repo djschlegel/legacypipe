@@ -141,6 +141,7 @@ def stage_tims(W=3600, H=3600, pixscale=0.262, brickname=None,
                constant_invvar=False,
                read_image_pixels = True,
                min_mjd=None, max_mjd=None,
+               expnums=None,
                gaia_stars=True,
                mp=None,
                record_event=None,
@@ -196,7 +197,7 @@ def stage_tims(W=3600, H=3600, pixscale=0.262, brickname=None,
                                          command_line, brick, targetrd)
 
     # Find CCDs to read
-    ccds = get_ccds(survey, targetwcs, bands, brick, min_mjd, max_mjd)
+    ccds = get_ccds(survey, targetwcs, bands, brick, min_mjd, max_mjd, expnums)
 
     # Create Image objects for each CCD
     ims = []
@@ -317,6 +318,9 @@ def stage_tims(W=3600, H=3600, pixscale=0.262, brickname=None,
         from legacypipe.runbrick_plots import tim_plots
         tim_plots(tims, bands, ps)
 
+    # Give the survey object a chance to cut/modify the ccds/ims/tims.
+    tims,ccds = survey.filter_tims(tims, ccds, targetwcs)
+
     # Add header cards about the survey-ccds files that were used.
     fns = survey.find_file('ccd-kds')
     fns = survey.filter_ccd_kd_files(fns)
@@ -432,7 +436,7 @@ def get_runbrick_header(program_name, survey, release, gitver,
             name='CORN%iDEC'%(i+1), value=d, comment='Brick corner Dec (deg)'))
     return version_header
 
-def get_ccds(survey, targetwcs, bands, brick, min_mjd, max_mjd):
+def get_ccds(survey, targetwcs, bands, brick, min_mjd, max_mjd, expnums):
     ccds = survey.ccds_touching_wcs(targetwcs, ccdrad=None)
     if ccds is None:
         raise NothingToDoError('No CCDs touching brick')
@@ -466,6 +470,9 @@ def get_ccds(survey, targetwcs, bands, brick, min_mjd, max_mjd):
     if max_mjd is not None:
         ccds.cut(ccds.mjd_obs <= max_mjd)
         debug('Cut to', len(ccds), 'before MJD', max_mjd)
+    if expnums is not None:
+        ccds.cut(np.isin(ccds.expnum, expnums))
+        debug('Cut to', len(ccds), 'in list of allowed expnums')
     return ccds
 
 def _add_stage_version(version_header, short, stagename):
@@ -727,6 +734,7 @@ def stage_image_coadds(survey=None, targetwcs=None, bands=None, tims=None,
                        brick=None, blobmap=None, lanczos=True, ccds=None,
                        write_metrics=True,
                        minimal_coadds=False,
+                       nsatur=None,
                        mp=None, record_event=None,
                        co_sky=None,
                        custom_brick=False,
@@ -776,6 +784,7 @@ def stage_image_coadds(survey=None, targetwcs=None, bands=None, tims=None,
 
     C = make_coadds(tims, bands, targetwcs, lanczos=lanczos,
                     callback=write_coadd_images,
+                    nsatur=nsatur,
                     callback_args=(survey, brickname, version_header, tims,
                                    targetwcs, co_sky),
                     mp=mp, plots=plots, ps=ps, **kw)
@@ -3604,7 +3613,7 @@ def stage_wise_forced(
                 assert(len(psflist) > 0)
                 psfimg = 0.
                 for p in psflist:
-                    psfimg = psfimg + p.getImage(0., 0.)
+                    psfimg = psfimg + p.getPixelCenteredImage(0., 0.)
                 psfimg /= len(psflist)
                 with survey.write_output('copsf', brick=brickname, band='W%i' % band) as out:
                     out.fits.write(psfimg, header=version_header)
@@ -3880,10 +3889,18 @@ def stage_forced_phot(survey=None, bands=None, forced_bands=None,
 
     Iphot = np.flatnonzero(do_phot)
     Nphot = len(Iphot)
-    # HACK -- replace the catalog brightnesses with the forced-photometry results!
+    # HACK -- replace the catalog brightnesses with the forced-photometry results
+    # to make model coadds
     orig_bright = [cat[i].brightness for i in Iphot]
+    fluxes = []
+    for b in clean_bands:
+        if 'flux_%s' % b in TF.get_columns():
+            fluxes.append(TF.get('flux_%s' % b))
+        else:
+            # This can happen because average_forced_phot only looks at the filters that actually exist
+            fluxes.append(np.zeros(len(TF), np.float32))
     for i in Iphot:
-        br = dict([(b, TF.get('flux_%s' % b)[i]) for b in clean_bands])
+        br = dict([(b, flux[i]) for b,flux in zip(clean_bands, fluxes)])
         cat[i].brightness = NanoMaggies(**br)
     phot_cat = [cat[i] for i in Iphot]
     phot_blob = T.blob[Iphot]
@@ -3891,7 +3908,10 @@ def stage_forced_phot(survey=None, bands=None, forced_bands=None,
     both_args = [(phot_cat, phot_blob, blobmap, frozen_galaxies, ps, plots)
                  for tim in tims]
 
-    C = make_coadds(tims, forced_bands, targetwcs,
+    # Only create coadd products for a band if we actually have images overlapping this brick
+    existing_bands = set([tim.band for tim in tims])
+    existing_bands = [b for b in forced_bands if b in existing_bands]
+    C = make_coadds(tims, existing_bands, targetwcs,
                     mods=None, xy=ixy, apertures=apertures, apxy=apxy,
                     ngood=True, detmaps=True, psfsize=True, allmasks=True,
                     mjdminmax=False,
@@ -3909,11 +3929,22 @@ def stage_forced_phot(survey=None, bands=None, forced_bands=None,
     # 'AP', 'T', 'allmasks', 'coimgs', 'comods', 'coresids', 'cowimgs', 'galdetivs', 'maximgs', 'psfdetivs'
 
     # Save per-source measurements of the maps produced during coadding
-    cols = ['nobs', 'ngood', 'anymask', 'allmask', 'psfsize', 'psfdepth', 'galdepth']
-    for c in cols:
+    cols = [('nobs',     np.int16),
+            ('ngood',    np.int16),
+            ('anymask',  np.int16),
+            ('allmask',  np.int16),
+            ('psfsize',  np.float32),
+            ('psfdepth', np.float32),
+            ('galdepth', np.float32)]
+    for c,t in cols:
         X = C.T.get(c)
-        for i,band in enumerate(clean_bands):
-            TF.set('%s_%s' % (c, band), X[:,i])
+        for i,band in enumerate(existing_bands):
+            b = clean_map[band]
+            TF.set('%s_%s' % (c, b), X[:,i])
+        # Fill in empty columns for missing bands
+        for band in list(set(forced_bands) - set(existing_bands)):
+            b = clean_map[band]
+            TF.set('%s_%s' % (c, b), np.zeros(len(TF), t))
 
     # NEA
     # average NEA stats per band -- after psfsize,psfdepth computed.
@@ -3921,7 +3952,7 @@ def stage_forced_phot(survey=None, bands=None, forced_bands=None,
     for band in clean_bands:
         T.set('nea_%s' % band, np.zeros(len(T), np.float32))
         T.set('blob_nea_%s' % band, np.zeros(len(T), np.float32))
-    for iband,(band,cb_data) in enumerate(zip(forced_bands, C.mod_callback_data)):
+    for iband,(band,cb_data) in enumerate(zip(existing_bands, C.mod_callback_data)):
         num  = np.zeros(Nphot, np.float32)
         den  = np.zeros(Nphot, np.float32)
         bnum = np.zeros(Nphot, np.float32)
@@ -3943,7 +3974,7 @@ def stage_forced_phot(survey=None, bands=None, forced_bands=None,
             bnum[I] += iv * 1./bnea[I]
         # bden is the coadded per-pixel inverse variance derived from psfdepth and psfsize
         # this ends up in arcsec units, not pixels
-        bden = T.psfdepth[Iphot,iband] * (4 * np.pi * (T.psfsize[Iphot,iband]/2.3548)**2)
+        bden = C.T.psfdepth[Iphot,iband] * (4 * np.pi * (C.T.psfsize[Iphot,iband]/2.3548)**2)
         # numerator and denominator are for the inverse-NEA!
         with np.errstate(divide='ignore', invalid='ignore'):
             nea  = den  / num
@@ -3966,13 +3997,21 @@ def stage_forced_phot(survey=None, bands=None, forced_bands=None,
                     ('apflux_blobresid_%s', 'apflux_blobresid'),
                     ]:
         for iband,band in enumerate(clean_bands):
-            TF.set('%s_%s' % (dst, band), C.AP.get(src % band).astype(np.float32))
+            col = src % band
+            if col in C.AP.get_columns():
+                TF.set('%s_%s' % (dst, band), C.AP.get(col).astype(np.float32))
+            else:
+                TF.set('%s_%s' % (dst, band), np.zeros(len(TF), np.float32))
 
     cat2 = []
     for i,src in enumerate(cat):
         fluxes = {}
         for b in clean_bands:
-            fluxes[b] = TF.get('flux_%s' % b)[i]
+            col = 'flux_%s' % b
+            if col in TF.get_columns():
+                fluxes[b] = TF.get(col)[i]
+            else:
+                fluxes[b] = 0.
         if src is not None:
             src = src.copy()
             src.brightness = NanoMaggies(**fluxes)
@@ -3980,7 +4019,14 @@ def stage_forced_phot(survey=None, bands=None, forced_bands=None,
 
     TF.bx = T.bx
     TF.by = T.by
-    TF.flux_ivar = np.vstack([TF.get('flux_ivar_%s' % b) for b in clean_bands]).T
+    fiv = []
+    for b in clean_bands:
+        col = 'flux_ivar_%s' % b
+        if col in TF.get_columns():
+            fiv.append(TF.get(col))
+        else:
+            fiv.append(np.zeros(len(TF), np.float32))
+    TF.flux_ivar = np.vstack(fiv).T
     ff, fftot = get_fiber_fluxes(
         cat2, TF, targetwcs, H, W, pixscale, clean_bands, plots=plots, ps=ps)
     for iband,band in enumerate(clean_bands):
@@ -4040,7 +4086,8 @@ def _forced_phot_one(args):
                         windowed_peak=False,
                         timing=False, **kwargs)
     t1 = Time()
-    info('run_forced_phot:', (t1-t0))
+    th,tw = tim.shape
+    info('run_forced_phot: image size %ix%i, %i sources' % (tw, th, len(sub_cat)), (t1-t0))
 
     if F is not None:
         derivs = False
@@ -4491,6 +4538,7 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
               fit_on_coadds=False,
               coadd_tiers=None,
               min_mjd=None, max_mjd=None,
+              expnums=None,
               unwise_coadds=True,
               bail_out=False,
               do_segmentation=True,
@@ -4725,6 +4773,12 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
     if remake_outlier_jpegs:
         cache_outliers = True
 
+    if nsatur is None:
+        nsatur = 1
+
+    if expnums is not None:
+        expnums = [int(s,10) for s in expnums.split(',')]
+
     kwargs.update(ps=ps, nsigma=nsigma, saddle_fraction=saddle_fraction,
                   forced_bands=forced_bands,
                   saddle_min=saddle_min,
@@ -4748,6 +4802,7 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
                   less_masking=less_masking,
                   sub_blobs=sub_blobs,
                   min_mjd=min_mjd, max_mjd=max_mjd,
+                  expnums=expnums,
                   coadd_tiers=coadd_tiers,
                   nsatur=nsatur,
                   reoptimize=reoptimize,
@@ -5330,6 +5385,8 @@ python -u legacypipe/runbrick.py --plots --brick 2440p070 --zoom 1900 2400 450 9
                         help='Only keep images taken after the given MJD')
     parser.add_argument('--max-mjd', type=float,
                         help='Only keep images taken before the given MJD')
+    parser.add_argument('--expnums', type=str,
+                        help='Only keep the given comma-separated list of exposure numbers')
 
     parser.add_argument('--no-splinesky', dest='splinesky', default=True,
                         action='store_false', help='Use constant sky rather than spline.')

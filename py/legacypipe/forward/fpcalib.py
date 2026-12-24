@@ -529,7 +529,7 @@ class _FpPsfMixin(object):
         # The PsfEx code path sums the Fourier transforms of the basis images;
         # here the PSF image at this position is transformed directly.
         sz = self.getFourierTransformSize(radius)
-        img = self.getImage(px, py)
+        img = self.getPixelCenteredImage(px, py)
         pad, cx, cy = self._padInImage(sz, sz, img=img)
         P = np.fft.rfft2(pad).astype(np.complex64)
         pH, pW = pad.shape
@@ -557,8 +557,7 @@ class _FpPsfMixin(object):
         return self.__class__(None, psfex=m)
 
 from tractor.psfex import PixelizedPsfEx
-from tractor.psf import PixelizedPSF
-from legacypipe.image import NormalizedPsf
+from tractor.psf import PixelizedPSF, NormalizedPsf
 
 class FpConstantPsf(PixelizedPSF):
     '''
