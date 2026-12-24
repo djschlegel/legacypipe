@@ -10,9 +10,10 @@ Reader: legacypipe.forward.fp_static.StaticModel.      usage: python -m legacypi
 MAPBIN: bins of MAP in pixels (default 64); a fit with finer bins (fp_distort --bin 16, for the detector maps) is averaged to it."""
 import sys, os, numpy as np
 from astropy.io import fits
+from legacypipe.forward.fp_distort import check_converged
 
 def main():
-    fn, out = sys.argv[1], sys.argv[2]; F = fits.open(fn); h = F[0].header; assert h.get('FORM') == 'joint', 'not a joint fit'; T = F['POLY'].data; tm = list(zip(F['TERMS'].data['PU'], F['TERMS'].data['PV']))
+    fn, out = sys.argv[1], sys.argv[2]; F = fits.open(fn); h = F[0].header; assert h.get('FORM') == 'joint', 'not a joint fit'; check_converged(h, fn); T = F['POLY'].data; tm = list(zip(F['TERMS'].data['PU'], F['TERMS'].data['PV']))
     assert h['DEGREE'] == 2, 'the final file holds a quadratic per CCD'; nc = len(T); XC, XS, YC, YS = h['XC'], h['XS'], h['YC'], h['YS']; k = lambda i, j: tm.index((i, j)); PX, PY = T['COEFX'], T['COEFY']; AX, AY = T['QAFFX'], T['QAFFY']; od = [k(0, 0), k(1, 0), k(0, 1), k(2, 0), k(1, 1), k(0, 2)]
     CD = np.zeros((nc, 2, 2)); CRP = np.zeros((nc, 2))
     for c in range(nc):

@@ -10,12 +10,13 @@ import sys, os, json, hashlib, numpy as np
 from astropy.io import fits
 from astropy.table import Table
 from astropy.time import Time
+from legacypipe.forward.fp_distort import check_converged
 
 def main():
     only = None; resume = '--resume' in sys.argv
     if resume: sys.argv.remove('--resume')
     if '--only' in sys.argv: k = sys.argv.index('--only'); only = set(int(v) for v in sys.argv[k + 1].split(',')); del sys.argv[k:k + 2]
-    fn, sd, run = sys.argv[1:4]; F = fits.open(fn); h = F[0].header; X = F['EXPOSURES'].data; xh = F['EXPOSURES'].header; CE = F['CCDEXP'].data; names = F['POLY'].data['CCDNAME']
+    fn, sd, run = sys.argv[1:4]; F = fits.open(fn); h = F[0].header; check_converged(h, fn); X = F['EXPOSURES'].data; xh = F['EXPOSURES'].header; CE = F['CCDEXP'].data; names = F['POLY'].data['CCDNAME']
     src = json.load(open(sd + '/meta.json')).get('source', '') if os.path.exists(sd + '/meta.json') else ''
     cen, cenc = ('fp_centroid', 'star positions: ours, PSF fits to the pixels') if 'fp_centroid' in src else ('catalog', 'star positions: pipeline catalog centroids')
     E = Table.read(sd + '/exposures.ecsv'); cam = h['CAMERA']; band = h['BAND']; key = X.columns.names[0]; nh = X['H'].shape[1] if 'H' in X.columns.names else 0

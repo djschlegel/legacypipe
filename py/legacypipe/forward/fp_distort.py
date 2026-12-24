@@ -40,7 +40,10 @@ stretch common to all exposures belongs to the camera (--stretch 0: STRETCH = id
 carried to the focal plane by the affine map of that CCD (DECam: pixel (-358, 2022) of N4, the mean of the fitted centers
 of the cubic distortion term in five filters; --origin CCD,x,y).  The tangent point of an exposure is the sky position
 of that origin (RA_CEN, DEC_CEN in the output).
-Solved by alternating linear least squares (exposures, then CCDs, then color terms) with 5-sigma clipping.
+Solved by alternating linear least squares (exposures, then CCDs, then color terms) with 5-sigma clipping, until the part still missing
+(from the changes of the last two passes) is below --tol, or the change below --tol / 5, for the whole model and for the
+static, night, interval and color terms, in two passes in succession; header CONVERGD, CONVLEFT, NPASS; without convergence
+after --iters passes the program ends with status 3, and fp_distort_joint.py and fp_distort_export.py refuse the fit.
 usage: python -m legacypipe.forward.fp_distort STARDIR OUT.fits [--deg 7] [--iters 8] [--half 0|1] [--gmax 19] [--bin 64] [--threads 1] [--night 1] [--mjd LO,HI] [--exclude TABLE] [--form joint]
 STARDIR holds e, c, x, y, az, alt, col, g (.npy, one value per star), exposures.ecsv and meta.json (fp_distort_decam.py,
 fp_distort_lsst.py)."""
@@ -156,7 +159,9 @@ def mad(a): return 1.4826 * np.median(np.abs(a - np.median(a))) if len(a) else n
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('stardir'); ap.add_argument('out')
-    ap.add_argument('--deg', type=int, default=7); ap.add_argument('--iters', type=int, default=8); ap.add_argument('--half', type=int, default=-1)
+    ap.add_argument('--deg', type=int, default=7); ap.add_argument('--iters', type=int, default=25, help='largest number of passes; the fit stops when it has converged (--tol)')
+    ap.add_argument('--tol', type=float, default=0.05, help='[mas] converged: the error that is left, estimated from the last two passes, is below this (rms over the stars), or the change of a pass below a fifth of it, for the whole model, the static terms, the nights and intervals and the color terms, in two passes in succession; 0: always --iters passes')
+    ap.add_argument('--itmin', type=int, default=5, help='smallest number of passes (the tangent points and the argument of the common terms are fixed at the fourth)'); ap.add_argument('--half', type=int, default=-1)
     ap.add_argument('--gmax', type=float, default=19.); ap.add_argument('--bin', type=int, default=64); ap.add_argument('--maxexp', type=int, default=0); ap.add_argument('--threads', type=int, default=1)
     ap.add_argument('--mjd', default=''); ap.add_argument('--origin', default=''); ap.add_argument('--steps', default=''); ap.add_argument('--expdeg', type=int, default=4); ap.add_argument('--night', type=int, default=1); ap.add_argument('--nightmin', type=int, default=200)
     ap.add_argument('--weather', type=int, default=1); ap.add_argument('--stretch', type=int, default=1); ap.add_argument('--crange', default='-1.0,2.4'); ap.add_argument('--cstep', type=float, default=0.2); ap.add_argument('--ktan3', type=int, default=1)
@@ -280,7 +285,40 @@ def main():
     def cen_terms(P_):                                                    # what the offsets of the CCDs in a night or interval may not contain: functions of the CCD position that belong to A_e, b_e and H_e
         s_ = 3600. * (1. if M['camera'] == 'decam' else 1.75); x_, y_ = P_[:, 0, k00] / s_, P_[:, 1, k00] / s_; return np.stack([x_, y_, np.ones(nc)] + [x_ ** i * y_ ** j for i, j in ht if nc >= 4 * (nh + 3)], 1)
     nmin = max(100., 0.2 * np.median(nst[nst > 0])); evalP(); A, b, oke = solve_exp(w * okc)
-    for it in range(a.iters):
+    # convergence: the change of the model at a fixed sample of stars in each pass, d_k; the passes contract, d_k = rho d_(k-1), so that rho / (1 - rho) d_k is still missing after pass k
+    cvi = np.arange(0, n, max(1, n // 2000000)); CV = dict(prev=None, d=[], left={}, met=0, done=False); GRP = ('whole model', 'static', 'exposure polynomials', 'nights and intervals', 'color')
+    def convergence(good):
+        g_ = good[cvi]; now = [np.stack([1e3 * x_[cvi], 1e3 * y_[cvi]]) for x_, y_ in ((rx, ry), (px, py), (hx, hy), (dnx, dny), (ctx, cty))]; p_ = CV['prev']; CV['prev'] = (g_, now)
+        if p_ is None: return
+        m_ = g_ & p_[0]; CV['d'].append([float(np.sqrt(np.mean(np.sum((f1 - f0)[:, m_] ** 2, 0)))) for f0, f1 in zip(p_[1], now)])
+        if len(CV['d']) < 2: return
+        for k_, nm_ in enumerate(GRP): d0_, d1_ = CV['d'][-2][k_], CV['d'][-1][k_]; rho_ = min(d1_ / max(d0_, 1e-12), 0.95); CV['left'][nm_] = d1_ * rho_ / (1. - rho_)
+        # rho is uncertain when the changes are small: converged only if the test is met in two passes in succession (no extrapolation in between).  Changes below tol / 5 come from
+        # stars at the clipping limit and do not shrink further.  The polynomials per exposure are not tested by themselves: they are no part of the static solution, and their effect
+        # on the stars is in the whole model.
+        met_ = a.tol > 0 and all(CV['left'][q_] < a.tol or CV['d'][-1][k_] < 0.2 * a.tol for k_, q_ in enumerate(GRP) if q_ != 'exposure polynomials'); CV['met'] = CV['met'] + 1 if met_ else 0; CV['done'] = CV['done'] or CV['met'] >= 2
+        print('    change of the model in this pass [mas rms]: %s; still missing: %s%s' % (', '.join('%s %.3f' % (g, v) for g, v in zip(GRP, CV['d'][-1])), ', '.join('%.3f' % v for v in CV['left'].values()), '; CONVERGED' if CV['done'] else '; below the limit' if met_ else ''), flush=True)
+    # the passes converge slowly (rho 0.8 to 0.9) along a few directions in which the terms per exposure and the static terms look alike.  Every third pass from the seventh on, the terms that the
+    # next pass starts from are moved to where the slowest one is heading: x + (x - x_prev) rho / (1 - rho), rho from the last two changes at the sample of stars
+    AC = dict(prev=None, d=[]); SN = ('hx', 'hy', 'ctx', 'cty', 'dnx', 'dny')
+    def accelerate():
+        now = dict(hx=hx, hy=hy, ctx=ctx, cty=cty, dnx=dnx, dny=dny, A=A, b=b); g_ = use[e[cvi]]
+        if AC['prev'] is None: AC['prev'] = {k_: np.array(v_, 'f4' if k_ in SN else 'f8') for k_, v_ in now.items()}; return
+        AC['d'].append(np.concatenate([((now[k_][cvi] - AC['prev'][k_][cvi]) * g_) for k_ in SN]).astype('f8')); AC['d'] = AC['d'][-2:]; rho_ = 0.
+        if len(AC['d']) == 2: d0_, d1_ = AC['d']; rho_ = float(np.sum(d1_ * d0_) / max(np.sum(d0_ * d0_), 1e-300))
+        if it >= 6 and it % 3 == 0 and not CV['met'] and not CV['done'] and len(AC['d']) == 2 and 0.3 < rho_ < 1.2:
+            fac = min(rho_ / max(1. - rho_, 1e-3), 10.)
+            for k_ in SN + ('A', 'b'): now[k_] += fac * (now[k_] - AC['prev'][k_])
+            print('    extrapolated along the slowest direction: rho %.3f, factor %.1f' % (rho_, fac), flush=True); AC['d'] = []; CV['d'] = []; CV['prev'] = None; AC['prev'] = None; return
+        for k_, v_ in now.items(): AC['prev'][k_][...] = v_
+    # which CCDs have a term of their own in a night or an interval is decided for the last time in the sixth pass: near the smallest number of stars the choice would flicker with the clipping
+    FZ = {}
+    def frozen(k_, now):
+        if a.tol <= 0 or it < 5: return now
+        return FZ.setdefault(k_, now.copy()).copy()
+    it = -1; final = False
+    while not final:
+        it += 1; final = it == a.iters - 1 or (JOINT and CV['done'] and it >= a.itmin)          # joint form: after convergence one more pass, in the final form (see "last")
         Ai = np.linalg.inv(A); dx, dy = xi - b[e, 0], eta - b[e, 1]
         qx = Ai[e, 0, 0] * dx + Ai[e, 0, 1] * dy; qy = Ai[e, 1, 0] * dx + Ai[e, 1, 1] * dy; del dx, dy
         # exposures to use: enough stars and a scatter within 2.5 times the median
@@ -297,7 +335,7 @@ def main():
             P[ci] = cf.T; have[ci] = True; w[sl] = gd; px[sl] = F[:, 0]; py[sl] = F[:, 1]
         def joint_fit():                                                  # joint form: polynomial per CCD + the terms common to all CCDs in one solve, then the edge profiles
             CH = 200000
-            if JS['PQ'] is None and (it >= 3 or it == a.iters - 1): JS['PQ'] = np.stack([P[:, :, k00], P[:, :, k10], P[:, :, k01]], 2).copy()      # fixed from here on: the common terms are then linear in their coefficients
+            if JS['PQ'] is None and (it >= 3 or final): JS['PQ'] = np.stack([P[:, :, k00], P[:, :, k10], P[:, :, k01]], 2).copy()      # fixed from here on: the common terms are then linear in their coefficients
             Pa = JS['PQ'] if JS['PQ'] is not None else np.stack([P[:, :, k00], P[:, :, k10], P[:, :, k01]], 2).copy()
             def jbasis(ci, s0, s1):                                       # common columns for stars s0:s1 of a CCD; argument q: the fixed affine of the CCD (before it is fixed: of the last pass)
                 uu, vv = u[s0:s1], v[s0:s1]; q0 = Pa[ci, 0, 0] + Pa[ci, 0, 1] * uu + Pa[ci, 0, 2] * vv; q1 = Pa[ci, 1, 0] + Pa[ci, 1, 1] * uu + Pa[ci, 1, 2] * vv
@@ -364,7 +402,7 @@ def main():
         k10 = terms(deg).index((1, 0)); k01 = terms(deg).index((0, 1)); k00 = terms(deg).index((0, 0))
         J = np.mean([[[P[ci, 0, k10] / M['xs'], P[ci, 0, k01] / M['ys']], [P[ci, 1, k10] / M['xs'], P[ci, 1, k01] / M['ys']]] for ci in np.flatnonzero(have)], 0)
         sc = np.sqrt(abs(np.linalg.det(J)))
-        last = JOINT and it == a.iters - 1                                # joint form: the last pass keeps the gauge, so that the common terms just fitted stay exact
+        last = JOINT and final                                # joint form: the last pass keeps the gauge, so that the common terms just fitted stay exact
         if a.stretch and it >= 1 and not last:                            # stretch common to the exposures: into the static model
             Nb = np.median(sqrtm_sym(np.einsum('eji,ejk->eik', A[use], A[use])), 0); Nb = 0.5 * (Nb + Nb.T); STR = Nb @ STR / np.sqrt(np.linalg.det(Nb)); STR = 0.5 * (STR + STR.T); STR /= np.sqrt(np.linalg.det(STR))
         G = np.eye(2) if last else sc * STR @ np.linalg.inv(J); P = np.einsum('ab,cbt->cat', G, P)
@@ -381,7 +419,8 @@ def main():
         # tables at the knots of c: D (refraction, along the zenith direction in the focal plane, times tan z and the weather), L1, L3 (lateral color); KTAN3 with D of the last pass
         tzs = tanz * se; Fx = [tzs * Ai[e, 0, 1], px / 3600., rho2 * px / 3600.]; Fy = [tzs * Ai[e, 1, 1], py / 3600., rho2 * py / 3600.]; del tzs
         tab = lambda i_: CT[i_][cj] * (1. - cf) + CT[i_][cj + 1] * cf; t3 = tanz ** 2 * tab(0)
-        gs = gd & (csub == it % cstride) if cstride > 1 else gd; jg = cj[gs]; hw = [1. - cf[gs], cf[gs]]; nu = 3 * nk + 1; NN = np.zeros((nu, nu)); RR = np.zeros(nu); bc = lambda wt: np.bincount(jg, weights=wt, minlength=nk - 1)
+        # a subset of the stars, another one in every pass; the same from the seventh on: its change (0.05 mas) would hide the convergence
+        gs = gd & (csub == min(it, 6) % cstride) if cstride > 1 else gd; jg = cj[gs]; hw = [1. - cf[gs], cf[gs]]; nu = 3 * nk + 1; NN = np.zeros((nu, nu)); RR = np.zeros(nu); bc = lambda wt: np.bincount(jg, weights=wt, minlength=nk - 1)
         fxg = [f_[gs] for f_ in Fx]; fyg = [f_[gs] for f_ in Fy]; rxg = (qx - px - dnx - hx)[gs]; ryg = (qy - py - dny - hy)[gs]; gxg = t3[gs] * fxg[0]; gyg = t3[gs] * fyg[0]; ar = np.arange(nk - 1)
         NN[-1, -1] = np.sum(gxg * gxg + gyg * gyg); RR[-1] = np.sum(gxg * rxg + gyg * ryg)
         for i in range(3):
@@ -416,7 +455,7 @@ def main():
                     del bs_, base_
                 kg = ki[gi_]; ug = u[gi_]; vg = v[gi_]; Sb = lambda wt=None: np.bincount(kg, weights=wt, minlength=nint * nc).reshape(nint, nc)
                 NM = np.empty((nint, nc, 3, 3)); EN = Sb(); NM[:, :, 0, 0] = Sb(ug * ug); NM[:, :, 0, 1] = NM[:, :, 1, 0] = Sb(ug * vg); NM[:, :, 0, 2] = NM[:, :, 2, 0] = Sb(ug)
-                NM[:, :, 1, 1] = Sb(vg * vg); NM[:, :, 1, 2] = NM[:, :, 2, 1] = Sb(vg); NM[:, :, 2, 2] = EN; oki = EN >= 3000; NM[~oki] = np.eye(3); RM_ = np.zeros((nint, nc, 3, 2))
+                NM[:, :, 1, 1] = Sb(vg * vg); NM[:, :, 1, 2] = NM[:, :, 2, 1] = Sb(vg); NM[:, :, 2, 2] = EN; oki = frozen("oki", EN >= 3000) & (EN > 300); NM[~oki] = np.eye(3); RM_ = np.zeros((nint, nc, 3, 2))
                 for k, f in enumerate((qx - px - ctx - hx, qy - py - cty - hy)): fg = f[gi_]; RM_[:, :, 0, k] = Sb(ug * fg); RM_[:, :, 1, k] = Sb(vg * fg); RM_[:, :, 2, k] = Sb(fg)
                 RM_[~oki] = 0.; so = np.linalg.solve(NM, RM_); EA = np.stack([np.stack([so[:, :, 2, k], so[:, :, 0, k], so[:, :, 1, k]], -1) for k in (0, 1)], 2)        # (interval, CCD, axis, [1, u, v])
                 cen = cen_terms(P)
@@ -428,7 +467,7 @@ def main():
                     else: EA[j] = 0.; oki[j] = False
                 wi = np.where(oki, EN, 0.); EA -= (np.sum(wi[:, :, None, None] * EA, 0) / np.maximum(wi.sum(0), 1.)[:, None, None])[None] * oki[:, :, None, None]
                 eax = EA[:, :, 0, 0].ravel()[ki] + EA[:, :, 0, 1].ravel()[ki] * u + EA[:, :, 0, 2].ravel()[ki] * v; eay = EA[:, :, 1, 0].ravel()[ki] + EA[:, :, 1, 1].ravel()[ki] * u + EA[:, :, 1, 2].ravel()[ki] * v
-            cnn = np.bincount(kn[gd], minlength=nn * nc).reshape(nn, nc).astype(float); okn = cnn >= a.nightmin; DN[:, :, 2] = cnn
+            cnn = np.bincount(kn[gd], minlength=nn * nc).reshape(nn, nc).astype(float); okn = frozen('okn', cnn >= a.nightmin) & (cnn > 0); DN[:, :, 2] = cnn
             for k, f in enumerate((qx - px - ctx - hx - eax, qy - py - cty - hy - eay)): DN[:, :, k] = np.where(okn, np.bincount(kn[gd], weights=f[gd], minlength=nn * nc).reshape(nn, nc) / np.maximum(cnn, 1.), 0.)
             cen = cen_terms(P)
             for j in range(nn):                                           # no affine function of the CCD position within a night
@@ -457,6 +496,11 @@ def main():
         A, b, oke = solve_exp(w * okc); use &= oke; rx, ry = skyres(A, b); gd = (w > 0) & okc & use[e]
         print('iter %d: %d exposures and %d CCDs used, %.1f%% of stars clipped, scatter %.2f / %.2f mas, scale %.5f arcsec/pixel, KDCR %.2f mas, KTAN3 %+.4f, KLAT1 %.2f KLAT3 %.2f mas/deg(^3), stretch y-x %+.2e, %.0f s'
               % (it, use.sum(), have.sum(), 100 * (1 - gd.mean()), 1e3 * mad(rx[gd]), 1e3 * mad(ry[gd]), sc, 1e3 * kc[0], gam, 1e3 * kc[1], 1e3 * kc[2], STR[1, 1] - STR[0, 0], time.time() - t0), flush=True)
+        convergence(gd)
+        final = final or (CV['done'] and not JOINT and it >= a.itmin - 1)
+        if a.tol > 0 and it >= 4 and not final: accelerate()
+    CONV = CV['done'] if a.tol > 0 else bool(CV['left']) and max(v_ for k_, v_ in CV['left'].items() if k_ != 'exposure polynomials') < 0.05
+    print('%s after %d passes: largest part still missing %s' % ('CONVERGED' if CONV else 'NOT CONVERGED', it + 1, '%.3f mas (%s)' % max((v_, k_) for k_, v_ in CV['left'].items()) if CV['left'] else 'unknown'), flush=True)
     # products
     gd = (w > 0) & okc & use[e]; Ai = np.linalg.inv(A); dx, dy = xi - b[e, 0], eta - b[e, 1]
     mdl = (CT[0][cj] * (1. - cf) + CT[0][cj + 1] * cf) * (1. + gam * tanz ** 2) * tanz * se                 # color refraction toward the zenith [arcsec]
@@ -496,7 +540,7 @@ def main():
     if a.night:
         okn = DN[:, :, 2] >= a.nightmin; print('offsets per CCD and night (%d nights, %d with offsets): rms %.2f / %.2f mas' % (nn, okn.any(1).sum(), 1e3 * DN[:, :, 0][okn].std(), 1e3 * DN[:, :, 1][okn].std()), flush=True)
     if nint and (EN >= 3000).any():
-        oki = EN >= 3000; hw = 1e3 * np.abs(EA[:, :, :, 1:]).max((2, 3))
+        oki = frozen('oki', EN >= 3000); hw = 1e3 * np.abs(EA[:, :, :, 1:]).max((2, 3))
         print('affine per CCD and interval (%d intervals): offsets rms %.2f / %.2f mas; largest linear term at the CCD edge, median %.2f mas, 90%% %.2f mas'
               % (nint, 1e3 * EA[:, :, 0, 0][oki].std(), 1e3 * EA[:, :, 1, 0][oki].std(), np.median(hw[oki]), np.percentile(hw[oki], 90)), flush=True)
     print('focal-plane origin at pixel (%.1f, %.1f) of %s (%.2f / %.2f arcsec from the mean of the CCD centers); offset b of the exposures: rms %.3f / %.3f arcsec' % (opx, opy, oname, dcen[0], dcen[1], b[use, 0].std(), b[use, 1].std()), flush=True)
@@ -521,6 +565,7 @@ def main():
         ii = np.flatnonzero(gd)[::max(1, int(gd.sum()) // 300000)]; np.savez(a.out.replace('.fits', '-dump.npz'), c=c[ii], x=x[ii], y=y[ii], px=px[ii], py=py[ii])
     h = fits.Header(); h['CAMERA'] = M['camera']; h['BAND'] = M['band']; h['DEGREE'] = (deg, 'total degree of the polynomial per CCD')
     if a.mask: h['MASK'] = (os.path.basename(a.mask), 'table of masked CCD regions')
+    h['NPASS'] = (it + 1, 'passes of the fit'); h['CONVERGD'] = (CONV, 'part still missing below %.3f mas, static, color, whole model' % (a.tol if a.tol > 0 else 0.05)); h['CONVLEFT'] = (max(CV['left'].values()) if CV['left'] else -1., '[mas] largest part still missing (rms)')
     if a.ivlclip: h['IVLCLIP'] = (1, 'interval terms fitted about the median of CCD and interval')
     if a.localclip: h['LOCCLIP'] = (1, 'static clip about the median of the 64-pixel bin')
     if a.edgemin > 0: h['EDGEMIN'] = (a.edgemin, 'edge bins below this fraction of the median: nearest bin')
@@ -589,5 +634,13 @@ def main():
                                                    fits.Column('DX', 'E', unit='mas', array=[r_[9] for r_ in MKR]), fits.Column('DY', 'E', unit='mas', array=[r_[10] for r_ in MKR])], name='MASKED'))
         hd[-1].header['COMMENT'] = 'regions given no weight from MJD_MIN on: median focal-plane residual (DX, DY) of their stars'; hd[-1].header['COMMENT'] = 'per interval of INTERVALS, against the solution fitted without them'
     fits.HDUList(hd).writeto(a.out, overwrite=True); os.chmod(a.out, 0o640); print('wrote %s  (%.0f s)' % (os.path.basename(a.out), time.time() - t0)); print('DISTORTDONE')
+    if not CONV and a.tol > 0: sys.exit(3)
+
+def check_converged(h, fn):
+    """Stop unless the fit with primary header h says that it converged (FORWARD_ALLOW_UNCONVERGED=1: a warning only; fits before 2026-12-24 have no such keyword)."""
+    if h.get('CONVERGD', False): return
+    t = '%s: %s' % (fn, 'the fit did not converge (%.3f mas missing after %d passes)' % (h['CONVLEFT'], h['NPASS']) if 'CONVERGD' in h else 'no information on its convergence')
+    if os.environ.get('FORWARD_ALLOW_UNCONVERGED', '0') != '1': raise SystemExit(t + ': not used')
+    print('WARNING: ' + t, flush=True)
 
 if __name__ == '__main__': main()
