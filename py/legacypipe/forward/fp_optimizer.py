@@ -11,14 +11,19 @@ ForwardOptimizer puts both back for a point source:
                    getModelPatch (tractor's SmarterDenseOptimizer, on the CPU)
 Galaxies are fitted as before, with the PSF of the reference color.
 
+On a CPU a single source is fitted by cpu_one_source.py, which does the same calculation one image at a time (GpuOptimizer with numpy is starved
+of memory bandwidth when many workers share a node); $LEGACYPIPE_FORWARD_OPTIMIZER=vector keeps GpuOptimizer.
+
 GpuOptimizer keeps the padded pixels and PSF transforms of a set of images between calls (cache_image_params).  oneblob fits
 several kinds of source to the same set, so two are kept here, one for the reference PSF and one for the PSF of the source.
 """
+import os
 from contextlib import contextmanager
 from tractor import PointSource
 from tractor.psf import HybridPixelizedPSF
 from tractor.gpu_optimizer import GpuOptimizer
 from tractor.smarter_dense_optimizer import SmarterDenseOptimizer
+from legacypipe.forward import cpu_one_source
 
 
 def point_source(tr):
@@ -47,6 +52,23 @@ class ForwardOptimizer(GpuOptimizer):
         super().__init__(cp, *args, **kwargs)
         self.caching = False
         self.kept = {}
+        self.per_image = cp == 'numpy' and os.environ.get('LEGACYPIPE_FORWARD_OPTIMIZER') != 'vector'
+
+    def _images(self, tr, src):
+        '''The images prepared for cpu_one_source, with the PSF of the source.'''
+        point = isinstance(src, PointSource); key = ('images', point)
+        ims = self.kept.get(key) if self.caching else None
+        if ims is None or not cpu_one_source.covered(ims, src):
+            old = swap_psfs(tr, src) if point else []
+            try:
+                new = cpu_one_source.prepare(tr, src)
+            finally:
+                for tim, psf in old:
+                    tim.psf = psf
+            if self.caching and ims is None:
+                self.kept[key] = new
+            ims = new
+        return ims
 
     def cache_image_params(self, tr):
         # filled when first needed, for the kind of PSF that is needed
@@ -93,6 +115,9 @@ class ForwardOptimizer(GpuOptimizer):
         src = point_source(tr)
         if src is not None and self._nonlinear(tr, src):
             return SmarterDenseOptimizer.getLinearUpdateDirection(self, tr, priors=priors, get_icov=get_icov, **kwargs)
+        if self.per_image and len(tr.catalog) == 1 and tr.catalog[0] is not None:
+            ims = self._images(tr, tr.catalog[0])
+            return cpu_one_source.update(tr, tr.catalog[0], ims, priors=priors) if ims else None
         with self._prepared(tr, src):
             return super().getLinearUpdateDirection(tr, priors=priors, get_icov=get_icov, **kwargs)
 
@@ -102,5 +127,9 @@ class ForwardOptimizer(GpuOptimizer):
         src = point_source(tr)
         if src is not None and self._nonlinear(tr, src):
             return SmarterDenseOptimizer.tryUpdates(self, tr, X, **kwargs)
+        if self.per_image and len(tr.catalog) == 1 and tr.catalog[0] is not None:
+            ims = self._images(tr, tr.catalog[0])
+            return cpu_one_source.try_steps(self, tr, tr.catalog[0], ims, X, alphas=kwargs.get('alphas')) if ims else (0., 0.)
         with self._prepared(tr, src):
             return super().tryUpdates(tr, X, **kwargs)
+

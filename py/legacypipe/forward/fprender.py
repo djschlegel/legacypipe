@@ -200,6 +200,20 @@ class Calib(object):
         w, u, v = self._wterms(ccd, xi, eta); i, j = self.wi, self.wj
         Tu = np.where(i > 0, i * u ** np.maximum(i - 1, 0) * v ** j, 0.) / self.wscale; Tv = np.where(j > 0, j * u ** i * v ** np.maximum(j - 1, 0), 0.) / self.wscale
         return np.array([[w['CX'] @ Tu, w['CX'] @ Tv], [w['CY'] @ Tu, w['CY'] @ Tv]])
+    def inverse_jacobians(self, ccd, x, y):
+        """The inverse of J of pixel_geometry() [pixel/arcsec] at many CCD pixels (x, y): array (2, 2) + x.shape."""
+        x = np.asarray(x, float); y = np.asarray(y, float); sh = x.shape; x = x.ravel(); y = y.ravel(); w = self.wcs[self.ic[ccd]]; i, j = self.wi, self.wj; mi = max(i.max(), j.max())
+        def dpix(xi, eta):
+            u = (xi - w['XI0']) / self.wscale; v = (eta - w['ETA0']) / self.wscale; U = u ** np.arange(mi + 1)[:, None]; V = v ** np.arange(mi + 1)[:, None]
+            T = U[i] * V[j]; Tu = i[:, None] * U[np.maximum(i - 1, 0)] * V[j] / self.wscale; Tv = j[:, None] * U[i] * V[np.maximum(j - 1, 0)] / self.wscale
+            return w['CX'] @ T, w['CY'] @ T, w['CX'] @ Tu, w['CX'] @ Tv, w['CY'] @ Tu, w['CY'] @ Tv
+        xi = np.full(len(x), float(w['XI0'])); eta = np.full(len(x), float(w['ETA0']))
+        for _ in range(5):
+            px, py, a, b, c, d = dpix(xi, eta); dt = a * d - b * c; ex, ey = x - px, y - py; xi = xi + (d * ex - b * ey) / dt; eta = eta + (a * ey - c * ex) / dt
+        _, _, a, b, c, d = dpix(xi, eta); X, Y = np.deg2rad(xi), np.deg2rad(eta); rb, db = np.deg2rad(self.rb), np.deg2rad(self.db); den = np.cos(db) - Y * np.sin(db)
+        ra = rb + np.arctan2(X, den); dec = np.rad2deg(np.arctan(np.cos(ra - rb) * (np.sin(db) + Y * np.cos(db)) / den)); ra = np.rad2deg(ra); h = 2e-4; cd = np.cos(np.deg2rad(dec))
+        g = lambda r, q: np.array(gnomonic(r, q, self.rb, self.db)); E = (g(ra + h / cd, dec) - g(ra - h / cd, dec)) / (2. * h); N = (g(ra, dec + h) - g(ra, dec - h)) / (2. * h)
+        return np.array([[a * E[0] + b * E[1], a * N[0] + b * N[1]], [c * E[0] + d * E[1], c * N[0] + d * N[1]]]).reshape((2, 2) + sh) / 3600.
     def jacobian(self, ccd, ra, dec, dpix=(0., 0.)):
         """J [arcsec/pixel]: (East, North) = J (dx, dy) at a sky position on the CCD; East = d(RA) cos(Dec).  dpix: evaluate
         the polynomial dpix pixels away from that position (the fitter takes J at the pixel where the star lands, which the
@@ -447,12 +461,18 @@ class Calib(object):
             else:
                 m = m + ws * self.quad_term(quad, qE, qN)
         ng = self.ng; P2 = grid.reshape(ng, ng); gx = (uE + self.rga) / self.gs; gy = (uN + self.rga) / self.gs; q = np.arange(-1, 3)
+        inn = None
+        if not grad:
+            # only the pixels the grid reaches (it is zero outside its nodes)
+            inn = np.flatnonzero(np.any((gx > -2) & (gx < ng + 1) & (gy > -2) & (gy < ng + 1), axis=0)); gx = gx[:, inn]; gy = gy[:, inn]
         jx = np.floor(gx).astype(int)[..., None] + q; jy = np.floor(gy).astype(int)[..., None] + q
         okx = (jx >= 0) & (jx < ng); oky = (jy >= 0) & (jy < ng)
         Pv = P2[np.clip(jy, 0, ng - 1)[..., :, None], np.clip(jx, 0, ng - 1)[..., None, :]] * (oky[..., :, None] & okx[..., None, :]) * w[:, None, None, None]
         ty = gy[..., None] - jy; tx = gx[..., None] - jx; wy = keys(ty); wx = keys(tx); sh = (2 * half + 1, 2 * half + 1)
-        m = m + np.einsum('kpyx,kpy,kpx->p', Pv, wy, wx)
-        if not grad: return m.reshape(sh)
+        v = np.einsum('kpyx,kpy,kpx->p', Pv, wy, wx)
+        if not grad:
+            m[inn] += v; return m.reshape(sh)
+        m = m + v
         gX = np.einsum('kpyx,kpy,kpx->p', Pv, wy, dkeys(tx)); gY = np.einsum('kpyx,kpy,kpx->p', Pv, dkeys(ty), wx)
         mx = mx - (gX * J[0, 0] + gY * J[1, 0]) / self.gs; my = my - (gX * J[0, 1] + gY * J[1, 1]) / self.gs
         return m.reshape(sh), mx.reshape(sh), my.reshape(sh)

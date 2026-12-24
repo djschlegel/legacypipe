@@ -3168,6 +3168,7 @@ def get_fiber_fluxes(cat, T, targetwcs, H, W, pixscale, bands,
         if patch is None:
             continue
         br = src.getBrightness()
+        unitfiber = None
         for iband,(modimg,band) in enumerate(zip(modimgs,bands)):
             flux = br.getFlux(band)
             flux_iv = T.flux_ivar[isrc, iband]
@@ -3175,19 +3176,20 @@ def get_fiber_fluxes(cat, T, targetwcs, H, W, pixscale, bands,
                 continue
             # Accumulate into image containing all models
             patch.addTo(modimg, scale=flux)
-            # Add to blank image & photometer
-            patch.addTo(onemod, scale=flux)
-            sx,sy = faketim.getWcs().positionToPixel(src.getPosition())
-            aper = CircularAperture((sx, sy), fiberrad)
-            p = aperture_photometry(onemod, aper)
-            f = p.field('aperture_sum')[0]
+            if unitfiber is None:
+                # Add the unit-flux model to the blank image & photometer it once: the same shape in every band
+                # (do_photometry, not aperture_photometry, which builds a table per call)
+                patch.addTo(onemod, scale=1.)
+                sx,sy = faketim.getWcs().positionToPixel(src.getPosition())
+                unitfiber = float(CircularAperture((sx, sy), fiberrad).do_photometry(onemod)[0][0])
+                # Blank out the image again
+                x0,x1,y0,y1 = patch.getExtent()
+                onemod[y0:y1, x0:x1] = 0.
+            f = unitfiber * flux
             if not np.isfinite(f):
                 # If the source is off the brick (eg, ref sources), can be NaN
                 continue
             fiberflux[isrc,iband] = f
-            # Blank out the image again
-            x0,x1,y0,y1 = patch.getExtent()
-            onemod[y0:y1, x0:x1] = 0.
 
     # Now photometer the accumulated images
     # Aperture photometry locations
@@ -4837,6 +4839,10 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
         kwargs.update(mp=mp)
     else:
         from legacypipe.trackingpool import TrackingPool
+        if os.environ.get('LEGACYPIPE_FORWARD_RUN'):
+            # one copy of the calibrations for all workers
+            from legacypipe.forward import shared
+            shared.start()
         if gpu_threads > 0:
             info('Creating %i GPU workers' % gpu_threads)
             pool_gpu = TrackingPool(gpu_threads,
