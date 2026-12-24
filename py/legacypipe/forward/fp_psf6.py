@@ -2442,16 +2442,25 @@ def ccd_astro_fit(res, ci, uv, sel, nccd):
         out[ok, j] = (C[:, j] * sh)[ok]
     return out, t2, C, V
 
+def a_pix(J): return float(np.sqrt(abs(np.linalg.det(J))))         # pixel scale [arcsec] of a WCS Jacobian
+
 def apply_gp_map(stars, tag, nfold=5):
     """--astro-map gp.  Training stars: the Gaia fitting stars brighter than --map-gmax in Gaia G (DECam: than 19.5 in the band, as for the mean map).  Their offsets,
     less a cubic polynomial over the field, define the kernel and are interpolated to every Gaia star: to the training
     stars themselves from the other four fifths (so no star sees its own offset), to all others from all of them."""
     import scipy.linalg as sla
-    A = [s for s in stars if s['half'] == 0 and (s['g'] < 19.5 if a.map_gmax is None else s['gmag_gaia'] < a.map_gmax) and abs(s['dx_' + tag]) < 0.4 and abs(s['dy_' + tag]) < 0.4
-         and not s.get('clipped', False)]
+    A = [s for s in stars if s['half'] == 0 and (s['g'] < 19.5 if a.map_gmax is None else s['gmag_gaia'] < a.map_gmax) and np.isfinite(s['dx_' + tag]) and np.isfinite(s['dy_' + tag])]
     off = np.array([s['J0'] @ [s['dx_' + tag], s['dy_' + tag]] for s in A]) * 1000.          # mas (E, N)
-    ok = np.all(np.abs(off - np.median(off, axis=0)) < 150., axis=1)
-    A = [s for s, o_ in zip(A, ok) if o_]; off = off[ok]; n_ = len(A)
+    # outliers are judged against the stars of the same CCD, not against the field: an exposure can have a distortion of 0.3 arcsec in one corner, and all stars of a CCD there are then
+    # far from the median of the field, and badly fitted (clipped) because their positions are wrong (before 2026-12-24 such CCDs lost all their stars and got no correction)
+    cA = np.array([s['ccd'] for s in A]); cl = np.array([bool(s.get('clipped', False)) for s in A]); ok = np.zeros(len(A), bool); loc = np.zeros_like(off); far = []; pix = 1000. * a_pix(A[0]['J0'])
+    for c_ in np.unique(cA):
+        q = np.flatnonzero(cA == c_); m_ = np.median(off[q], axis=0); w_ = 1.4826 * np.median(np.abs(off[q] - m_), axis=0); lim = np.clip(5. * w_, 0.4 * pix, 2. * pix) if len(q) >= 8 else np.full(2, 0.4 * pix)
+        if len(q) < 8: m_ = np.zeros(2)
+        loc[q] = m_; ok[q] = np.all(np.abs(off[q] - m_) < lim, axis=1) & (~cl[q] if cl[q].mean() < 0.4 else True)
+        if np.hypot(*m_) > 0.4 * pix: far.append('%s %.0f %.0f' % (c_, *m_))
+    if far: print('CCDs whose stars are more than 0.4 pixel from the positions so far [mas E, N]: %s' % '; '.join(far), flush=True)
+    A = [s for s, o_ in zip(A, ok) if o_]; off = off[ok]; loc = loc[ok]; n_ = len(A)
     xy = np.array([[s['xi'], s['eta']] for s in A]); g = np.array([s['g'] for s in A])
     poly = lambda x, y: np.array([x ** i * y ** j for i in range(4) for j in range(4 - i)]).T
     PA = poly(xy[:, 0], xy[:, 1])
@@ -2459,6 +2468,13 @@ def apply_gp_map(stars, tag, nfold=5):
     xg = np.array([[s['xi'], s['eta']] for s in G]); PG = poly(xg[:, 0], xg[:, 1])
     ina = np.array([ida.get(id(s), -1) for s in G]); rest = ina < 0
     fold = np.argsort(np.argsort((xy[:, 0] * 7919.13 + xy[:, 1] * 104729.7) % 1.)) * nfold // n_
+    cu, cj_ = np.unique([s['ccd'] for s in A], return_inverse=True)
+    def ccdm(v_, q_):                                          # median of the CCD (8 stars or more, else 0) for each star of the selection q_
+        j_ = cj_[q_]; m_ = np.zeros(len(cu))
+        for i_ in range(len(cu)):
+            w_ = v_[j_ == i_]
+            if len(w_) >= 8: m_[i_] = np.median(w_)
+        return m_[j_]
     pred = np.zeros((len(G), 2)); info = []; kpar = []; kpar2 = []; gpsol = []
     CA = a.ccd_astro == 'affine'; CTX['ccdast'] = {}
     if CA:
@@ -2473,15 +2489,15 @@ def apply_gp_map(stars, tag, nfold=5):
         if a.gp_kernel == 'iso':
             A_, L_, g_ = gp_iso_kernel(xy, res); k0 = A_; rs_ = 1.4826 * np.median(np.abs(res - np.median(res)))
             kfun = lambda dx, dy, A_=A_, L_=L_, g_=g_: A_ * np.exp(-(np.hypot(dx, dy) / L_) ** g_); kfun.par = (0., 1., 1., A_, L_, g_)
-            wins = lambda v_, rs_=rs_: np.clip(v_, -5 * rs_, 5 * rs_)          # outliers do not drive the interpolation
+            wins = lambda v_, q_=slice(None), rs_=rs_: ccdm(v_, q_) + np.clip(v_ - ccdm(v_, q_), -5 * rs_, 5 * rs_)          # outliers (from the median of their CCD) do not drive the interpolation
             kpar.append((np.sqrt(A_), L_ * 60., g_))
         elif a.gp_kernel == 'iso2':
             A1_, L1_, g_, A2_, L2_ = gp_iso2_kernel(xy, res); k0 = A1_ + A2_; rs_ = 1.4826 * np.median(np.abs(res - np.median(res)))
             kfun = lambda dx, dy, A1_=A1_, L1_=L1_, g_=g_, A2_=A2_, L2_=L2_: A1_ * np.exp(-(np.hypot(dx, dy) / L1_) ** g_) + A2_ * np.exp(-(np.hypot(dx, dy) / L2_) ** 2); kfun.par = (A1_, L1_, g_, A2_, L2_, 2.)
-            wins = lambda v_, rs_=rs_: np.clip(v_, -5 * rs_, 5 * rs_)
+            wins = lambda v_, q_=slice(None), rs_=rs_: ccdm(v_, q_) + np.clip(v_ - ccdm(v_, q_), -5 * rs_, 5 * rs_)
             kpar.append((np.sqrt(A2_), L2_ * 60., 2.)); kpar2.append((np.sqrt(A1_), L1_ * 60., g_))
         else:
-            K, nb = gp_kernel(xy, res); k0 = K[nb, nb]; kfun = lambda dx, dy, K=K, nb=nb: gp_kval(K, nb, dx, dy); wins = lambda v_: v_
+            K, nb = gp_kernel(xy, res); k0 = K[nb, nb]; kfun = lambda dx, dy, K=K, nb=nb: gp_kval(K, nb, dx, dy); wins = lambda v_, q_=slice(None): v_
         gb = np.floor(g * 2) / 2; nv = np.zeros(n_)
         for b_ in np.unique(gb):
             q_ = gb == b_; nv[q_] = max((1.4826 * np.median(np.abs(res[q_] - np.median(res[q_])))) ** 2 - k0, 1.)
@@ -2499,7 +2515,7 @@ def apply_gp_map(stars, tag, nfold=5):
             tr = fold != f; te = ~tr
             cf = np.linalg.lstsq(PA[tr], off[tr, k], rcond=None)[0]; rf = off[:, k] - PA @ cf
             ctf = np.sum(DA * ccd_astro_fit(rf, ci, uv, tr, len(cn_))[0][ci], axis=1) if CA else np.zeros(n_)      # per-CCD terms without this fifth
-            af = sla.solve(Kaa[np.ix_(tr, tr)] + np.diag(nv[tr]), wins((rf - ctf)[tr]), assume_a='pos', check_finite=False)
+            af = sla.solve(Kaa[np.ix_(tr, tr)] + np.diag(nv[tr]), wins((rf - ctf)[tr], tr), assume_a='pos', check_finite=False)
             pa[te] = PA[te] @ cf + ctf[te] + Kaa[np.ix_(te, tr)] @ af
         pred[~rest, k] = pa[ina[~rest]]
         info.append((np.sqrt(max(k0, 0.)), np.sqrt(np.median(nv)), np.std(PA @ c)))

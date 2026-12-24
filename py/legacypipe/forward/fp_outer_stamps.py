@@ -70,10 +70,19 @@ def _ccd(zfn, det, off, size):
         rows.append(dict(source_id=G['source_id'][near[i]], g=g[i], bp_rp=G['bp_rp'][near[i]], ra=ra, dec=dec, ccd=det, x=x[i], y=y[i], tx=dx * cq - dy * sq, ty=dx * sq + dy * cq, camrot=np.rad2deg(np.arctan2(e1[1], e1[0])), q=q, zd=zd,
                          f35=float(v[ap].sum()) if full and ok[ap].all() else np.nan, wide=wide, fine=binned(NF, DF), coarse=binned(NC, DC) if wide else None))
     return rows
-def main():
-    import healpy as hp, multiprocessing as mp
+def visit_gaia(s):
+    """(Gaia stars G < 20 within 1.95 deg of the boresight at the epoch of the visit: dict source_id, g, bp_rp, ra, dec; mid-exposure MJD (UTC); boresight) of a visit, s: SVI of one of its detectors"""
+    import healpy as hp
     from legacypipe.forward.fp_centroid import gaia_pix
     from legacypipe.forward.fp_distort import gaia_epoch
+    o = s.meta['obs_info']; jb = sum(o['datetime_begin']) - 2400000.5; je = sum(o['datetime_end']) - 2400000.5; mjd = 0.5 * (jb + je) - 37. / 86400.; bore = [float(t) for t in o['tracking_radec']]
+    vc = unit(*bore); G = []
+    for p in hp.query_disc(32, vc, np.deg2rad(1.95), inclusive=True, nest=True):
+        g_ = gaia_pix(p, 20.1); G.append(g_[(g_['PHOT_G_MEAN_MAG'] < 20.) & (unit(g_['RA'], g_['DEC']) @ vc > np.cos(np.deg2rad(1.95)))])
+    G = np.concatenate(G); ra, dec = gaia_epoch(G['RA'], G['DEC'], G['PMRA'], G['PMDEC'], G['PARALLAX'], G['REF_EPOCH'], mjd + 69.184 / 86400.)
+    return dict(source_id=np.array(G['SOURCE_ID']), g=np.array(G['PHOT_G_MEAN_MAG'], float), bp_rp=np.array(G['BP_RP'], float), ra=ra, dec=dec), mjd, bore
+def main():
+    import multiprocessing as mp
     lst, out = sys.argv[1:3]; nproc = int(sys.argv[3]) if len(sys.argv) > 3 else 100; k, n = [int(v) for v in (sys.argv[4] if len(sys.argv) > 4 else '0/1').split('/')]
     os.makedirs(out, exist_ok=True); vis = [int(l.split()[0]) for l in open(lst) if l.strip() and l[0] != '#'][k::n]
     from legacypipe.forward import bad_images
@@ -83,12 +92,8 @@ def main():
         if os.path.exists(fn): continue
         zfn = fppaths.rubin_visit_zip(v); M = fppaths.rubin_members(zfn); b_ = bad_images.bad_ccds('lsst', v); M = [m for m in M if not ({str(m[0]), str(m[1])} & b_)]
         with open(zfn, 'rb') as f: s = rubin_svi.SVI(parts=rubin_svi.read_meta(f, M[0][2]))
-        o = s.meta['obs_info']; jb = sum(o['datetime_begin']) - 2400000.5; je = sum(o['datetime_end']) - 2400000.5; mjd = 0.5 * (jb + je) - 37. / 86400.; bore = [float(t) for t in o['tracking_radec']]
-        vc = unit(*bore); G = []
-        for p in hp.query_disc(32, vc, np.deg2rad(1.95), inclusive=True, nest=True):
-            g_ = gaia_pix(p, 20.1); G.append(g_[(g_['PHOT_G_MEAN_MAG'] < 20.) & (unit(g_['RA'], g_['DEC']) @ vc > np.cos(np.deg2rad(1.95)))])
-        G = np.concatenate(G); ra, dec = gaia_epoch(G['RA'], G['DEC'], G['PMRA'], G['PMDEC'], G['PARALLAX'], G['REF_EPOCH'], mjd + 69.184 / 86400.)
-        _G.update(gaia=dict(source_id=np.array(G['SOURCE_ID']), g=np.array(G['PHOT_G_MEAN_MAG'], float), bp_rp=np.array(G['BP_RP'], float), ra=ra, dec=dec), u=unit(ra, dec), mjd=mjd, bore=bore, q0=float(zenith_angle_pa(bore[0], bore[1], mjd)[0]))
+        o = s.meta['obs_info']; G, mjd, bore = visit_gaia(s); ra, dec = G['ra'], G['dec']
+        _G.update(gaia=G, u=unit(ra, dec), mjd=mjd, bore=bore, q0=float(zenith_angle_pa(bore[0], bore[1], mjd)[0]))
         with mp.get_context('fork').Pool(nproc) as pool: R = pool.map(_one, [(zfn, a, b, c, d) for a, b, c, d in M], chunksize=1)
         err = [r for r in R if isinstance(r, tuple)]; R = [q for r in R if not isinstance(r, tuple) for q in r]
         if not R: print(v, 'no stars', err[:2], flush=True); continue
