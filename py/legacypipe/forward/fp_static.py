@@ -1,6 +1,6 @@
 """Static astrometric model of a camera and filter (layer 1): pixel position on a CCD to focal-plane position [arcsec].
 Reads the final static file $FORWARD_CALIB_DIR/<camera>/static/distortion/distortion-<band>.fits in either form:
-  FORM = tpv (fp_distort_tpv.py):    f = q + G(q) + MAP
+  FORM = tpv (fp_distort_tpv.py):    f = q + G(q) + DPOLY_c(u, v) + MAP      DPOLY_c: exponents of u, v in HDU CCDTERMS (files before 2026-12-23 hold it in MAP)
   FORM = joint (fp_distort_joint.py): f = q + DPOLY_c(u, v) + G(q) + RADIAL + EDGE + MAP
 with, for a pixel position (x, y) counted from 0 at the center of the first pixel:
   q       = 3600 CD (p - CRPIX)                 CD [deg/pixel] and CRPIX of the CCD (HDU CCDS)
@@ -19,7 +19,8 @@ class StaticModel(object):
         F = fits.open(fn); h = F[0].header; self.h = h; self.form = h.get('FORM', 'tpv'); C = F['CCDS'].data; self.names = [s.strip() for s in C['CCDNAME']]; self.used = np.asarray(C['USED'], bool)
         self.crpix = np.stack([C['CRPIX1'], C['CRPIX2']], 1).astype(float); self.cd = np.asarray(C['CD'], float).reshape(-1, 2, 2); self.ix = dict((n, i) for i, n in enumerate(self.names))
         G = F['FUNCTION'].data; self.gi, self.gj = np.asarray(G['I']), np.asarray(G['J']); self.g = np.stack([G['GX'], G['GY']], 1).astype(float); self.rs = float(h['RSCALE'])
-        self.map = F['MAP'].data.astype(float); self.nb = int(h['BINNING']); self.quad = None; self.rad = None; self.edge = None
+        self.map = F['MAP'].data.astype(float); self.nb = int(h['BINNING']); self.quad = None; self.rad = None; self.edge = None; self.dpoly = None
+        if 'CCDTERMS' in F: self.dpoly = np.stack([C['DPOLYX'], C['DPOLYY']], 1).astype(float); self.dterms = [(int(i), int(j)) for i, j in zip(F['CCDTERMS'].data['I'], F['CCDTERMS'].data['J'])]
         if self.form == 'joint':
             self.quad = np.stack([C['DPOLYX'], C['DPOLYY']], 1).astype(float); R = F['RADIAL'].data; self.rad = (np.asarray(R['R'], float), np.asarray(R['DR'], float), np.array([h['RCENX'], h['RCENY']], float))
             self.edge = (F['EDGECOL'].data.astype(float), F['EDGEROW'].data.astype(float), int(h['EDGEBIN']))
@@ -42,6 +43,8 @@ class StaticModel(object):
             u = (x - self.h['XC']) / self.h['XS']; v = (y - self.h['YC']) / self.h['YS']; f = f + np.stack([np.ones_like(u), u, v, u * u, u * v, v * v], -1) @ self.quad[c].T
             R, DR, cen = self.rad; d = q - cen; r = np.hypot(d[..., 0], d[..., 1]); f = f + 1e-3 * (np.interp(r, R, DR) / np.maximum(r, 1e-6))[..., None] * d
             if useedge: f = f + self.edgeval(x, y)
+        if self.dpoly is not None:
+            u = (x - self.h['XC']) / self.h['XS']; v = (y - self.h['YC']) / self.h['YS']; f = f + np.stack([u ** i * v ** j for i, j in self.dterms], -1) @ self.dpoly[c].T
         if usemap: f = f + 1e-3 * self.mapval(c, x, y)
         return f
 

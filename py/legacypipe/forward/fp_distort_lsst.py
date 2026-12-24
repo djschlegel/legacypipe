@@ -10,7 +10,7 @@ LAM = dict(u=0.37, g=0.48, r=0.62, i=0.754, z=0.869, y=0.971); PRES, TEMP = 742.
 GCOLS = ['SOURCE_ID', 'RA', 'DEC', 'PMRA', 'PMDEC', 'PARALLAX', 'REF_EPOCH', 'PHOT_G_MEAN_MAG', 'BP_RP']
 RAFTS = ['R01', 'R02', 'R03', 'R10', 'R11', 'R12', 'R13', 'R14', 'R20', 'R21', 'R22', 'R23', 'R24', 'R30', 'R31', 'R32', 'R33', 'R34', 'R41', 'R42', 'R43']
 CCDS = ['%s_S%d%d' % (r, i, j) for r in RAFTS for i in range(3) for j in range(3)]          # detector number = index (R22_S11 = 94)
-KEYS = ('c', 'x', 'y', 'az', 'alt', 'col', 'g'); CACHE = {}
+KEYS = ('c', 'x', 'y', 'az', 'alt', 'col', 'g'); CACHE = {}; MINSTAR = 2000        # fewest stars of a visit
 
 def gaia_pix(p):
     if p not in CACHE:
@@ -35,7 +35,7 @@ def one(row):
         cnt = np.bincount(k[m], minlength=len(G)); m &= (cnt[np.clip(k, 0, len(G) - 1)] == 1)                       # one source per Gaia star
         close = np.array([len(q) for q in tr.query_ball_point(ug[k[m]], 2.0 / 206264.8)]) > 1; mi = np.flatnonzero(m)[~close]      # no other Gaia star within 2 arcsec
         T = T[mi]; kk = k[mi]
-        if len(T) < 2000: return None
+        if len(T) < MINSTAR: return None
         az, alt = apparent_altaz(ra[kk], dec[kk], mjd, 'tai', SITE, LAM[band], PRES, TEMP)
         return dict(band=band, visit=v, mjd=mjd, c=T['detector'].astype('i2'), x=T['x'].astype('f4'), y=T['y'].astype('f4'), az=az, alt=alt, col=G['BP_RP'][kk].astype('f4'), g=G['PHOT_G_MEAN_MAG'][kk].astype('f4'))
     except Exception as ex:

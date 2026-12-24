@@ -1,7 +1,11 @@
 """Static astrometric model of a camera in its final form, from a solution of fp_distort.py (one polynomial per CCD):
   focal position [arcsec]   q = CD (p - CRPIX) 3600           per CCD: reference pixel and 2x2 matrix (HDU CCDS)
-  distorted position        P = q + G(q) + MAP                 G: one polynomial of degree 7 per filter (HDU FUNCTION);
-                                                               MAP: what G misses, binned per CCD (HDU MAP), bilinear
+  distorted position        P = q + G(q) + DPOLY_c(u, v) + MAP    G: one polynomial of degree 7 per filter (HDU FUNCTION);
+                                                               DPOLY_c: what q + G misses of the solution of the CCD, a polynomial of the
+                                                               degree of the fit in u = (x - XC) / XS, v = (y - YC) / YS (columns DPOLYX, DPOLYY
+                                                               of CCDS, exponents in HDU CCDTERMS; 2.3 to 3 mas rms for LSSTCam);
+                                                               MAP: mean star residual about the solution, binned per CCD (HDU MAP), bilinear
+q + G + DPOLY_c is the fitted solution itself (checked below).  Until 2026-12-23 DPOLY_c was part of MAP, which the readers leave out.
 This is the structure of the FITS TPV convention: one set of PV coefficients for every CCD of a filter (columns PV1, PV2 of
 FUNCTION, for coordinates in degrees), a CRPIX and CD matrix per CCD.  The per-interval and per-night terms of each CCD and
 the color terms (HDU COLOR) are copied from the fit.  usage: python -m legacypipe.forward.fp_distort_tpv FIT.fits OUT.fits [DEGREE]"""
@@ -24,7 +28,13 @@ def main():
         us = np.abs(A).sum(0) > 0; sol = np.zeros((A.shape[1], 2)); sol[us] = np.linalg.lstsq(A[:, us], Pb[ci, pi], rcond=None)[0]
         aff = sol[:3 * nc].reshape(nc, 3, 2); g = sol[3 * nc:]; q = np.einsum('pk,cka->cpa', L, aff)
     Gq = np.stack([sum(g[k, ax] * (q[:, :, 0] / RS) ** i * (q[:, :, 1] / RS) ** j for k, (i, j) in enumerate(tm)) for ax in (0, 1)], 2)
-    smooth = 1e3 * (Pb - q - Gq); MAP = np.where(cov[:, :, None], smooth + np.moveaxis(RM.reshape(nc, 2, -1), 1, 2), 0.)                       # [mas]
+    smooth = 1e3 * (Pb - q - Gq); MAP = np.where(cov[:, :, None], np.moveaxis(RM.reshape(nc, 2, -1), 1, 2), 0.)                       # [mas]
+    deg = int(max(np.asarray(pu) + np.asarray(pv))); assert deg >= n, 'the degree of the CCD polynomials must reach that of G'
+    ug, vg = [v_.ravel() for v_ in np.meshgrid(np.cos(np.pi * (np.arange(14) + 0.5) / 14), np.cos(np.pi * (np.arange(14) + 0.5) / 14))]; Bg = np.stack([ug ** i * vg ** j for i, j in zip(pu, pv)], 1); DP = np.zeros((nc, 2, len(pu))); worst = 0.
+    for c in np.flatnonzero(T['USED']):                    # P_c and q + G(q) are both polynomials of degree 7 in u, v: their difference is one exactly
+        qg = np.stack([ug, vg, np.ones(len(ug))], 1) @ aff[c]; gg = np.stack([sum(g[k, ax] * (qg[:, 0] / RS) ** i * (qg[:, 1] / RS) ** j for k, (i, j) in enumerate(tm)) for ax in (0, 1)], 1); pg = np.stack([Bg @ T['COEFX'][c], Bg @ T['COEFY'][c]], 1)
+        cf = np.linalg.lstsq(Bg, pg - qg - gg, rcond=None)[0]; DP[c] = cf.T; worst = max(worst, 1e3 * np.abs(Bg @ cf - (pg - qg - gg)).max())
+    print('   polynomial per CCD of degree %d (%d terms): q + G + DPOLY reproduces the solution to %.1e mas' % (deg, len(pu), worst), flush=True)
     rms = lambda a: np.sqrt(np.mean(a ** 2)); print('%s %s: G of degree %d (%d terms per axis) + affine per CCD leaves %.2f / %.2f mas of the fitted solution; with the star residuals the map holds %.2f / %.2f mas rms'
           % (h['CAMERA'], h['BAND'], n, nt, rms(smooth[cov][:, 0]), rms(smooth[cov][:, 1]), rms(MAP[cov][:, 0]), rms(MAP[cov][:, 1])), flush=True)
     # per CCD: CD [deg/pixel] and CRPIX (0-indexed pixel at which q = 0)
@@ -57,16 +67,18 @@ def main():
     ho['FDEGREE'] = (n, 'degree of the distortion function G'); ho['RSCALE'] = (RS, '[arcsec] G: terms (qx/RSCALE)^I (qy/RSCALE)^J'); ho['BINNING'] = (nb, '[pixel] bins of MAP')
     ho['PIXZERO'] = (0, 'pixel coordinates count from 0 (tractor convention)'); ho['SOURCE'] = os.path.basename(fn)
     for s_ in __doc__.split('\n')[1:9]: ho['COMMENT'] = s_[:72]
-    ho['COMMENT'] = 'Order: q from CCDS; f = q + G(q) + MAP/1000 (bilinear in bin centers'; ho['COMMENT'] = '(k + 0.5) BINNING); then color, interval and night terms as in the fit.'
+    ho['COMMENT'] = 'Order: q from CCDS; f = q + G(q) + DPOLY(u, v) + MAP/1000 (bin centers'; ho['COMMENT'] = '(k + 0.5) BINNING); then color, interval and night terms as in the fit.'
     hd = [fits.PrimaryHDU(header=ho),
           fits.BinTableHDU.from_columns([fits.Column('I', 'J', array=np.array([t[0] for t in tm])), fits.Column('J', 'J', array=np.array([t[1] for t in tm])),
                                          fits.Column('GX', 'D', unit='arcsec', array=g[:, 0]), fits.Column('GY', 'D', unit='arcsec', array=g[:, 1])], name='FUNCTION'),
           fits.BinTableHDU.from_columns([fits.Column('K', 'J', array=np.arange(40)), fits.Column('PV1', 'D', array=pv1), fits.Column('PV2', 'D', array=pv2)], name='TPV'),
           fits.BinTableHDU.from_columns([fits.Column('CCDNAME', '12A', array=T['CCDNAME']), fits.Column('USED', 'L', array=T['USED']), fits.Column('CRPIX1', 'D', unit='pixel', array=CRP[:, 0]),
-                                         fits.Column('CRPIX2', 'D', unit='pixel', array=CRP[:, 1]), fits.Column('CD', '4D', unit='deg/pixel', array=CD.reshape(nc, 4))], name='CCDS'),
+                                         fits.Column('CRPIX2', 'D', unit='pixel', array=CRP[:, 1]), fits.Column('CD', '4D', unit='deg/pixel', array=CD.reshape(nc, 4)),
+                                         fits.Column('DPOLYX', '%dD' % len(pu), unit='arcsec', array=DP[:, 0]), fits.Column('DPOLYY', '%dD' % len(pu), unit='arcsec', array=DP[:, 1])], name='CCDS'),
           fits.ImageHDU(MAP.reshape(nc, nby, nbx, 2).transpose(0, 3, 1, 2).astype('f4'), name='MAP'), fits.ImageHDU(RN, name='MAPN')]
     hd[2].header['COMMENT'] = 'TPV coefficients PV1_K, PV2_K for coordinates in degrees (same for every CCD)'; hd[3].header['COMMENT'] = 'CD: CD1_1, CD1_2, CD2_1, CD2_2; CRPIX counted from 0 (add 1 for a FITS header)'
-    hd[4].header['BUNIT'] = 'mas'; hd[4].header['COMMENT'] = '(CCD, axis, ybin, xbin): added to q + G(q); zero where MAPN < 20'
+    hd[4].header['BUNIT'] = 'mas'; hd[4].header['COMMENT'] = '(CCD, axis, ybin, xbin): mean star residual, added last; zero where MAPN < 20'
+    hd.append(fits.BinTableHDU.from_columns([fits.Column('I', 'J', array=np.asarray(pu)), fits.Column('J', 'J', array=np.asarray(pv))], name='CCDTERMS')); hd[-1].header['COMMENT'] = 'DPOLYX, DPOLYY of CCDS: coefficients of u^I v^J, u = (x - XC)/XS, v = (y - YC)/YS'
     for nm in ('INTERVALS', 'CCDINTERVAL', 'NIGHTS', 'CCDNIGHT', 'COLOR', 'MASKED'):
         if nm in F: hd.append(F[nm].copy())
     fits.HDUList(hd).writeto(out, overwrite=True); os.chmod(out, 0o640); print('   wrote', os.path.basename(out))

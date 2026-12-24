@@ -446,7 +446,8 @@ def main():
             nj = nh + 3; Bc = np.stack([np.ones(NC), cxm, cym] + [cxm ** i * cym ** j for i, j in ht], 1); BB = (Bc[:, :, None] * Bc[:, None, :]).reshape(NC, nj * nj)
             ng = np.bincount(ke[gd], minlength=ne * NC).reshape(ne, NC).astype(float); Nh = (ng @ BB).reshape(ne, nj, nj)
             Rh = np.stack([np.bincount(ke[gd], weights=f[gd], minlength=ne * NC).reshape(ne, NC) @ Bc for f in (qx - px - ctx - dnx, qy - py - cty - dny)], 2)
-            okh = use & ((ng >= 5).sum(1) >= 3 * nh); Nh[~okh] = np.eye(nj); Rh[~okh] = 0.; H = np.linalg.solve(Nh, Rh)[:, 3:]; H[okh] -= H[okh].mean(0); del ng, Nh, Rh
+            okh = use & ((ng >= 5).sum(1) >= 3 * nh); ev_ = np.linalg.eigvalsh(Nh[okh]); okh[np.flatnonzero(okh)[~(ev_[:, 0] > 1e-6 * ev_[:, -1])]] = False      # stars on a part of the field only: no polynomial
+            Nh[~okh] = np.eye(nj); Rh[~okh] = 0.; H = np.linalg.solve(Nh, Rh)[:, 3:]; H[okh] -= H[okh].mean(0); del ng, Nh, Rh
             uu = px / Rf; vv = py / Rf; hx = np.zeros(n); hy = np.zeros(n)
             for k, (i, j) in enumerate(ht): mk = uu ** i * vv ** j; hx += H[e, k, 0] * mk; hy += H[e, k, 1] * mk
             del uu, vv, mk
