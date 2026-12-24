@@ -2580,7 +2580,7 @@ def _bounce_one_blob(X):
                 debug('Blob_unique cut kept', len(result), 'of', ntot, 'sources')
 
         from legacypipe.forward import shared
-        shared.trim()
+        shared.trim(60.)
         return dict(brickname=brickname, iblob=iblob, result=result)
 
     except QuitNowException as q:
@@ -2674,6 +2674,10 @@ def _get_both_mods(*X):
             NEA.append(no_nea)
             continue
         patch = src.getModelPatch(tim)
+        # The PSF keeps a Fourier transform for every source position: with 14,000 sources,
+        # 1 to 2 GB per process.  No other source uses them.
+        if hasattr(tim.psf, 'clear_cache'):
+            tim.psf.clear_cache()
         if patch is None:
             NEA.append(no_nea)
             continue
@@ -2716,6 +2720,8 @@ def _get_both_mods(*X):
 
     if hasattr(tim.psf, 'clear_cache'):
         tim.psf.clear_cache()
+    from legacypipe.forward import shared
+    shared.trim(0.)
     return [mod, blobmod], NEA
 
 def stage_coadds(survey=None, bands=None, version_header=None, targetwcs=None,
