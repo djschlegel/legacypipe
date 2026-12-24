@@ -68,6 +68,20 @@ def _grid_interp(img, x, y, step, first=0.):
     out = np.array([map_coordinates(p.astype(float), co, order=1, mode='nearest') for p in flat])
     return out.reshape(lead + np.shape(x))
 
+_libs = {}
+
+def star_library(fn, bprp_zp):
+    """(templates, tree in their colors, XpBins for sources with a Gaia BP/RP spectrum or None) of a star library file; one copy per process, its arrays one copy per runbrick job (shared.py)"""
+    key = (fn, bprp_zp)
+    if key not in _libs:
+        from legacypipe.forward import gaia_xpsed, shared
+        def build():
+            L = fitsio.read(fn, ext='TEMPLATES')
+            lib = dict(gr=L['GR'].astype(float), rz=L['RZ'].astype(float), gz=L['GZ'].astype(float), bprp=L['BPRP_AB'].astype(float) + bprp_zp, W=L['WEIGHT'].astype(float), L=L['LAMBDA'].astype(float))
+            xb = gaia_xpsed.bins_file(fn); return lib, None if xb is None else gaia_xpsed.XpBins(xb)
+        lib, xp = shared.pickled('starlib-%s-%.6f' % (fn, bprp_zp), build); _libs[key] = (lib, cKDTree(np.vstack([lib['gr'], lib['rz']]).T), xp)
+    return _libs[key]
+
 class Calib(object):
     def __init__(self, psf_fn, astrom_fn=None, starlib_fn=None, static_fn=None, stage='AFFMAP', calib_dir=None):
         # calib_dir: a calibration directory whose static/ and starlib/ hold the shared files (by the base names the
@@ -173,13 +187,19 @@ class Calib(object):
         self._static = {}
         # ---- star library: 12 wavelength bins, photon weights and mean wavelengths per template
         starlib_fn = starlib_fn or _local('starlib', files.get('star_library'))
-        L = fitsio.read(starlib_fn, ext='TEMPLATES')
-        self.lib = dict(gr=L['GR'].astype(float), rz=L['RZ'].astype(float), gz=L['GZ'].astype(float), bprp=L['BPRP_AB'].astype(float) + getattr(self, 'bprp_zp', BPRP_ZP),
-                        W=L['WEIGHT'].astype(float), L=L['LAMBDA'].astype(float))
-        self.kd = cKDTree(np.vstack([self.lib['gr'], self.lib['rz']]).T)
+        self._libkey = (starlib_fn, float(getattr(self, 'bprp_zp', BPRP_ZP))); self.lib, self.kd, self.xpbins = star_library(*self._libkey)
         self.refcol = (float(h['REFGR']), float(h['REFRZ'])); self.refsed = self.sed()
-        from legacypipe.forward import gaia_xpsed
-        xb = gaia_xpsed.bins_file(starlib_fn); self.xpbins = None if xb is None else gaia_xpsed.XpBins(xb)       # for sources with a Gaia BP/RP spectrum
+
+    # the star library is the same for all exposures of a band: it is held once, not once per exposure, and is not part of a pickle
+    def __getstate__(self):
+        d = dict(self.__dict__)
+        if '_libkey' in d:
+            for k in ('lib', 'kd', 'xpbins'): d.pop(k, None)
+        return d
+
+    def __setstate__(self, d):
+        self.__dict__.update(d)
+        if '_libkey' in d: self.lib, self.kd, self.xpbins = star_library(*self._libkey)
 
     # ------------------------------------------------------------------ SED
     def sed(self, gr=np.nan, rz=np.nan, gz=np.nan, bprp=np.nan):

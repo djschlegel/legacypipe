@@ -77,12 +77,19 @@ def pickled(key, build):
     if not os.path.exists(p):
         o = build()
         try:
-            _write(p, pickle.dumps(o, -1))
+            B = []; s = pickle.dumps(o, protocol=5, buffer_callback=lambda b: B.append(b.raw())); L = []; n = 0
+            for b in B: L.append((n, b.nbytes)); n += b.nbytes + (-b.nbytes) % 64
+            _write(_path(key, '.arrays'), b''.join(bytes(b) + bytes((-b.nbytes) % 64) for b in B)); _write(p, pickle.dumps((s, L), -1))
         except OSError:
-            pass
-        return o
+            return o
+        del o
     with open(p, 'rb') as f:
-        return pickle.load(f)
+        s, L = pickle.load(f)
+    if not L or L[-1][0] + L[-1][1] == 0:
+        return pickle.loads(s, buffers=[b''] * len(L))
+    with open(_path(key, '.arrays'), 'rb') as f:              # the arrays of the object stay in the mapped file: one copy for all processes
+        m = memoryview(_map(f.fileno(), L[-1][0] + L[-1][1], private=True)).cast('B')
+    return pickle.loads(s, buffers=[m[o:o + k] for o, k in L])
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------
 # Images passed between the main process and its workers without copying them through a pipe.
