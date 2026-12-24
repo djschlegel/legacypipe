@@ -76,7 +76,7 @@ class LsstImage(HscImage):
         )
 
         self.k_ext.update(u=0.63) # from decam.py
-        
+
         self.set_calib_filenames()
 
         # Try grabbing fwhm from PSFEx file, if it exists.
@@ -330,6 +330,13 @@ class LsstZip(LsstImage):
         if save_hdu is not None:
             self.hdu = save_hdu
 
+    # For pickling
+    def __getstate__(self):
+        d = self.__dict__.copy()
+        d['zip'] = None
+        d['_fits'] = None
+        return d
+
     def read_image_fits(self):
         '''
         Returns a fitsio.FITS object for this image file.
@@ -342,6 +349,10 @@ class LsstZip(LsstImage):
                 # DEBUG
                 #delete=False
             )
+            if self.zip is None:
+                # pickled/unpickled
+                print('Re-opening zip file', self.imgfn)
+                self.zip = zipfile.ZipFile(self.imgfn)
             self.zip.extract(self.zipname, self.tempdir.name)
             self.tempfile = os.path.join(self.tempdir.name, self.zipname)
             print('Extracted to temp file', self.tempfile)
@@ -372,7 +383,7 @@ class LsstZip(LsstImage):
 
     def get_extension_list(self, debug=False):
         if self.hdus is not None:
-            return self.hdus[:3]
+            return self.hdus
         return super().get_extension_list(debug=debug)
 
     def read_image_primary_header(self, **kwargs):
@@ -403,7 +414,7 @@ class LsstCoaddImage(LsstImage):
             z = zpt,
             y = zpt,
         )
-    
+
     def get_zeropoint(self, primhdr, hdr):
         return 31.4
 
@@ -507,7 +518,7 @@ class LsstCoaddImage(LsstImage):
         # HACK
         #return None
         return 1.
-    
+
     def get_cd_matrix(self, primhdr, hdr):
         # HACK - probably needs a * CDELT[12]?  But those are 1.0 in deepCoadds
         return hdr['PC1_1'], 0., 0., hdr['PC2_2']
@@ -594,7 +605,7 @@ class LsstCoaddImage(LsstImage):
         print('Setting', np.sum(set_sat), 'pixels SATUR')
 
         return new_dq
-    
+
 from tractor.psf import PixelizedPSF, HybridPixelizedPSF, HybridPSF
 
 class PiecewiseConstantPixelizedPsf(PixelizedPSF, HybridPSF):
@@ -619,7 +630,7 @@ class PiecewiseConstantPixelizedPsf(PixelizedPSF, HybridPSF):
 
         # Here, I'm just using a single round Gaussian for the PSF approximation...
         # could do the general elliptical or multi-component instead...
-        
+
         if fwhm is None:
             # compute FWHM from just averaging all the PSF images!
             # (the catch: some cells can be all NaNs!!)
@@ -729,7 +740,7 @@ class PiecewiseConstantPixelizedPsf(PixelizedPSF, HybridPSF):
 #     deriv = spl.derivative()
 #     sol = deriv.solve()
 #     print('PSF derivative = 0: at', sol)
-    
+
 def fit_circular_gaussian(psfimg):
     # Assume centered PSF image in sky-subtracted image.
     import tractor

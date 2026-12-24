@@ -548,7 +548,7 @@ def add_psfzpt_cuts(T, camera, bad_expid, image2coadd='', **kw):
         psf_zeropoint_cuts(T, pixscale, zpt_lo, zpt_hi, bad_expid, camera, radec_rms,
                            skybright, zpt_diff_avg, **kw)
 
-    elif camera == 'lsstcam':
+    elif camera in ['lsstcam', 'lsstzip']:
         zpA = 31.4 - 2.5*np.log10(30.)
         zpB = 31.4 - 2.5*np.log10(38.)
         dzp = 0.2

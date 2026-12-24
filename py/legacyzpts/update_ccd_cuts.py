@@ -363,6 +363,7 @@ def good_ccd_fraction(survey, ccds):
                'lsstcoadd': 1,
                # UGHH-?
                'lsstcam': 1,
+               'lsstzip': 189,
     }
 
     nccds = nccdmap[survey]
