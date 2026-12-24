@@ -75,7 +75,7 @@ UNITS = dict(exptime='s', mjd_obs='d', fwhm='pixel', width='pixel', height='pixe
 def main():
     import fitsio
     from legacypipe.forward import fppaths
-    ap = argparse.ArgumentParser(); ap.add_argument('camera'); ap.add_argument('run'); ap.add_argument('out'); ap.add_argument('--need', default='imcal,psf,astrom'); ap.add_argument('--expnum', default='')
+    ap = argparse.ArgumentParser(); ap.add_argument('camera'); ap.add_argument('run'); ap.add_argument('out'); ap.add_argument('--need', default='imcal,psf,astrom'); ap.add_argument('--expnum', default=''); ap.add_argument('--nproc', type=int, default=8)
     a = ap.parse_args(); rundir = os.path.join(os.environ['FORWARD_CALIB_DIR'], a.camera, a.run); need = [k for k in a.need.split(',') if k]
     global RUNDIR; RUNDIR = rundir
     if not 'imcal' in need: need = ['imcal'] + need
@@ -87,7 +87,8 @@ def main():
             if bad_images.why('lsstcam', e): print('left out: %d %s' % (e, bad_images.why('lsstcam', e)))
         ex = bad_images.usable('lsstcam', ex)
     if not ex: sys.exit('no exposure of %s has %s' % (rundir, need))
-    D = [rows_of(fppaths.find_product(rundir, 'imcal', e), a.camera) for e in ex]
+    from multiprocessing import get_context
+    with get_context('fork').Pool(a.nproc) as P: D = P.starmap(rows_of, [(fppaths.find_product(rundir, 'imcal', e), a.camera) for e in ex], chunksize=1)
     if a.camera == 'lsstcam':
         for j, e in enumerate(ex):
             b = bad_images.bad_ccds('lsstcam', e)

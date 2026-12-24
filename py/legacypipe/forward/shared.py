@@ -56,8 +56,19 @@ def arrays(key, build):
             _write(p, '\n'.join(D).encode())
         except OSError:
             return build()          # the memory file system is full
-    # plain arrays on the mapped file (memmap objects are slow to index)
-    return {k: np.asarray(np.load(_path(key + '.' + k, '.npy'), mmap_mode='r')) for k in open(p).read().split('\n')}
+    with open(p) as f:
+        names = f.read().split('\n')
+    return {k: _load(_path(key + '.' + k, '.npy')) for k in names}
+
+def _load(path):
+    # a plain array on the mapped file (memmap objects are slow to index, and each keeps a descriptor open)
+    with open(path, 'rb') as f:
+        fm = np.lib.format; v = fm.read_magic(f); shape, fortran, dt = (fm.read_array_header_1_0 if v == (1, 0) else fm.read_array_header_2_0)(f); o = f.tell(); n = int(np.prod(shape))
+        if fortran or n == 0:
+            return np.load(path)
+        a = np.frombuffer(_map(f.fileno(), o + n * dt.itemsize, private=True), dtype=dt, count=n, offset=o).reshape(shape)
+    a.flags.writeable = False
+    return a
 
 def pickled(key, build):
     p = _path(key, '.pickle')
@@ -127,34 +138,26 @@ def on():
     return bool(d) and hasattr(os, 'memfd_create') and not os.environ.get('LEGACYPIPE_FORWARD_NOSHARE')
 
 class _Memory(object):
-    """One descriptor (memfd), closed when no array in it is left"""
+    """One piece of anonymous shared memory (one descriptor, memfd, closed when no array in it is left).  A page takes memory when it is first written"""
     def __init__(self, size):
-        self.fd = os.memfd_create('legacypipe'); self.path = '/proc/%i/fd/%i' % (os.getpid(), self.fd)
-        try:
-            os.posix_fallocate(self.fd, 0, max(size, 1))
-        except OSError:
-            os.close(self.fd); self.fd = -1; raise
+        self.fd = os.memfd_create('legacypipe'); self.path = '/proc/%i/fd/%i' % (os.getpid(), self.fd); self.used = 0
+        os.ftruncate(self.fd, size)
     def __del__(self):
-        if self.fd >= 0: os.close(self.fd)
+        os.close(self.fd)
+    def put(self, a):
+        """A copy of array a in this memory"""
+        m = _map(self.fd, a.nbytes, self.used); s = np.frombuffer(m, dtype=a.dtype, count=a.size).reshape(a.shape); s[...] = a; s = s.view(SharedArray)
+        s._ref = (self.path, a.dtype.str, a.shape, False, self.used); s._memory = self; self.used += _pages(a.nbytes)
+        return s
 
-def share_all(A):
-    """A list of arrays in one piece of shared memory (one descriptor)"""
-    n = [a.nbytes + (-a.nbytes) % mmap.ALLOCATIONGRANULARITY for a in A]
-    try:
-        M = _Memory(sum(n))
-    except OSError:
-        return A
-    out = []; o = 0
-    for a, l in zip(A, n):
-        m = _map(M.fd, l, o); s = np.frombuffer(m, dtype=a.dtype, count=a.size).reshape(a.shape); s[...] = a; s = s.view(SharedArray)
-        s._ref = (M.path, a.dtype.str, a.shape, False, o); s._memory = M; out.append(s); o += l
-    return out
+def _pages(n):
+    return n + (-n) % mmap.ALLOCATIONGRANULARITY
 
 def _ordinary(a):
     return isinstance(a, np.ndarray) and a.size > 0 and getattr(a, '_ref', None) is None
 
 def share(a):
-    return share_all([a])[0] if on() and _ordinary(a) else a
+    return _Memory(_pages(a.nbytes)).put(a) if on() and _ordinary(a) else a
 
 def result(a):
     d = os.environ.get(ENV)
@@ -189,4 +192,7 @@ def share_tims(tims):
         return
     L = [(tim, n) for tim in tims for n in ('data', 'inverr', 'dq') if _ordinary(getattr(tim, n, None))]
     if L:
-        for (tim, n), s in zip(L, share_all([getattr(tim, n) for tim, n in L])): setattr(tim, n, s)
+        M = _Memory(sum(_pages(getattr(tim, n).nbytes) for tim, n in L))
+        for tim, n in L: setattr(tim, n, M.put(getattr(tim, n)))         # one after the other: the ordinary array is freed at once
+        try: _libc.malloc_trim(0)
+        except AttributeError: pass
