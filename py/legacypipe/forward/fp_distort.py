@@ -16,7 +16,7 @@ Model, per star i on CCD c of exposure e:    t_i = A_e [ f_i + H_e(f_i) ] + b_e,
   A_e, b_e   2x2 matrix and offset per exposure (pointing, rotation, scale, shear, linear part of refraction).
   H_e   polynomial per exposure in the focal-plane position, terms of degree 2 to --expdeg (default 4), in arcsec: the
         distortion changes from exposure to exposure with the state of the optics (LSSTCam: 30 to 40 mas, mostly degree 2;
-        DECam: about 10 mas).  Fitted to the mean residuals in cells of 1024 pixels; its mean over the exposures is zero,
+        DECam: about 10 mas).  Fitted to the mean residuals in cells of 1024 pixels, jointly with A_e and b_e; its mean over the exposures is zero,
         so the mean distortion stays in P_c.
   C_i   color terms, functions of c = BP-RP minus its median, each a table at knots of c (--cstep; linear interpolation;
         zero at c = 0; stars outside --crange are not used): refraction along the zenith direction,
@@ -25,8 +25,8 @@ Model, per star i on CCD c of exposure e:    t_i = A_e [ f_i + H_e(f_i) ] + b_e,
         nominal values of the star list.  KTAN3 (one number per filter): the catalog centroids follow the refraction
         less than linearly in tan z.
   d_(c,night)   offset of each CCD in each night (--night 1, the default), for nights with --nightmin stars or more on the
-        CCD: detector positions move in steps and drift over the years.  Per night the offsets carry no affine function of
-        the CCD position (that belongs to A_e, b_e), and per CCD their star-weighted mean over the nights is zero.
+        CCD: detector positions move in steps and drift over the years.  Per night the offsets carry no polynomial of
+        degree 0 to --expdeg of the CCD position (that belongs to A_e, b_e, H_e), and per CCD their star-weighted mean over the nights is zero.
   With --steps FILE (table of the dates at which the CCDs moved, distort_breaks.py) d also holds an affine function of
         (u, v) per CCD in each interval between steps: position, rotation and scale of a CCD change at a step.  Per
         interval these carry no common linear term and no affine trend of the offsets across the CCDs; per CCD their
@@ -277,6 +277,8 @@ def main():
             for k_ in np.flatnonzero(b1_ - b0_ >= 30): med_[k_] = np.median(rs_[b0_[k_]:b1_[k_]])
         return med_[bins_]
     if a.ivlclip and nint: OI = np.argsort(ki, kind='stable'); IB0 = np.searchsorted(ki[OI], np.arange(nint * nc)); IB1 = np.searchsorted(ki[OI], np.arange(nint * nc), side='right')
+    def cen_terms(P_):                                                    # what the offsets of the CCDs in a night or interval may not contain: functions of the CCD position that belong to A_e, b_e and H_e
+        s_ = 3600. * (1. if M['camera'] == 'decam' else 1.75); x_, y_ = P_[:, 0, k00] / s_, P_[:, 1, k00] / s_; return np.stack([x_, y_, np.ones(nc)] + [x_ ** i * y_ ** j for i, j in ht if nc >= 4 * (nh + 3)], 1)
     nmin = max(100., 0.2 * np.median(nst[nst > 0])); evalP(); A, b, oke = solve_exp(w * okc)
     for it in range(a.iters):
         Ai = np.linalg.inv(A); dx, dy = xi - b[e, 0], eta - b[e, 1]
@@ -417,10 +419,10 @@ def main():
                 NM[:, :, 1, 1] = Sb(vg * vg); NM[:, :, 1, 2] = NM[:, :, 2, 1] = Sb(vg); NM[:, :, 2, 2] = EN; oki = EN >= 3000; NM[~oki] = np.eye(3); RM_ = np.zeros((nint, nc, 3, 2))
                 for k, f in enumerate((qx - px - ctx - hx, qy - py - cty - hy)): fg = f[gi_]; RM_[:, :, 0, k] = Sb(ug * fg); RM_[:, :, 1, k] = Sb(vg * fg); RM_[:, :, 2, k] = Sb(fg)
                 RM_[~oki] = 0.; so = np.linalg.solve(NM, RM_); EA = np.stack([np.stack([so[:, :, 2, k], so[:, :, 0, k], so[:, :, 1, k]], -1) for k in (0, 1)], 2)        # (interval, CCD, axis, [1, u, v])
-                cen = np.stack([P[:, 0, k00], P[:, 1, k00], np.ones(nc)], 1)
+                cen = cen_terms(P)
                 for j in range(nint):
                     m = oki[j]
-                    if m.sum() >= 10:
+                    if m.sum() >= max(10, 2 * cen.shape[1]):
                         sw = np.sqrt(EN[j, m])[:, None]; EA[j, m, :, 0] -= cen[m] @ np.linalg.lstsq(cen[m] * sw, EA[j, m, :, 0] * sw, rcond=None)[0]
                         EA[j, m, :, 1:] -= np.average(EA[j, m, :, 1:], axis=0, weights=EN[j, m])
                     else: EA[j] = 0.; oki[j] = False
@@ -428,10 +430,10 @@ def main():
                 eax = EA[:, :, 0, 0].ravel()[ki] + EA[:, :, 0, 1].ravel()[ki] * u + EA[:, :, 0, 2].ravel()[ki] * v; eay = EA[:, :, 1, 0].ravel()[ki] + EA[:, :, 1, 1].ravel()[ki] * u + EA[:, :, 1, 2].ravel()[ki] * v
             cnn = np.bincount(kn[gd], minlength=nn * nc).reshape(nn, nc).astype(float); okn = cnn >= a.nightmin; DN[:, :, 2] = cnn
             for k, f in enumerate((qx - px - ctx - hx - eax, qy - py - cty - hy - eay)): DN[:, :, k] = np.where(okn, np.bincount(kn[gd], weights=f[gd], minlength=nn * nc).reshape(nn, nc) / np.maximum(cnn, 1.), 0.)
-            cen = np.stack([P[:, 0, k00], P[:, 1, k00], np.ones(nc)], 1)
+            cen = cen_terms(P)
             for j in range(nn):                                           # no affine function of the CCD position within a night
                 m = okn[j]
-                if m.sum() >= 10:
+                if m.sum() >= max(10, 2 * cen.shape[1]):
                     sw = np.sqrt(cnn[j, m])[:, None]; DN[j, m, :2] -= cen[m] @ np.linalg.lstsq(cen[m] * sw, DN[j, m, :2] * sw, rcond=None)[0]
                 else: DN[j, :, :2] = 0.; okn[j] = False
             wn = np.where(okn, cnn, 0.); DN[:, :, :2] -= (np.sum(wn[:, :, None] * DN[:, :, :2], 0) / np.maximum(wn.sum(0), 1.)[:, None])[None] * okn[:, :, None]
@@ -439,10 +441,12 @@ def main():
         if nh:                                                            # polynomial per exposure, from the mean residuals in cells
             Rf = 1.1 * np.hypot(P[have, 0, k00], P[have, 1, k00]).max(); cc = np.maximum(np.bincount(kcell[gd], minlength=NC), 1.)
             cxm = np.bincount(kcell[gd], weights=px[gd], minlength=NC) / cc / Rf; cym = np.bincount(kcell[gd], weights=py[gd], minlength=NC) / cc / Rf
-            Bc = np.stack([cxm ** i * cym ** j for i, j in ht], 1); BB = (Bc[:, :, None] * Bc[:, None, :]).reshape(NC, nh * nh)
-            ng = np.bincount(ke[gd], minlength=ne * NC).reshape(ne, NC).astype(float); Nh = (ng @ BB).reshape(ne, nh, nh)
+            # solved together with an offset and a matrix (terms 1, x, y), which A and b then take up in solve_exp: terms of degree 2 to 4 are far from orthogonal to those of degree 0 and 1
+            # (1 lies to 89% in the span of r^2 and r^4), so that fitting H and A, b in turn left a third of the misfit after eight passes (until 2026-12-23)
+            nj = nh + 3; Bc = np.stack([np.ones(NC), cxm, cym] + [cxm ** i * cym ** j for i, j in ht], 1); BB = (Bc[:, :, None] * Bc[:, None, :]).reshape(NC, nj * nj)
+            ng = np.bincount(ke[gd], minlength=ne * NC).reshape(ne, NC).astype(float); Nh = (ng @ BB).reshape(ne, nj, nj)
             Rh = np.stack([np.bincount(ke[gd], weights=f[gd], minlength=ne * NC).reshape(ne, NC) @ Bc for f in (qx - px - ctx - dnx, qy - py - cty - dny)], 2)
-            okh = use & ((ng >= 5).sum(1) >= 3 * nh); Nh[~okh] = np.eye(nh); Rh[~okh] = 0.; H = np.linalg.solve(Nh, Rh); H[okh] -= H[okh].mean(0); del ng, Nh, Rh
+            okh = use & ((ng >= 5).sum(1) >= 3 * nh); Nh[~okh] = np.eye(nj); Rh[~okh] = 0.; H = np.linalg.solve(Nh, Rh)[:, 3:]; H[okh] -= H[okh].mean(0); del ng, Nh, Rh
             uu = px / Rf; vv = py / Rf; hx = np.zeros(n); hy = np.zeros(n)
             for k, (i, j) in enumerate(ht): mk = uu ** i * vv ** j; hx += H[e, k, 0] * mk; hy += H[e, k, 1] * mk
             del uu, vv, mk

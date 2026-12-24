@@ -2,8 +2,8 @@
 Per-exposure PSF and astrometry calibrations from the focal-plane forward
 model (legacypipe.forward.fp_psf6 writes them; legacypipe.forward.fprender reads
 and renders them), for use in place of the PsfEx models and on top of the
-calibrated WCS (DECam) or with the WCS of our own static model (LSSTCam,
-legacypipe.lsstcam.LsstCamImage.get_wcs).
+calibrated WCS, which is the one of our own static model (get_fp_wcs) unless the
+file was fitted on top of the WCS of the image header (DECam before 2026-12-23).
 
 Which calibrations are used is set by one of
 
@@ -164,6 +164,30 @@ def bf_charge_term(model, unit, counts):
     Ip = (tT - np.roll(tT, 1, axis=0))[P:P + h, P:P + w]
     return (amp[0] * Is + amp[1] * Ip) / cv
 
+def _shared_calib(pf, af, d):
+    '''fprender.Calib of one exposure; its large arrays are held once for all processes of a job (shared.py).'''
+    from legacypipe.forward import fprender, shared
+    if not os.environ.get(shared.ENV):
+        return fprender.Calib(pf, af, calib_dir=d)
+    name = os.path.basename(pf); made = []
+    def big():
+        if not made:
+            made.append(fprender.Calib(pf, af, calib_dir=d))
+        c = made[0]
+        return dict([(k, getattr(c, k)) for k in ('smooth', 'refract')] + ([('mom', c.mom[0])] if c.mom is not None else []))
+    A = shared.arrays(name, big)
+    def rest():
+        c = made[0] if made else fprender.Calib(pf, af, calib_dir=d)
+        c.smooth = c.refract = None
+        if c.mom is not None:
+            c.mom = (None,) + tuple(c.mom[1:])
+        return c
+    c = shared.pickled(name, rest)
+    c.smooth, c.refract = A['smooth'], A['refract']
+    if c.mom is not None:
+        c.mom = (A['mom'],) + tuple(c.mom[1:])
+    return c
+
 def get_fp_calib(expnum):
     '''The fprender.Calib of an exposure, or None (not enabled, or no files).'''
     dirs = run_dirs()
@@ -181,8 +205,7 @@ def get_fp_calib(expnum):
                 g = sorted(glob.glob(os.path.join(d, 'astrom', '[0-9]*', 'astrom-%i.fits' % expnum)))
                 af = g[0] if g else None
         if pf is not None and af is not None:
-            from legacypipe.forward import fprender
-            _calibs[key] = fprender.Calib(pf, af, calib_dir=d)
+            _calibs[key] = _shared_calib(pf, af, d)
             debug('Read focal-plane calibrations for expnum', expnum, 'from', d)
         else:
             _calibs[key] = None
@@ -251,13 +274,8 @@ class FpAstromCorr(object):
         ny, nx = sm.shape[-2:]
         self.cstep = float(cal.step)
         self.c0 = float(cal.node0)
-        jinv = np.zeros((4, ny, nx))
-        for j in range(ny):
-            for i in range(0, nx):
-                x = min(max(self.c0 + i * self.cstep, 0.), W - 1.)
-                y = min(max(self.c0 + j * self.cstep, 0.), H - 1.)
-                J = cal.pixel_geometry(ccd, x, y)[4]
-                jinv[:, j, i] = np.linalg.inv(J).ravel() / 1000.      # pixel per mas
+        XX, YY = np.meshgrid(np.clip(self.c0 + np.arange(nx) * self.cstep, 0., W - 1.), np.clip(self.c0 + np.arange(ny) * self.cstep, 0., H - 1.))
+        jinv = cal.inverse_jacobians(ccd, XX, YY).reshape(4, ny, nx) / 1000.      # pixel per mas
         self.jinv = jinv
         self.refr = np.array(cal.refract[ic], float)
         dxs = jinv[0] * sm[0] + jinv[1] * sm[1]
@@ -333,15 +351,74 @@ class FpAstromCorr(object):
         return dx, dy
 
     def __getstate__(self):
-        d = self.__dict__.copy()
-        d['_ccache'] = {}
-        return d
+        # by name only: the tables are the same in every process (_get_corr)
+        return dict(expnum=self.expnum, ccdname=self.ccdname)
+
+    def __setstate__(self, d):
+        self.__dict__ = _get_corr(d['expnum'], d['ccdname']).__dict__
+
+_corrs = {}
+def _get_corr(expnum, ccdname):
+    '''The FpAstromCorr of a CCD, one per process; its tables are held once for all processes of a job (shared.py).'''
+    key = (os.environ.get('LEGACYPIPE_FORWARD_RUN'), os.environ.get('LEGACYPIPE_FORWARD_CALIB_DIR'), int(expnum), ccdname.strip())
+    if key not in _corrs:
+        from legacypipe.forward import shared
+        made = []
+        TAB = ('jinv', 'refr', 'tot')
+        def big():
+            made.append(FpAstromCorr(expnum, ccdname))
+            return dict((k, getattr(made[0], k)) for k in TAB)
+        name = 'corr-%i-%s' % (expnum, ccdname.strip())
+        A = shared.arrays(name, big)
+        def rest():
+            c = made[0] if made else FpAstromCorr(expnum, ccdname)
+            return dict((k, v) for k, v in c.__dict__.items() if k not in TAB)
+        c = FpAstromCorr.__new__(FpAstromCorr)
+        c.__dict__ = dict(shared.pickled(name, rest), **A)
+        c._ccache = {}
+        _corrs[key] = c
+    return _corrs[key]
+
+def get_fp_wcs(expnum, ccdname, W, H):
+    '''
+    The WCS of a CCD of W x H pixels from our astrometry file (HDU WCS: static
+    model and solution of the exposure), as a TAN-SIP object, on top of which
+    FpAstromCorr adds the smooth and color corrections.  None if there is no
+    file for this CCD, or if the file was fitted on top of the WCS of the image
+    header (no key WCSFROM = 'static model'): then that WCS has to be used.
+    '''
+    from astrometry.util.util import Sip
+    from astropy.io import fits
+    from legacypipe.survey import create_temp
+    from legacypipe.forward.fp_wcs import sip_from_poly, calib_pix2sky
+    if not have_fp_calib(expnum, ccdname):
+        return None
+    cal = get_fp_calib(expnum)
+    if str(cal.ah.get('WCSFROM', '')).strip() != 'static model':
+        return None
+    ccd = ccdname.strip()
+    W, H = int(W), int(H)
+    cards, rf, ri = sip_from_poly(lambda x, y: calib_pix2sky(cal, ccd, x, y), W, H)
+    if max(rf, ri) > 1e-3:
+        raise RuntimeError('TAN-SIP form of our WCS of %i %s: residual %.1e pixel, inverse %.1e' % (expnum, ccd, rf, ri))
+    out = fits.Header()
+    for k, v in cards.items():
+        out[k] = v
+    out['IMAGEW'] = W
+    out['IMAGEH'] = H
+    fn = create_temp(suffix='.fits')
+    fits.PrimaryHDU(header=out).writeto(fn, overwrite=True)
+    wcs = Sip(fn, 0)
+    os.remove(fn)
+    wcs.version = ''
+    wcs.plver = ''
+    return wcs
 
 def get_fp_astrom_corr(expnum, ccdname):
     '''FpAstromCorr for this CCD, or None.'''
     if not have_fp_calib(expnum, ccdname):
         return None
-    corr = FpAstromCorr(expnum, ccdname)
+    corr = _get_corr(expnum, ccdname)
     info('Focal-plane astrometric correction for expnum %i %s: smooth part rms %.1f mas' %
          (expnum, ccdname.strip(), corr.rms_mas))
     return corr
@@ -377,7 +454,7 @@ class FpPsfModel(object):
         c = FpPsfModel(self.expnum, self.ccdname, self.half, self.fwhm, self.cx, self.cy)
         c.offx, c.offy = self.offx, self.offy
         c.color = self.color
-        c._base = self._base
+        c._base = self.bases()          # rendered once for the CCD and shared by all its subimages
         c.shift(dx, dy)
         return c
 

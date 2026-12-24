@@ -7,18 +7,18 @@ in files that have them and are then not used.  The model columns come from the 
 Held-out test, printed and written to OUT.ecsv: fitted on the stars of one half, chi^2 per pixel on the other, both ways.
 Maps: $FORWARD_CALIB_DIR/decam/static/wingmaps/wingmaps-<band>.fits, HDU U, made from 144 exposures per band by studies/wing_stack2.py and wing_basis.py.
 Run after fp_psf6 inside the legacypipe container.   usage: python -m legacypipe.forward.fp_wingmaps PREFIX EXPNUM [OUT.ecsv] [NPROC]
-   PREFIX: PREFIX-psf.fits (changed in place) and PREFIX-astrom.fits"""
+   PREFIX: PREFIX-psf.fits (changed in place) and PREFIX-astrom.fits; or run:RUN for the files of a calibration run (OUT.ecsv is then needed)"""
 import os, sys, time, shutil, numpy as np, fitsio
 from legacypipe.forward import fprender, fppaths
-pre, expnum = sys.argv[1], int(sys.argv[2]); outpsf = pre + '-psf.fits'; outfn = sys.argv[3] if len(sys.argv) > 3 else pre + '-wingmaps.ecsv'
+pre, expnum = sys.argv[1], int(sys.argv[2]); outpsf, astromfn = [fppaths.find_product(fppaths.run_dir('decam', pre[4:]), k, expnum) if pre.startswith('run:') else pre + '-%s.fits' % k for k in ('psf', 'astrom')]; outfn = sys.argv[3] if len(sys.argv) > 3 else pre + '-wingmaps.ecsv'
 KB = 3; nproc = int(sys.argv[4]) if len(sys.argv) > 4 else 32
 basisrel = os.path.join('decam', 'static', 'wingmaps', 'wingmaps-%s.fits' % str(fitsio.read_header(outpsf)['BAND']).strip()); basisfn = os.path.join(fppaths.root('FORWARD_CALIB_DIR'), basisrel)
 if not os.path.exists(basisfn): print('no wing maps for this band (%s): PSF file unchanged' % basisfn); sys.exit(0)
 MASK = 'dr11'; TDIR = os.path.join(os.environ.get('FORWARD_REFCAT_DIR', '/dvs_ro/cfs/cdirs/cosmo/data/legacysurvey/dr11/south/tractor'))
 BR = fitsio.read('/dvs_ro/cfs/cdirs/cosmo/data/legacysurvey/dr11/south/survey-bricks-dr11-south.fits.gz', columns=['brickname', 'ra1', 'ra2', 'dec1', 'dec2'])
-CB = fprender.Calib(pre + '-psf.fits', pre + '-astrom.fits'); CB.wing = None; CB.wingq = None; CB.outer = None
-CD = fprender.Calib(pre + '-psf.fits', pre + '-astrom.fits')
-CP = fprender.Calib(pre + '-psf.fits', pre + '-astrom.fits'); CP.wing = None; CP.wingq = None; CP.outer = None
+CB = fprender.Calib(outpsf, astromfn); CB.wing = None; CB.wingq = None; CB.outer = None
+CD = fprender.Calib(outpsf, astromfn)
+CP = fprender.Calib(outpsf, astromfn); CP.wing = None; CP.wingq = None; CP.outer = None
 _U = fitsio.read(basisfn, ext='U').astype(float); _uh = fitsio.read_header(basisfn, ext='U')
 # core kernel half-size [basis nodes]: 9 nodes (2.36") at the default map radius of 2.5", grown in proportion when the map
 # radius grows with poor seeing (fixed 9 truncated the core of 784309-g, map radius 3.37")
@@ -152,7 +152,7 @@ if __name__ == '__main__':
     t = Table(rows=rows, names=['expnum', 'band', 'model'] + cn + ['n' + c_[4:] for c_ in cn]); t.write(outfn, format='ascii.ecsv', overwrite=True)
     p_ = fit(X3, keep); C = np.zeros((KB, 3)); C[:, 0] = p_[:KB]
     print('  coefficients (all stars): %s; pedestal %.2e' % (' '.join('%.4g' % c for c in C[:, 0]), p_[-1]), flush=True)
-    shutil.copy(pre + '-psf.fits', outpsf + '.tmp')
+    shutil.copy(outpsf, outpsf + '.tmp')
     old = 'WINGPCA' in [e.get_extname() for e in fitsio.FITS(outpsf)]
     # the maps are fixed to the telescope, which follows the pole of date: its position angle at the boresight (precession, 20.04 arcsec per year)
     mappa = -20.0419 / 3600. * (float(ccds.mjd_obs[0]) - 51544.5) / 365.25 * np.sin(np.deg2rad(float(ccds.ra_bore[0]))) / np.cos(np.deg2rad(float(ccds.dec_bore[0])))

@@ -3,11 +3,13 @@
 
 From pixel to sky, for a pixel (x, y) counted from 0 at the center of the first pixel:
   f = static model (x, y)                                          focal plane [arcsec]
-  g = f + sum_k (HX, HY)[k] (fx/RFIELD)^I[k] (fy/RFIELD)^J[k]       HDU EXPOLY: the polynomial of the exposure
+  d = shift of the CCD in the exposure's INTERVAL and NIGHTMJD      [arcsec] (DECam: HDUs CCDINTERVAL, CCDNIGHT of the static file; zero without them)
+  g = f + d + sum_k (HX, HY)[k] (fx/RFIELD)^I[k] (fy/RFIELD)^J[k]   HDU EXPOLY: the polynomial of the exposure
   t = A g + B                                                      tangent plane [arcsec] about (AZ0, ALT0); second axis to the zenith
   t -> apparent azimuth and altitude (gnomonic) -> altitude without refraction (LAMBDA, PRESSURE, TEMPER) -> ICRS at the epoch
-The fine residual map of the static file (HDU MAP) is left out by default: its bins are noisier (0.8 to 1.0 mas) than the
-structure they hold (0.4 to 0.6 mas).
+The fine residual map of the static file (HDU MAP) is left out here, and the edge profiles (EDGECOL, EDGEROW; DECam) are left out of the
+polynomials of ccd_wcs(): both go to the stars through the detector maps, shifts in pixels added to the position the WCS gives
+(DECam: static/detmaps, fp_detmap_decam.py; LSSTCam: static/sensormaps, fp_sensormap.py).
 
 The exposure solution is read from an astrometry file of either kind:
   ASTROMV = 2   written by fp_distort_export.py: keys in the primary header, HDU EXPOLY
@@ -38,7 +40,7 @@ def _basis(u, v, deg):
 class ExposureSolution(object):
     def __init__(self, fn, usemap=False):
         from astropy.io import fits
-        self.fn = fn; F = fits.open(fn); v = F[0].header.get('ASTROMV', 0)
+        self.useedge = True; self.fn = fn; F = fits.open(fn); v = F[0].header.get('ASTROMV', 0)
         if v == 2: h = F[0].header
         elif v == 3 and 'EXPSOL' in F: h = F['EXPSOL'].header
         else: raise RuntimeError('%s holds no solution on our static model (ASTROMV = %s): write one with legacypipe.forward.fp_distort_export' % (fn, v))
@@ -54,7 +56,8 @@ class ExposureSolution(object):
 
     def altaz(self, ccd, x, y):
         """apparent azimuth and refracted altitude [rad]"""
-        f = self.static.focal(ccd, x, y, usemap=self.usemap); a, b = f[..., 0] / float(self.h['RFIELD']), f[..., 1] / float(self.h['RFIELD']); g = f.copy()
+        f = self.static.focal(ccd, x, y, usemap=self.usemap, useedge=self.useedge); a, b = f[..., 0] / float(self.h['RFIELD']), f[..., 1] / float(self.h['RFIELD'])
+        g = f + self.static.moved(ccd, x, y, int(self.h.get('INTERVAL', -1)), int(self.h.get('NIGHTMJD', -1)))      # as in the fit: EXPOLY takes the static position
         for i, j, hx, hy in self.poly: p = a ** i * b ** j; g[..., 0] += hx * p; g[..., 1] += hy * p
         t = g @ self.A.T + self.b; return tangent_inv(t[..., 0], t[..., 1], float(self.h['AZ0']), float(self.h['ALT0']))
 
@@ -80,9 +83,10 @@ class ExposureSolution(object):
         """{name: CcdWcs} for {name: (W, H)}; CCDs without a static solution are left out"""
         names = [n for n in sizes if n in self.names]; ng = 28; c = 0.5 - 0.5 * np.cos(np.pi * (np.arange(ng) + 0.5) / ng); off = self.center_offset()
         if np.hypot(*off) > 20.: raise RuntimeError('%s: the focal-plane origin does not return to RA_CEN, DEC_CEN (%.1f, %.1f mas): check time and Earth orientation' % (self.fn, *off))
-        az, alt, XY = [], [], []
+        az, alt, XY = [], [], []; self.useedge = False                      # the steep edge profiles (DECam) are not for a polynomial: they are in the detector maps (fp_detmap_decam.py), with MAP
         for n in names:
             W, H = sizes[n]; X, Y = [v.ravel() for v in np.meshgrid(-40. + c * (W + 79.), -40. + c * (H + 79.))]; a_, b_ = self.altaz(n, X, Y); az.append(a_); alt.append(b_); XY.append((X, Y))
+        self.useedge = True
         if not names: return {}
         ra, dec = self.to_icrs(np.concatenate(az), np.concatenate(alt)); m = ng * ng
         dec = dec - off[1] / 3.6e6; ra = ra - off[0] / 3.6e6 / np.cos(np.deg2rad(dec))

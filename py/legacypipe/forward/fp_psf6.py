@@ -77,7 +77,9 @@ p.add_argument('--max-fit', type=int, default=12000,
                help='at most this many Gaia stars in the fit (a random subset in dense fields; the rest are held out)')
 p.add_argument('--max-faint', type=int, default=5000, help='at most this many non-Gaia stars in the fit')
 p.add_argument('--no-faint', action='store_true', help='do not use the fainter non-Gaia point sources in the PSF fit')
-STATIC_MAP_DEFAULT = 'default'       # decam: $FORWARD_CALIB_DIR/decam/static/treerings/ringmaps-dr10.fits; lsst: lsstcam/static/sensormaps/sensormap-<band>.fits
+STATIC_MAP_DEFAULT = 'default'       # decam: decam/static/detmaps/detmap-<band>.fits (--wcs cp: decam/static/treerings/ringmaps-dr10.fits); lsst: lsstcam/static/sensormaps/sensormap-<band>.fits
+p.add_argument('--wcs', default='own', choices=('own', 'cp'), help='DECam: own = our static model and exposure solution (fp_wcs.py; default); cp = the '
+                    'WCS of the Community Pipeline, as in the fits before 2026-12-23.  LSSTCam always uses ours')
 p.add_argument('--static-map', default=STATIC_MAP_DEFAULT, help='FITS file of static astrometric offsets in CCD coordinates (tree rings, edge '
                'distortions and other fixed residuals of the CP astrometric solution): one HDU per CCD and band named CCDNAME-band, '
                'array [ny/BINNING, nx/BINNING, 2] = (x, y) offset in pixels; added to the Gaia-predicted pixel positions '
@@ -244,7 +246,7 @@ if INSTR == 'lsst':
     if a.ccd_terms == 'static' and not a.ccd_static: a.ccd_terms = 'none'      # no static per-CCD table for LSSTCam yet
     # LSSTCam, default: the fine pattern of the sensors (fp_sensormap.py), one file per band, found when the band is known (load_stars); the WCS is ours and holds the static model without it
     a.psfex_file = None
-if a.static_map == STATIC_MAP_DEFAULT and INSTR != 'lsst': a.static_map = fppaths.static('decam', 'treerings', 'ringmaps-dr10.fits')
+if a.static_map == STATIC_MAP_DEFAULT and INSTR != 'lsst' and a.wcs == 'cp': a.static_map = fppaths.static('decam', 'treerings', 'ringmaps-dr10.fits')
 if a.static_map and str(a.static_map).lower() in ('none', 'off', '0'): a.static_map = None
 if a.static_map and a.static_map != STATIC_MAP_DEFAULT and not os.path.exists(a.static_map):
     sys.exit('static astrometric map %s not found; give --static-map FILE, or --static-map none to run without it' % a.static_map)
@@ -908,7 +910,7 @@ def alt_psfex(fn, expnum, ccdname):
     return PsfExModel(Ti=Ti)
 
 ASTEP = 64            # [pixel] node spacing of the per-CCD grids of the astrometry file
-WDEG = 7; WSCALE = 0.15       # degree of the per-CCD polynomial sky -> pixel, and the scale [deg] of its variables
+WDEG = 9 if INSTR == 'decam' and a.wcs == 'own' else 7; WSCALE = 0.15       # degree of the per-CCD polynomial sky -> pixel, and the scale [deg] of its variables
 def gnomonic(ra, dec, rb, db):
     """Tangent-plane offsets (xi East, eta North) [deg] of (ra, dec) [deg] from the tangent point (rb, db)."""
     r_, de_ = np.deg2rad(ra), np.deg2rad(dec); rb_, db_ = np.deg2rad(rb), np.deg2rad(db)
@@ -1024,7 +1026,12 @@ def _load_ccd(ccd):
         tim = im.get_tractor_image(pixPsf=True, hybridPsf=False, normalizePsf=False, trim_edges=False,
                                    **(dict(readsky=False, subsky=False) if a.no_sky_model else {}))
         img = tim.getImage(); iv = tim.getInvvar(); H, W = img.shape
-        wcs = tim.subwcs; x0, y0 = tim.x0, tim.y0
+        x0, y0 = tim.x0, tim.y0
+        if a.wcs == 'own':
+            wcs = CTX['ownwcs'].get(str(ccd.ccdname).strip())
+            if wcs is None: raise RuntimeError('%s: no static astrometric solution for this CCD' % ccd.ccdname)
+            if (x0, y0) != (0, 0): raise RuntimeError('%s: our WCS counts pixels from the corner of the CCD; the image starts at (%d, %d)' % (ccd.ccdname, x0, y0))
+        else: wcs = tim.subwcs
         mjd = tim.time.toMjd() + 0.5 * float(ccd.exptime) / 86400.      # mid-exposure (tim.time is the start)
         phdr = im.read_image_primary_header()
         try:
@@ -1056,7 +1063,7 @@ def _load_ccd(ccd):
     geo = ccd_geometry(wcs, H, W, x0, y0, rb, db, ha_b)
     geo.update(ccdname=str(ccd.ccdname).strip(), zlat=CTX['zlat'], gain=gain, skye=skye, eper=eper, sc=sc, ha_b=ha_b, rb=rb, db=db, mjd=mjd, pressure=P_, outtemp=T_)
     TM['geometry'] = time.time() - tm1; tm1 = time.time()
-    gaia = GaiaCatalog().get_catalog_radec_box(*wcs.radec_box()) if INSTR == 'lsst' else GaiaCatalog().get_catalog_in_wcs(wcs)
+    gaia = GaiaCatalog().get_catalog_radec_box(*wcs.radec_box()) if INSTR == 'lsst' or a.wcs == 'own' else GaiaCatalog().get_catalog_in_wcs(wcs)
     ep = gaia.ref_epoch.astype(float); ep[ep == 0] = np.median(ep[ep > 0]) if np.any(ep > 0) else 2016.0      # reference epoch of the release (DR3 2016.0, DR4 2017.5)
     ra_e, dec_e = radec_at_mjd(gaia.ra, gaia.dec, ep, np.nan_to_num(gaia.pmra), np.nan_to_num(gaia.pmdec),
                                np.nan_to_num(gaia.parallax), mjd)
@@ -1332,6 +1339,16 @@ def load_stars(expnum):
         if a.ccd_list:
             ccds.cut(np.isin(np.array([c_.strip() for c_ in ccds.ccdname]), a.ccd_list.split(',')))
         band = ccds.filter[0].strip()
+        if a.wcs == 'own':
+            from legacypipe.forward import fp_wcs
+            CTX['solution'] = fp_wcs.find_solution('decam', expnum, a.calib_run); S_ = fp_wcs.ExposureSolution(CTX['solution'])
+            CTX['ownwcs'] = S_.ccd_wcs({c_.ccdname.strip(): (int(c_.width), int(c_.height)) for c_ in ccds}); no_ = [c_.strip() for c_ in ccds.ccdname if c_.strip() not in CTX['ownwcs']]
+            print('WCS of %d CCDs from our static model and exposure solution (%s; %s); largest residual of the per-CCD polynomials %.1e pixel%s' % (len(CTX['ownwcs']), CTX['solution'],
+                  os.path.basename(S_.static_fn), max(w_.residpix for w_ in CTX['ownwcs'].values()), '; no static solution: ' + ', '.join(no_) if no_ else ''), flush=True)
+            if no_: ccds.cut(~np.isin(np.array([c_.strip() for c_ in ccds.ccdname]), no_))
+            if a.static_map == STATIC_MAP_DEFAULT:
+                a.static_map = fppaths.static('decam', 'detmaps', 'detmap-%s.fits' % band)
+                if not os.path.exists(a.static_map): print('no detector maps for %s (%s): none applied' % (band, a.static_map), flush=True); a.static_map = None
     from legacypipe.forward import fpio
     L = fpio.read_starlib(starlib_file(band))
     CTX['moderr'] = a.moderr if a.moderr is not None else MODERR[band]
@@ -3069,14 +3086,14 @@ if __name__ == '__main__':
                 BPRP_ZP=(BPRP_ZP, '[mag] added to the library BP-RP (AB) to match Gaia BP-RP'),
                 PIXSCALE=(PIX, '[arcsec] nominal pixel'), DATE=(datetime.date.today().isoformat(), 'written'), CODE=('fp_psf6.py', 'fitter, legacypipe.forward'))
     ahdr['CCDAST'] = (a.ccd_astro, 'per-CCD offset and linear terms in SMOOTH: off, affine')
-    if INSTR == 'lsst':
+    if INSTR == 'lsst' or a.wcs == 'own':
         from legacypipe.forward import fp_wcs
-        sol_ = fp_wcs.find_solution('lsst', a.expnum, a.calib_run); solh_ = fp_wcs.solution_hdus(sol_)
+        sol_ = CTX.get('solution') or fp_wcs.find_solution(INSTR, a.expnum, a.calib_run); solh_ = fp_wcs.solution_hdus(sol_)
         ahdr['ASTROMV'] = (3, 'format: PSF fitter, with our exposure solution (EXPSOL)'); ahdr['WCSFROM'] = ('static model', 'HDU WCS is ours, no pipeline WCS')
     fpio.write_astrom(outfile('astrom'), ahdr, gn_, [CTX['geo'][c_] for c_ in gn_], smooth_, WDEG,
                       files=[('static_map', fppaths.relpath(a.static_map) if a.static_map else 'none'), ('star_library', fppaths.relpath(starlib_file(band))),
                              ('psf', fppaths.relpath(os.path.abspath(outfile('psf'))))])
-    if INSTR == 'lsst': fp_wcs.append_solution(outfile('astrom'), solh_)
+    if INSTR == 'lsst' or a.wcs == 'own': fp_wcs.append_solution(outfile('astrom'), solh_)
     print('astrometry file written: %i CCDs, smooth correction rms %.1f mas (E) %.1f mas (N) over the nodes (%.0f s)' %
           (len(gn_), np.concatenate([v_[0].ravel() for v_ in smooth_]).std(), np.concatenate([v_[1].ravel() for v_ in smooth_]).std(), time.time() - tg_), flush=True)
     if ccdmaps:

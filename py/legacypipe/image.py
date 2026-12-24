@@ -1294,6 +1294,15 @@ class LegacySurveyImage(object):
         return twcs
 
     def get_wcs(self, hdr=None):
+        # the WCS of our own static model, if the focal-plane calibrations of this
+        # exposure ($LEGACYPIPE_FORWARD_RUN) were fitted with it: their
+        # corrections (get_tractor_wcs) belong to that WCS, not to the header's
+        from legacypipe.forward.fpcalib import get_fp_wcs
+        wcs = get_fp_wcs(self.expnum, self.ccdname, self.width, self.height)
+        if wcs is not None:
+            debug('WCS of', self.expnum, self.ccdname, 'from our static astrometric model')
+            wcs.plver = self.read_image_primary_header().get('PLVER', '').strip()
+            return wcs
         from astrometry.util.util import wcs_pv2sip_hdr
         # Make sure the PV-to-SIP converter samples enough points for small
         # images

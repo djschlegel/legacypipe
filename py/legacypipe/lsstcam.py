@@ -205,32 +205,14 @@ class LsstCamImage(LegacySurveyImage):
         '''The WCS of the CCD from our astrometry file (HDU WCS: static model and solution of the visit), as a TAN-SIP object;
         the smooth and color corrections of the visit (legacypipe.forward.fpcalib.FpAstromCorr) are applied on top of it in
         get_tractor_wcs.  The WCS in the image header is not used.'''
-        from astrometry.util.util import Sip
-        from astropy.io import fits
-        from legacypipe.survey import create_temp
-        from legacypipe.forward.fpcalib import get_fp_calib
-        from legacypipe.forward.fp_wcs import sip_from_poly, calib_pix2sky
+        from legacypipe.forward.fpcalib import get_fp_calib, get_fp_wcs
         cal = get_fp_calib(self.expnum)
         ccd = self.ccdname.strip()
         if cal is None or not ccd in cal.ic:
             raise RuntimeError('No astrometry of ours for LSSTCam visit %i %s in the run directories of $LEGACYPIPE_FORWARD_RUN' % (self.expnum, ccd))
-        if str(cal.ah.get('WCSFROM', '')).strip() != 'static model':
+        wcs = get_fp_wcs(self.expnum, ccd, self.width, self.height)
+        if wcs is None:
             raise RuntimeError('The astrometry file of LSSTCam visit %i starts from the WCS of the image header: fit the visit again with fp_psf6' % self.expnum)
-        W, H = int(self.width), int(self.height)
-        cards, rf, ri = sip_from_poly(lambda x, y: calib_pix2sky(cal, ccd, x, y), W, H)
-        if max(rf, ri) > 1e-3:
-            raise RuntimeError('TAN-SIP form of our WCS of %i %s: residual %.1e pixel, inverse %.1e' % (self.expnum, ccd, rf, ri))
-        out = fits.Header()
-        for k, v in cards.items():
-            out[k] = v
-        out['IMAGEW'] = W
-        out['IMAGEH'] = H
-        fn = create_temp(suffix='.fits')
-        fits.PrimaryHDU(header=out).writeto(fn, overwrite=True)
-        wcs = Sip(fn, 0)
-        os.remove(fn)
-        wcs.version = ''
-        wcs.plver = ''
         return wcs
 
     def read_sky_model(self, **kwargs):
