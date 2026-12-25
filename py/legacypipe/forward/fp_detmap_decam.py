@@ -12,7 +12,7 @@ bin i covers pixels BINNING i ... BINNING (i + 1) - 1, bilinear between bin cent
 usage: python -m legacypipe.forward.fp_detmap_decam FITDIR OUTDIR [BANDS]     FITDIR: distortion-<b>.fits of fp_distort --form joint --bin 16"""
 import os, sys, numpy as np, fitsio
 from astropy.io import fits
-from legacypipe.forward import fppaths, fp_wcs
+from legacypipe.forward import fppaths, fp_wcs, provenance
 from legacypipe.forward.fp_static import StaticModel
 NMIN = 10; W, H = 2046, 4094
 
@@ -22,7 +22,7 @@ def rest(S, c, X, Y):
     return S.focal(c, X, Y, usemap=False) - B(X, Y) @ np.linalg.lstsq(B(gx, gy), S.focal(c, gx, gy, usemap=False, useedge=False), rcond=None)[0]
 
 def main():
-    fitdir, outdir = sys.argv[1:3]; bands = sys.argv[3] if len(sys.argv) > 3 else 'griz'; D = {}
+    provenance.begin(); fitdir, outdir = sys.argv[1:3]; bands = sys.argv[3] if len(sys.argv) > 3 else 'griz'; D = {}
     for b in bands:
         F = fits.open('%s/distortion-%s.fits' % (fitdir, b)); D[b] = (F['RESMAP'].data.astype(float), F['RESN'].data.astype(float), [str(n).strip() for n in F['POLY'].data['CCDNAME']], np.asarray(F['POLY'].data['USED'], bool), int(F[0].header['BINNING']), F[0].header['RMSX'], F[0].header['RMSY'])
     names = D[bands[0]][2]; nb = D[bands[0]][4]; assert all(d[2] == names and d[4] == nb for d in D.values()); U = np.any([d[3] for d in D.values()], 0)
@@ -45,5 +45,5 @@ def main():
         for i, n in enumerate(names):
             if not used[i]: continue
             f = rest(S, n, X.ravel(), Y.ravel()).reshape(nby, nbx, 2) + 1e-3 * np.moveaxis(M[i], 0, -1); J = np.linalg.inv(S.cd[S.ix[n]] * 3600.); hd.append(fits.ImageHDU((-(f @ J.T)).astype('f4'), name='%s-%s' % (n, b))); hd[-1].header['BINNING'] = nb; hd[-1].header['BUNIT'] = 'pixel'; nw += 1
-        fits.HDUList(hd).writeto(fn + '.tmp', overwrite=True); os.replace(fn + '.tmp', fn); os.chmod(fn, 0o640); print(fn, nw, 'CCDs')
+        fits.HDUList(hd).writeto(fn + '.tmp', overwrite=True); provenance.stamp(fn + '.tmp', final=fn); os.replace(fn + '.tmp', fn); os.chmod(fn, 0o640); print(fn, nw, 'CCDs')
 if __name__ == '__main__': main()

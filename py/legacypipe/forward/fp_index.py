@@ -1,7 +1,7 @@
 """Rebuild the index.ecsv of a calibration run: one row per exposure, with a true/false column per kind of file.
 usage: python -m legacypipe.forward.fp_index CAMERA RUN      (CAMERA = decam or lsstcam; RUN e.g. dr11-v1, dp2-v1)"""
 import sys, os, glob, numpy as np
-from legacypipe.forward import fppaths
+from legacypipe.forward import fppaths, provenance
 from astropy.io import fits
 from astropy.table import Table
 KINDS = ['psf', 'astrom', 'wcsmap', 'stars', 'imcal']
@@ -18,6 +18,7 @@ def build(cam, run):
         rows.append((x, n, band) + tuple((x, n, k) in have for k in KINDS))
     T = Table(rows=rows, names=['expnum', 'night', 'band'] + KINDS)
     T.meta['comments'] = ['Calibration run %s/%s: one row per exposure; the columns %s say which files exist: <kind>/<night>/<kind>-<expnum>.fits' % (fppaths.CAMDIR[cam], run, ', '.join(KINDS))]
+    provenance.begin(dict(camera=cam, run=run)); T.meta['provenance'] = provenance.meta(files=False)
     T.write(rd + '/index.ecsv', format='ascii.ecsv', overwrite=True); os.chmod(rd + '/index.ecsv', 0o640)
     print('index %s/%s: %d exposures; ' % (fppaths.CAMDIR[cam], run, len(T)) + ', '.join('%d %s' % (int(np.sum(T[k])), k) for k in KINDS) + '; bands ' + ' '.join('%s:%d' % (b, int(np.sum(T['band'] == b))) for b in sorted(set(T['band']))))
     return T

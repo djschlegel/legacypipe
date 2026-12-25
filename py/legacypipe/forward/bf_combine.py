@@ -8,7 +8,8 @@ exposures of amplitude / band scale, shrunk toward 1 with a Gaussian prior of wi
 variation of about 20% is expected, Gruen et al. 2015).  Formal errors are scaled up by the scatter between
 exposures.  usage: python -m legacypipe.forward.bf_combine OUT.fits PSF1.fits PSF2.fits ..."""
 import sys, numpy as np, fitsio
-from legacypipe.forward import fpio
+from legacypipe.forward import fpio, provenance
+provenance.begin()
 PRIOR = 0.2
 for x in sys.argv[1:]:
     if x.startswith('--prior='): PRIOR = float(x.split('=')[1])   # prior width of the CCD pattern about 1 (large = no shrinkage)
@@ -68,4 +69,5 @@ fpio.write_table(out, 'BF_AMP', cols, dict(A_SER=u, A_PAR=u, ERR_SER=u, ERR_PAR=
                            '(fp_psf6.py --bf-mode ccd) and combined by bf_combine.py: amplitude = band scale x CCD pattern. A pixel boundary '
                            'moves toward a source charge q [electron] at distance r [pixel] by A q r_hat / (r^2 + r0^2), r0 = 0.3 pixel.'] +
                           ['input: %s (band %s)' % (e['fn'], e['band']) for e in E], clobber=True)
+provenance.stamp(out)
 print('wrote', out, len(rows), 'rows')

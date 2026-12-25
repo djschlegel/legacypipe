@@ -11,12 +11,13 @@ from astropy.io import fits
 from astropy.table import Table
 from astropy.time import Time
 from legacypipe.forward.fp_distort import check_converged
+from legacypipe.forward import provenance
 
 def main():
     only = None; resume = '--resume' in sys.argv
     if resume: sys.argv.remove('--resume')
     if '--only' in sys.argv: k = sys.argv.index('--only'); only = set(int(v) for v in sys.argv[k + 1].split(',')); del sys.argv[k:k + 2]
-    fn, sd, run = sys.argv[1:4]; F = fits.open(fn); h = F[0].header; check_converged(h, fn); X = F['EXPOSURES'].data; xh = F['EXPOSURES'].header; CE = F['CCDEXP'].data; names = F['POLY'].data['CCDNAME']
+    provenance.begin(); cards = provenance.cards(); fn, sd, run = sys.argv[1:4]; F = fits.open(fn); h = F[0].header; h.get('EXPSOLVE', False) or check_converged(h, fn); X = F['EXPOSURES'].data; xh = F['EXPOSURES'].header; CE = F['CCDEXP'].data; names = F['POLY'].data['CCDNAME']
     src = json.load(open(sd + '/meta.json')).get('source', '') if os.path.exists(sd + '/meta.json') else ''
     cen, cenc = ('fp_centroid', 'star positions: ours, PSF fits to the pixels') if 'fp_centroid' in src else ('catalog', 'star positions: pipeline catalog centroids')
     E = Table.read(sd + '/exposures.ecsv'); cam = h['CAMERA']; band = h['BAND']; key = X.columns.names[0]; nh = X['H'].shape[1] if 'H' in X.columns.names else 0
@@ -49,6 +50,7 @@ def main():
                         ('GAIADR', h.get('GAIADR', 'DR3'), 'Gaia release of the reference positions'), ('STATIC', static, 'in FORWARD_CALIB_DIR'), ('STATMD5', md5, 'md5 of that file'), ('CENTROID', cen, cenc),
                         ('PIXZERO', 0, 'pixel (0, 0) is the center of the first pixel')):
             p[k] = (v, c)
+        for k, v, c in cards: p[k] = (v, c)          # the rest: provenance/ of the run directory
         hd = [fits.PrimaryHDU(header=p)]
         if nh: hd.append(fits.BinTableHDU.from_columns([fits.Column('I', 'J', array=np.array([xh['HU%d' % k] for k in range(nh)])), fits.Column('J', 'J', array=np.array([xh['HV%d' % k] for k in range(nh)])),
                                                        fits.Column('HX', 'D', unit='arcsec', array=X['H'][i][:, 0]), fits.Column('HY', 'D', unit='arcsec', array=X['H'][i][:, 1])], name='EXPOLY'))
@@ -56,6 +58,7 @@ def main():
                                                  fits.Column('NSTAR', 'J', array=CE[i, :, 2].astype(int))], name='CCDS'))
         fits.HDUList(hd).writeto(out + '.part', overwrite=True); os.rename(out + '.part', out); os.chmod(out, 0o640); nw += 1
         if nw % 2000 == 0: print(band, nw, flush=True)
+    if nw: print('provenance: ' + provenance.record('%s/%s/%s' % (root, cam, run), band))
     print('%s %s: wrote %d files, kept %d files of an older format, skipped %d exposures without a solution' % (cam, band, nw, nk, ns)); print('EXPORTDONE')
 
 if __name__ == '__main__': main()

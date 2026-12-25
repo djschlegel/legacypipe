@@ -41,6 +41,7 @@ def chunk(arg):
     np.savez(out + '.part.npz', **d); os.rename(out + '.part.npz', out); return ck, len(M), nerr
 
 if __name__ == '__main__':
+    from legacypipe.forward import provenance; provenance.begin()
     from astropy.table import Table
     cen, root, nproc = sys.argv[1], sys.argv[2], int(sys.argv[3]); gmax = float(sys.argv[4]) if len(sys.argv) > 4 else 18.; MAXSTAR[0] = int(sys.argv[5]) if len(sys.argv) > 5 else 30000
     L = fitsio.read(cen + '/exposures.fits'); dec = lambda v: (v.decode() if isinstance(v, bytes) else str(v)).strip(); info = {int(r['expnum']): (bool(r['used']), int(r['chunk']), dec(r['ooi'])) for r in L}
@@ -70,7 +71,7 @@ if __name__ == '__main__':
                                                     used=np.array([info[int(v)][0] for v in en]), chunk=np.array([info[int(v)][1] for v in en]), file=np.array([info[int(v)][2] for v in en])))
         E['mjd'].unit = 'd'; E['exptime'].unit = 's'; E.meta['comments'] = ['exposures of the DECam star lists (fp_distort_decam_cen.py); mjd: UTC at mid-exposure; e.npy indexes the rows; used: a CCD with ccd_cuts = 0 in DR11; file: the CP image']
         E.write(d + '/exposures.ecsv', format='ascii.ecsv', overwrite=True)
-        json.dump(dict(camera='decam', band=b, ccdnames=CCDS, nx=2046, ny=4094, xc=1023.5, xs=1023., yc=2047.5, ys=2047., lam=LAM[b], pressure=PRES, temperature=TEMP, site=SITE, expkey='expnum', gaia=gaia_release(), gmax=gmax, maxstar=MAXSTAR[0],
+        json.dump(dict(provenance=provenance.meta(), camera='decam', band=b, ccdnames=CCDS, nx=2046, ny=4094, xc=1023.5, xs=1023., yc=2047.5, ys=2047., lam=LAM[b], pressure=PRES, temperature=TEMP, site=SITE, expkey='expnum', gaia=gaia_release(), gmax=gmax, maxstar=MAXSTAR[0],
                        source='fp_centroid.py on the CP images with the DR11 PsfEx models (free positions); Gaia %s at epoch' % gaia_release()), open(d + '/meta.json', 'w'), indent=1)
         print('%s: %d exposures (%d used in DR11), %d stars; %d exposures cut to %d stars' % (b, len(ns), int(np.sum(E['used'])), sum(ns), int(np.sum(np.array(ns) == MAXSTAR[0])), MAXSTAR[0]), flush=True)
     with mp.get_context('fork').Pool(5) as pool: pool.map(join, list(LAM))

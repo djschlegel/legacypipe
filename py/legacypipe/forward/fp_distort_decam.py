@@ -80,6 +80,7 @@ def one(fn):
         return dict(error='%s: %s' % (os.path.basename(fn), repr(ex)[:120]))
 
 if __name__ == '__main__':
+    from legacypipe.forward import provenance; provenance.begin()
     from astropy.table import Table
     files = [s.strip() for s in open(sys.argv[1]) if s.strip()]; root = sys.argv[2]; nproc = int(sys.argv[3])
     pri = lambda f: ('_ls11-' in f) * 4 + ('_ls10-' in f) * 3 + ('_v1-' in f) * 2 + ('DECam_CP-DR11' in f)       # one file per exposure: newest reduction
@@ -112,7 +113,7 @@ if __name__ == '__main__':
         E = Table(dict(expnum=cat('expnum'), mjd=cat('mjd'), exptime=cat('exptime'), airmass=cat('airmass'), nstar=ns, file=cat('fname')))
         E['mjd'].unit = 'd'; E['exptime'].unit = 's'; E.meta['comments'] = ['exposures of the DECam star lists (fp_distort_decam.py); mjd: UTC at mid-exposure; e.npy indexes the rows']
         E.write(d + '/exposures.ecsv', format='ascii.ecsv', overwrite=True)
-        json.dump(dict(camera='decam', band=b, ccdnames=CCDS, nx=2046, ny=4094, xc=1023.5, xs=1023., yc=2047.5, ys=2047., lam=LAM[b], pressure=PRES, temperature=TEMP, site=SITE, expkey='expnum',
+        json.dump(dict(provenance=provenance.meta(), camera='decam', band=b, ccdnames=CCDS, nx=2046, ny=4094, xc=1023.5, xs=1023., yc=2047.5, ys=2047., lam=LAM[b], pressure=PRES, temperature=TEMP, site=SITE, expkey='expnum',
                        gaia=gaia_release(), source='legacyzpts *-photom.fits, dr11-attic/zpt/decam; Gaia %s at epoch' % gaia_release()), open(d + '/meta.json', 'w'), indent=1)
         print('%s: %d exposures, %d stars' % (b, len(ns), sum(ns)), flush=True)
     print('EXTRACTDONE')

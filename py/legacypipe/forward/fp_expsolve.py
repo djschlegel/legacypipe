@@ -14,7 +14,7 @@ usage: python -m legacypipe.forward.fp_expsolve CENDIR LIST.fits OUTDIR STARDIRR
 import sys, os, json, numpy as np, fitsio, multiprocessing as mp
 from astropy.io import fits
 from astropy.table import Table
-from legacypipe.forward import fppaths
+from legacypipe.forward import fppaths, provenance
 from legacypipe.forward.fp_static import StaticModel
 from legacypipe.forward.fp_distort import apparent_altaz, tangent, tangent_inv, n1_air, mad, gaia_release
 from legacypipe.forward.fp_distort_decam import SITE, LAM, PRES, TEMP
@@ -106,7 +106,7 @@ def chunk(arg):
     return out
 
 def main():
-    cen, lst, od, sdr, nproc = sys.argv[1:5] + [int(sys.argv[5])]; want = set(int(v) for v in fitsio.read(lst, columns=['expnum'], ext=1)['expnum']); L = fitsio.read(cen + '/exposures.fits'); jobs = {}
+    provenance.begin(); cen, lst, od, sdr, nproc = sys.argv[1:5] + [int(sys.argv[5])]; want = set(int(v) for v in fitsio.read(lst, columns=['expnum'], ext=1)['expnum']); L = fitsio.read(cen + '/exposures.fits'); jobs = {}
     for r in L:
         if int(r['expnum']) in want: jobs.setdefault(int(r['chunk']), {})[int(r['expnum'])] = S_(r['ooi'])
     print('%d exposures in %d chunks' % (sum(len(v) for v in jobs.values()), len(jobs)), flush=True); R = []; sz = lambda c: os.path.getsize('%s/chunks/centroid-%05d.fits' % (cen, c))
@@ -122,14 +122,14 @@ def main():
         tb.meta['comments'] = ['fp_expsolve.py: scatter_x, _y [mas]: robust scatter per star; formal_error [mas]: median centroid error; expdeg: degree of the exposure polynomial']; tb.write('%s/solve-%s.ecsv' % (od, band), format='ascii.ecsv', overwrite=True)
         print(band, len(r), 'exposures,', len(g), 'solved; median scatter %.1f mas' % (np.median([v[1]['sx'] for v in g]) if g else 0), '; not solved:', dict(zip(*np.unique([v[1].split(':')[0] for v in r if isinstance(v[1], str)] or ['-'], return_counts=True))), flush=True)
         if not g: continue
-        s = static(band); h = s['h'].copy(); m = lambda k: np.array([v[1][k] for v in g]); os.makedirs('%s/%s' % (od, band), exist_ok=True); h['GAIADR'] = gaia_release(); h['NEXP'] = 0
+        s = static(band); h = s['h'].copy(); m = lambda k: np.array([v[1][k] for v in g]); os.makedirs('%s/%s' % (od, band), exist_ok=True); h['GAIADR'] = gaia_release(); h['NEXP'] = 0; h['EXPSOLVE'] = (True, 'each exposure solved alone on the installed static file')
         cols = [fits.Column('EXPNUM', 'K', array=np.array([v[0][1] for v in g])), fits.Column('USED', 'L', array=np.zeros(len(g), bool)), fits.Column('NSTAR', 'J', array=m('NSTAR')), fits.Column('A', '4D', array=m('A')), fits.Column('B', '2D', unit='arcsec', array=m('B'))]
         cols += [fits.Column(k, 'D', unit=u, array=m(k)) for k, u in (('AZ0', 'rad'), ('ALT0', 'rad'), ('RA_CEN', 'deg'), ('DEC_CEN', 'deg'), ('MJD', 'd'))] + [fits.Column(k, 'E', unit=u, array=m(k)) for k, u in (('RMS', 'mas'), ('PRESSURE', 'hPa'), ('TEMPER', 'deg_C'))]
         cols += [fits.Column('MEASURED', 'L', array=m('MEASURED')), fits.Column('H', '%dD' % (2 * len(HT)), unit='arcsec', dim='(2,%d)' % len(HT), array=m('H'))]; X = fits.BinTableHDU.from_columns(cols, name='EXPOSURES')
         for k, (i, j) in enumerate(HT): X.header['HU%d' % k] = i; X.header['HV%d' % k] = j
         F = fits.open(fppaths.static('decam', 'distortion', 'distortion-%s.fits' % band))
-        fits.HDUList([fits.PrimaryHDU(header=h), fits.BinTableHDU.from_columns([fits.Column('CCDNAME', '12A', array=np.array(s['M'].names))], name='POLY'), X, fits.ImageHDU(m('CE'), name='CCDEXP'), F['INTERVALS']]).writeto('%s/distortion-%s-solve.fits' % (od, band), overwrite=True)
-        Table(dict(expnum=[v[0][1] for v in g], exptime=[v[0][2] for v in g], airmass=[v[0][3] for v in g])).write('%s/%s/exposures.ecsv' % (od, band), format='ascii.ecsv', overwrite=True); json.dump(json.load(open('%s/%s/meta.json' % (sdr, band))), open('%s/%s/meta.json' % (od, band), 'w'), indent=1)
+        fits.HDUList([fits.PrimaryHDU(header=h), fits.BinTableHDU.from_columns([fits.Column('CCDNAME', '12A', array=np.array(s['M'].names))], name='POLY'), X, fits.ImageHDU(m('CE'), name='CCDEXP'), F['INTERVALS']]).writeto('%s/distortion-%s-solve.fits' % (od, band), overwrite=True); provenance.stamp('%s/distortion-%s-solve.fits' % (od, band))
+        Table(dict(expnum=[v[0][1] for v in g], exptime=[v[0][2] for v in g], airmass=[v[0][3] for v in g])).write('%s/%s/exposures.ecsv' % (od, band), format='ascii.ecsv', overwrite=True); json.dump(dict(json.load(open('%s/%s/meta.json' % (sdr, band))), provenance=provenance.meta()), open('%s/%s/meta.json' % (od, band), 'w'), indent=1)
     print('SOLVEDONE')
 
 if __name__ == '__main__': main()

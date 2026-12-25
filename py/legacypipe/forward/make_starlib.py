@@ -3,6 +3,7 @@ DECam AB g-r, r-z, for chromatic PSF fits.  Small derived product: OUTDIR/starli
 usage: python -m legacypipe.forward.make_starlib OUTDIR TEMPLATES.fits      (TEMPLATES: DESI star_templates_v3.1.fits)"""
 import numpy as np, fitsio, sys
 from speclite import filters
+from legacypipe.forward import provenance; provenance.begin()
 K = 12
 TF = sys.argv[2]
 fl = fitsio.read(TF, ext='FLUX'); tw = fitsio.read(TF, ext='WAVE').astype(float); meta = fitsio.read(TF, ext='METADATA')
@@ -26,5 +27,5 @@ for band in 'grz':
         W[:, k] = ph[:, m].sum(axis=1); L[:, k] = (ph[:, m] * lam[m]).sum(axis=1) / np.maximum(W[:, k], 1e-30)
     W /= W.sum(axis=1, keepdims=True)
     from legacypipe.forward import fpio
-    fpio.write_starlib(sys.argv[1] + '/starlib-%s.fits' % band, meta['TEFF'][sel], meta['LOGG'][sel], gr, rz, gz, bprp_ab, W, L, edges, band, TF)
+    fpio.write_starlib(sys.argv[1] + '/starlib-%s.fits' % band, meta['TEFF'][sel], meta['LOGG'][sel], gr, rz, gz, bprp_ab, W, L, edges, band, TF); provenance.stamp(sys.argv[1] + '/starlib-%s.fits' % band)
     print(band, len(gr))

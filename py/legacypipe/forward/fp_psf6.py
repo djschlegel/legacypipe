@@ -232,6 +232,8 @@ p.add_argument('--ref-psf', default='none', choices=['none', 'rubin'],
                help="lsst: score Rubin's own PSF on the same stamps (columns *_psfex), for comparison only; it never enters the fit. Default none: those columns are NaN")
 p.add_argument('--image-dir', default=None, help='lsst: a directory of loose per-CCD visit_image files (default: the per-visit zips under $FORWARD_DATA_DIR)')
 a = p.parse_args()
+from legacypipe.forward import provenance
+if __name__ == '__main__': provenance.begin(a)
 if a.ccd_astro != 'off' and a.astro_map != 'gp': sys.exit('--ccd-astro needs --astro-map gp')
 INSTR = a.instrument; PIX0 = 0.262
 if a.gmax is None: a.gmax = 20.7 if INSTR == 'lsst' else 20.0      # fainter than 20.7 most Gaia sources have no proper motion or a poor one
@@ -3173,6 +3175,8 @@ if __name__ == '__main__':
                       files=[('static_map', fppaths.relpath(a.static_map) if a.static_map else 'none'), ('star_library', fppaths.relpath(starlib_file(band))),
                              ('psf', fppaths.relpath(os.path.abspath(outfile('psf'))))])
     if INSTR == 'lsst' or a.wcs == 'own': fp_wcs.append_solution(outfile('astrom'), solh_)
+    provenance.output(*[outfile(k_) for k_ in ('stars', 'psf', 'astrom')])
+    for k_ in ('stars', 'psf', 'astrom'): provenance.stamp(outfile(k_))
     print('astrometry file written: %i CCDs, smooth correction rms %.1f mas (E) %.1f mas (N) over the nodes (%.0f s)' %
           (len(gn_), np.concatenate([v_[0].ravel() for v_ in smooth_]).std(), np.concatenate([v_[1].ravel() for v_ in smooth_]).std(), time.time() - tg_), flush=True)
     if ccdmaps:
@@ -3190,6 +3194,7 @@ if __name__ == '__main__':
                          header=fpio._hdr(dict(BUNIT=('', 'fraction of flux per 0.262-arcsec pixel'), DEGREE=(deg_, 'degree within the CCD'),
                                                WIDTH=(width_, 'prior width in units of the analytic profile'))))
             F_.write([np.array(nm_)], names=['CCDNAME'], extname='CCDS')
+        provenance.stamp(outfile('ccdmap'))
     if a.save_stamps:
         sel = [s for s in stars if s['half'] == 1 and s['g'] < 19]
         cols = dict(sid=np.array([s['sid'] for s in sel]), ccd=np.array([s['ccd'] for s in sel]),

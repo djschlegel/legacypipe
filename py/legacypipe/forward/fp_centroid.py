@@ -143,6 +143,7 @@ def core(a, ooi, psfex):
 def run_one(a):
     S, E, O, T = core(a, a.ooi, a.psfex); expnum = int(E['expnum'][0])
     fitsio.write(a.out, S, extname='STARS', header=[dict(name='WEIGHTS', value=a.weights), dict(name='RADIUS', value=a.radius), dict(name='GMAX', value=a.gmax)], clobber=True); fitsio.write(a.out, E, extname='EXPOSURES')
+    from legacypipe.forward import provenance; provenance.stamp(a.out)
     print('exposure %d %s: %d CCDs, %d stars written, %d not (masked or no flux); seconds: %s' % (expnum, E['band'][0].decode(), E['nccd'][0], len(S), E['nfail'][0], ' '.join('%s %.1f' % kv for kv in T.items())), flush=True)
     mad = lambda q: 1.4826 * np.median(np.abs(q - np.median(q)))
     if a.photom:
@@ -170,7 +171,7 @@ def _chunk(arg):
     if a.steal:                                                          # helper: one helper per chunk, by a claim file
         try: os.close(os.open('%s/claims/%05d' % (a.out, ck), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
         except FileExistsError: return dict(chunk=ck, skipped=True)
-    SS = []; EE = []
+    from legacypipe.forward import provenance; provenance.item(); SS = []; EE = []
     for expnum, ooi, psfex in L:
         try: S, E, O, T = core(a, ooi, psfex); SS.append(S); EE.append(E)
         except Exception as ex:
@@ -178,7 +179,7 @@ def _chunk(arg):
             _clear_cfitsio(fn + '.clear%d' % os.getpid())
     S = np.concatenate(SS) if SS else np.zeros(0, SDT); E = np.concatenate(EE); tmp = fn + ('.part%d' % os.getpid() if a.steal else '.part')
     fitsio.write(tmp, S, extname='STARS', header=[dict(name='CHUNK', value=ck), dict(name='WEIGHTS', value=a.weights), dict(name='RADIUS', value=a.radius), dict(name='GMIN', value=a.gmin), dict(name='GMAX', value=a.gmax)], clobber=True)
-    fitsio.write(tmp, E, extname='EXPOSURES'); os.rename(tmp, fn)
+    fitsio.write(tmp, E, extname='EXPOSURES'); provenance.stamp(tmp, final=fn); os.rename(tmp, fn)
     return dict(chunk=ck, skipped=False, nexp=len(E), nerr=int((E['error'] != b'').sum()), nstar=len(S), seconds=float(E['seconds'].sum()), t_gaia=float(E['t_gaia'].sum()), t_read=float(E['t_read'].sum()), t_fit=float(E['t_fit'].sum()), wall=time.time() - t0)
 
 def main():
@@ -187,6 +188,7 @@ def main():
     ap.add_argument('--nproc', type=int, default=0, help='production: OOI is the table of exposures, OUT a directory, PSFEX is ignored'); ap.add_argument('--part', default='0/1'); ap.add_argument('--maxchunks', type=int, default=0)
     ap.add_argument('--steal', type=int, default=0, help='helper: take the chunks still missing of ALL parts, each part from its end (the run of that part works from its start), one helper per chunk by claim files in OUT/claims')
     a = ap.parse_args()
+    from legacypipe.forward import provenance; provenance.begin(a)
     if not a.nproc: run_one(a); print('CENTROIDDONE'); return
     import multiprocessing as mp
     L = fitsio.read(a.ooi); os.makedirs(a.out, exist_ok=True); t0 = time.time(); cks = np.unique(L['chunk']); order = np.random.default_rng(20261221).permutation(cks); k, m = [int(v) for v in a.part.split('/')]; mine = order[k::m]

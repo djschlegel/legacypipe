@@ -11,11 +11,12 @@ FUNCTION, for coordinates in degrees), a CRPIX and CD matrix per CCD.  The per-i
 the color terms (HDU COLOR) are copied from the fit.  usage: python -m legacypipe.forward.fp_distort_tpv FIT.fits OUT.fits [DEGREE]"""
 import sys, os, numpy as np
 from astropy.io import fits
+from legacypipe.forward import provenance
 TPV = [(0, 0), (1, 0), (0, 1), None, (2, 0), (1, 1), (0, 2), (3, 0), (2, 1), (1, 2), (0, 3), None, (4, 0), (3, 1), (2, 2), (1, 3), (0, 4), (5, 0), (4, 1), (3, 2), (2, 3), (1, 4), (0, 5), None,
        (6, 0), (5, 1), (4, 2), (3, 3), (2, 4), (1, 5), (0, 6), (7, 0), (6, 1), (5, 2), (4, 3), (3, 4), (2, 5), (1, 6), (0, 7), None]        # powers of (x, y) of PV1_k; None: the radial terms r, r^3, r^5, r^7 (not used)
 
 def main():
-    fn, out = sys.argv[1], sys.argv[2]; n = int(sys.argv[3]) if len(sys.argv) > 3 else 7; F = fits.open(fn); h = F[0].header; T = F['POLY'].data; pu, pv = F['TERMS'].data['PU'], F['TERMS'].data['PV']
+    provenance.begin(); fn, out = sys.argv[1], sys.argv[2]; n = int(sys.argv[3]) if len(sys.argv) > 3 else 7; F = fits.open(fn); h = F[0].header; T = F['POLY'].data; pu, pv = F['TERMS'].data['PU'], F['TERMS'].data['PV']
     nc = len(T); nb = h['BINNING']; RN = F['RESN'].data; RM = F['RESMAP'].data.astype(float); nby, nbx = RN.shape[1:]; XC, XS, YC, YS = h['XC'], h['XS'], h['YC'], h['YS']
     ev = lambda x, y: (np.stack([((x - XC) / XS) ** i * ((y - YC) / YS) ** j for i, j in zip(pu, pv)], 1))
     xb = (np.arange(nbx) + 0.5) * nb; yb = (np.arange(nby) + 0.5) * nb; XB, YB = np.meshgrid(xb, yb); XB, YB = XB.ravel(), YB.ravel(); Bb = ev(XB, YB)
@@ -62,7 +63,7 @@ def main():
         print('   TPV header of %s read with astropy against q + G(q): rms %.4f mas, max %.4f mas' % (T['CCDNAME'][c].strip(), rms(d), np.abs(d).max()), flush=True)
     except Exception as ex: print('   TPV check not run:', repr(ex)[:120])
     ho = fits.Header()
-    for k in ('CAMERA', 'BAND', 'XC', 'XS', 'YC', 'YS', 'SCALE', 'STRETCH1', 'STRETCH2', 'STRETCH3', 'KDCR', 'KTAN3', 'KLAT1', 'KLAT3', 'COLREF', 'LAMBDA', 'PRESSURE', 'TEMPER', 'NWEATHER', 'NEXP', 'GAIADR', 'NSTAR', 'GMAX', 'EXPDEG', 'RFIELD', 'RMSX', 'RMSY', 'ORIGINX', 'ORIGINY', 'ORIGCCD', 'ORIGPX', 'ORIGPY', 'PTSOURCE'):
+    for k in ('CAMERA', 'BAND', 'XC', 'XS', 'YC', 'YS', 'SCALE', 'STRETCH1', 'STRETCH2', 'STRETCH3', 'KDCR', 'KTAN3', 'KLAT1', 'KLAT3', 'COLREF', 'LAMBDA', 'PRESSURE', 'TEMPER', 'NWEATHER', 'NEXP', 'GAIADR', 'NSTAR', 'GMAX', 'EXPDEG', 'RFIELD', 'RMSX', 'RMSY', 'ORIGINX', 'ORIGINY', 'ORIGCCD', 'ORIGPX', 'ORIGPY', 'PTSOURCE', 'NPASS', 'CONVERGD', 'CONVLEFT'):
         if k in h: ho[k] = (h[k], h.comments[k])
     ho['FDEGREE'] = (n, 'degree of the distortion function G'); ho['RSCALE'] = (RS, '[arcsec] G: terms (qx/RSCALE)^I (qy/RSCALE)^J'); ho['BINNING'] = (nb, '[pixel] bins of MAP')
     ho['PIXZERO'] = (0, 'pixel coordinates count from 0 (tractor convention)'); ho['SOURCE'] = os.path.basename(fn)
@@ -81,6 +82,6 @@ def main():
     hd.append(fits.BinTableHDU.from_columns([fits.Column('I', 'J', array=np.asarray(pu)), fits.Column('J', 'J', array=np.asarray(pv))], name='CCDTERMS')); hd[-1].header['COMMENT'] = 'DPOLYX, DPOLYY of CCDS: coefficients of u^I v^J, u = (x - XC)/XS, v = (y - YC)/YS'
     for nm in ('INTERVALS', 'CCDINTERVAL', 'NIGHTS', 'CCDNIGHT', 'COLOR', 'MASKED'):
         if nm in F: hd.append(F[nm].copy())
-    fits.HDUList(hd).writeto(out, overwrite=True); os.chmod(out, 0o640); print('   wrote', os.path.basename(out))
+    fits.HDUList(hd).writeto(out, overwrite=True); provenance.stamp(out); os.chmod(out, 0o640); print('   wrote', os.path.basename(out))
 
 if __name__ == '__main__': main()

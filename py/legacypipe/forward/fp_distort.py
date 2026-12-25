@@ -171,6 +171,7 @@ def main():
     ap.add_argument('--edgemin', type=float, default=0., help='joint form: an edge-profile bin with fewer stars than this fraction of the median bin takes the value of the nearest bin with enough stars (0: off)')
     ap.add_argument('--localclip', type=int, default=0, help='1: the 5-sigma clip of the static fit is taken about the median residual of the 64-pixel bin of the star')
     a = ap.parse_args(); t0 = time.time(); D = a.stardir
+    from legacypipe.forward import provenance; provenance.begin(a)
     from astropy.table import Table
     from astropy.io import fits
     M = json.load(open(D + '/meta.json')); E = Table.read(D + '/exposures.ecsv'); L = lambda k: np.load('%s/%s.npy' % (D, k), mmap_mode='r')
@@ -633,7 +634,7 @@ def main():
                                                 + [fits.Column('MJD_MIN', 'D', unit='d', array=[r_[6] for r_ in MKR]), fits.Column('INTERVAL', 'J', array=[r_[7] for r_ in MKR]), fits.Column('NSTAR', 'J', array=[r_[8] for r_ in MKR]),
                                                    fits.Column('DX', 'E', unit='mas', array=[r_[9] for r_ in MKR]), fits.Column('DY', 'E', unit='mas', array=[r_[10] for r_ in MKR])], name='MASKED'))
         hd[-1].header['COMMENT'] = 'regions given no weight from MJD_MIN on: median focal-plane residual (DX, DY) of their stars'; hd[-1].header['COMMENT'] = 'per interval of INTERVALS, against the solution fitted without them'
-    fits.HDUList(hd).writeto(a.out, overwrite=True); os.chmod(a.out, 0o640); print('wrote %s  (%.0f s)' % (os.path.basename(a.out), time.time() - t0)); print('DISTORTDONE')
+    fits.HDUList(hd).writeto(a.out, overwrite=True); provenance.stamp(a.out); os.chmod(a.out, 0o640); print('wrote %s  (%.0f s)' % (os.path.basename(a.out), time.time() - t0)); print('DISTORTDONE')
     if not CONV and a.tol > 0: sys.exit(3)
 
 def check_converged(h, fn):

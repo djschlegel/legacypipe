@@ -24,6 +24,7 @@ from astropy.io import fits
 from astropy.table import Table
 from numpy.polynomial.chebyshev import chebval2d
 from scipy.interpolate import RectBivariateSpline
+from legacypipe.forward import provenance; provenance.begin()
 args = [a for a in sys.argv[1:] if not a.startswith('--')]; run = sys.argv[sys.argv.index('--run') + 1] if '--run' in sys.argv else 'dp2-v1'
 if '--run' in sys.argv: args.remove(run)
 apdir, visits = args[0], [int(v) for v in args[1:]]; check = '--check' in sys.argv; os.umask(0o027)
@@ -52,6 +53,7 @@ def tail(f, off):
 def bins(n, b): return np.minimum(b * np.arange(int(np.ceil(n / b))) + (b - 1) / 2., n - 1.)
 def med(a): return float(np.median(a)) if len(a) else np.nan
 for v in visits:
+    provenance.item()
     z = fppaths.rubin_visit_zip(v); night = fppaths.night_of('lsst', v); mem = fppaths.rubin_members(z); nc = len(mem); rel = z[z.index('/lsstcam/') + 1:]
     A = Table.read('%s/apsrc-%d.ecsv' % (apdir, v)); g = lambda c: np.ma.filled(np.ma.asarray(A[c], float), np.nan)
     a12, a17, a25, ain, ext, ax, ay, adet = g('ap12Flux'), g('ap17Flux'), g('ap25Flux'), g('apFlux_12_0_instFlux'), g('extendedness'), g('x'), g('y'), np.asarray(A['detector'])
@@ -105,7 +107,7 @@ for v in visits:
           cube('ELECMAP', emap, '', 'Electrons per image unit relative to CCDS.ELECPERUNIT.', BE), cube('SKYMAP', smap, 'nJy', 'Sky subtracted from the pixels (Rubin background %s).' % bg['subtracted'], BS),
           tab(M, 'MASKBITS', 'Bits of the MASK plane; REJECT: Tractor gives the pixel zero weight.'), tab(P, 'PROCESSING', 'APPLIED: T already applied to the pixels, F not applied, U not established.'),
           tab(F, 'FILES', 'PATH is relative to the directory named by the environment variable ROOT.')]
-    out = fppaths.product('lsst', run, 'imcal', v, night, mkdir=True); fits.HDUList(hl).writeto(out, overwrite=True); os.chmod(out, 0o640)
+    out = fppaths.product('lsst', run, 'imcal', v, night, mkdir=True); fits.HDUList(hl).writeto(out, overwrite=True); provenance.stamp(out); os.chmod(out, 0o640)
     print('%d %s: %d CCDs, CAPER %.4f (%d stars, scatter %.4f), catalog/our scaling %.5f, seeing %.2f", sky %.0f e-, %.1f MB -> %s' % (v, D0['band'], nc, CAPER, star.sum(), csig, h['SCALCHK'], np.nanmedian(C['FWHM']), np.nanmedian(C['SKY_E']), os.path.getsize(out) / 1e6, out.split('calib/')[1]), flush=True)
     if check:
         r = np.array(chk); print('  per-CCD catalog/our scaling: min %.5f max %.5f rms %.5f over %d CCDs' % (r.min(), r.max(), r.std(), len(r)))

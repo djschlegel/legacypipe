@@ -14,7 +14,8 @@ import sys, os, time
 import numpy as np
 import batoid, galsim
 from multiprocessing import get_context
-
+from legacypipe.forward import provenance
+provenance.begin()
 out = sys.argv[1]; bands = sys.argv[2:] or ['g', 'r', 'z']
 tel = batoid.Optic.fromYaml('DECam.yaml')
 LREF = {'g': 480., 'r': 640., 'z': 915.}
@@ -87,7 +88,7 @@ if __name__ == '__main__':
             if bb != b: continue
             I[ir] = imgs; C[ir] = cen; M[ir] = mom; V[ir] = vig; S[ir] = srad, stan
         from legacypipe.forward import fpio
-        fpio.write_optics(os.path.join(out, 'optics-%s.fits' % b), b, I, C, M, V, S, RADII, LAMS[b], LREF[b], OS)
+        fpio.write_optics(os.path.join(out, 'optics-%s.fits' % b), b, I, C, M, V, S, RADII, LAMS[b], LREF[b], OS); provenance.stamp(os.path.join(out, 'optics-%s.fits' % b))
         k = list(RADII).index(1.04)
         print('%s: lateral color at r=1.04 deg (mas, radial) vs lambda:' % b,
               ' '.join('%.0f:%+.0f' % (l, 1000 * c) for l, c in zip(LAMS[b], C[k, :, 0])))

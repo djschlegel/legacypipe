@@ -15,6 +15,7 @@ usage: python -m legacypipe.forward.ccd_static [--hdu CCDMAP2] [--out DIR] PREFI
 import sys, argparse, numpy as np, fitsio
 p = argparse.ArgumentParser(); p.add_argument('--hdu', default='CCDMAP2'); p.add_argument('--out', default=None)
 p.add_argument('--rmax', type=float, default=1.8); p.add_argument('prefix', nargs='+'); a = p.parse_args()
+from legacypipe.forward import provenance; provenance.begin(a)
 E = {}
 for pre in a.prefix:
     M = fitsio.read(pre + '-ccdmap.fits', ext=a.hdu); names = [str(c).strip() for c in fitsio.read(pre + '-ccdmap.fits', ext='CCDS')['CCDNAME']]
@@ -74,7 +75,7 @@ if a.out:
                'each CCD differs from the focal-plane model; E and N axes; negative = sharper.  *_C at the CCD center, *_DX and',
                '*_DY the change per unit (x-1023.5)/1024 and (y-2047.5)/2048.  The addition to the PSF is',
                '(SXX Pxx + SYY Pyy)/2 + SXY Pxy, with Pxx.. the second derivatives of the PSF.  ' + note)]
-        fitsio.write(fn, cols, names=nm, units=[''] + ['arcsec2'] * 9, header=hdr, extname='CCDSTATIC', clobber=True)
+        fitsio.write(fn, cols, names=nm, units=[''] + ['arcsec2'] * 9, header=hdr, extname='CCDSTATIC', clobber=True); provenance.stamp(fn)
     write(os.path.join(a.out, 'ccdstatic-all.fits'), ks, 'Mean over all exposures listed, weights 1/FWHM^2.')
     for k in ks:
         write(os.path.join(a.out, 'ccdstatic-loo-%i.fits' % E[k]['exp']), [j for j in ks if j != k], 'Mean over the listed exposures, which exclude %i.' % E[k]['exp'])

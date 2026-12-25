@@ -11,12 +11,14 @@ from legacypipe.forward import fppaths
 from astropy.io import fits
 from astropy.table import Table
 from legacypipe.survey import LegacySurveyData
+from legacypipe.forward import provenance; provenance.begin()
 run = sys.argv[sys.argv.index('--run') + 1] if '--run' in sys.argv else 'dr11-v1'; exps = [int(a) for a in sys.argv[1:] if a.isdigit()]; os.umask(0o027)
 CP = fppaths.cp_dir(); survey = LegacySurveyData(); rd = fppaths.run_dir('decam', run)
 CODES = [(1, 'BAD', 'bad pixel', True), (2, 'NO_VALUE', 'no value', True), (3, 'SATURATED', 'saturated', True), (4, 'BLEED', 'bleed trail', True), (5, 'COSMIC_RAY', 'cosmic ray', True), (6, 'LOW_WEIGHT', 'low weight', True),
          (7, 'DIFF_DETECT', 'multi-exposure difference detection', True), (8, 'STREAK', 'long streak, e.g. a satellite trail', True)]
 doc = 'DECam Community Pipeline'
 for e in exps:
+    provenance.item()
     cc = survey.find_ccds(expnum=e, camera='decam'); cc = cc[np.argsort([c.strip() for c in cc.ccdname])]; pf = fppaths.find_product(rd, 'psf', e); night = int(pf.split('/')[-2]); ph = fitsio.read_header(pf)
     pc = fitsio.read(pf, ext='CCDS'); pcn = {str(n).strip(): i for i, n in enumerate(pc['CCDNAME'])}; fn0 = cc.image_filename[0].strip(); h0 = fitsio.read_header(os.path.join(CP, fn0)); band = cc.filter[0].strip(); exptime = float(cc.exptime[0])
     rawfn = fppaths.data_dir() + '/decam/raw/%d/DECam_%08d.fits.fz' % (night, e); raw = fitsio.FITS(rawfn) if os.path.exists(rawfn) else None; rows, amps = [], []
@@ -60,6 +62,6 @@ for e in exps:
           cube('FLUXMAP', 1., '', 'Flux scale relative to CCDS.FLUXSCALE: 1 (the star flat is applied).'), cube('ELECMAP', 1., '', 'Electrons per image unit relative to CCDS.ELECPERUNIT: 1 (amplifier gains are in AMPS).'),
           cube('SKYMAP', 0., 'adu', 'Sky subtracted from the pixels: none.'), tab(M, 'MASKBITS', 'Codes of the data-quality plane (MASKKIND = codes: BIT is the code value); REJECT: zero weight.'),
           tab(P, 'PROCESSING', 'APPLIED: T already applied to the pixels, F not applied, U not established.'), tab(F_, 'FILES', 'PATH is relative to the directory named by the environment variable ROOT.')]
-    out = fppaths.product('decam', run, 'imcal', e, night, mkdir=True); fits.HDUList(hl).writeto(out, overwrite=True); os.chmod(out, 0o640)
+    out = fppaths.product('decam', run, 'imcal', e, night, mkdir=True); fits.HDUList(hl).writeto(out, overwrite=True); provenance.stamp(out); os.chmod(out, 0o640)
     print('%d %s night %d: %d CCDs, FLUXSCALE median %.5g nanomaggy/adu, electrons/adu %.2f, sky %.0f e-, amplifier boxes %s -> %s' % (e, band, night, len(C), np.median(C['FLUXSCALE']), np.median(C['ELECPERUNIT']), np.median(C['SKY_E']), 'from raw' if raw is not None else 'missing', out.split('calib/')[1]), flush=True)
 print('IMCALDONE')

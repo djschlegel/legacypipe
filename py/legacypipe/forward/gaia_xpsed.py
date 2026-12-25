@@ -26,6 +26,7 @@ usage (desiconda and ~/code/piff-venv for `prep`):
   python -m legacypipe.forward.gaia_xpsed calib CAMERA RUN BAND OUT.fits                   CAMERA lsstcam or decam; stars and their colors from the star files of RUN
   python -m legacypipe.forward.gaia_xpsed templates CAMERA RUN BAND OUT.fits TEMPLATES     adds the template fit to OUT.fits and turns it on; TEMPLATES: DESI star_templates_v3.1.fits"""
 import os, sys, glob, numpy as np
+from legacypipe.forward import provenance
 NOT_USED = {"lsstcam": "uy", "decam": "uY"}         # for the spectrum taken directly; `templates` turns them on
 def n_air(l): s = 1e3 / np.asarray(l, float); return (8342.13 + 2406030. / (130. - s * s) + 15997. / (38.9 - s * s)) * 1e-8
 MAS = np.degrees(1.) * 3.6e6
@@ -134,6 +135,7 @@ def calib(camera, run, band, outfn):
     with fitsio.FITS(outfn, 'rw', clobber=True) as G:
         G.write(None); G.write(B.astype('f8'), extname='BINS', header=[dict(name='CAMERA', value=camera), dict(name='BAND', value=band), dict(name='SIG0', value=sig0, comment='[mas per tan z] real scatter spectrum - color SED'), dict(name='USE', value=bool(use), comment='spectra used in this filter'), dict(name='REFSCALE', value=sc, comment='refraction scale of SIG0'), dict(name='NSTAR', value=int(o.sum()), comment='calibration stars, G < 17.6'),
               dict(name='COMMENT', value='photons in bin k = sum_j BINS[k, j] FLUX[j], up to a common factor (legacypipe.forward.gaia_xpsed)')] + [dict(name='CAL%02d' % i, value=float(v), comment='factor of bin %d, included in BINS' % i) for i, v in enumerate(c)]); G.write(wl.astype('f4'), extname='WAVELENGTH', header=[dict(name='BUNIT', value='nm')])
+    provenance.stamp(outfn)
     print('%s %s: %d stars, spectrum minus color SED [mas per tan z]: median %.2f, scatter %.2f, noise of the spectra %.2f -> SIG0 %.2f, used: %s; factors %s' % (camera, band, o.sum(), med, sd, ns, sig0, use, np.round(c, 2)))
 
 def templates(camera, run, band, outfn, tfn, step=15., floor=.02, sigslope=.03, chimax=12.):
@@ -158,9 +160,10 @@ def templates(camera, run, band, outfn, tfn, step=15., floor=.02, sigslope=.03, 
         G['BINS'].write_key('USE', True, comment='spectra used in this filter'); G['BINS'].write_key('MODE', 'TEMPLATES', comment='SED from library templates fitted to the spectrum')
         G.write((A / cal[:, None]).astype('f8'), extname='BINMAP', header=[dict(name='FLOOR', value=floor, comment='relative error added per bin'), dict(name='SIGSLOPE', value=sigslope, comment='prior of the slope term'), dict(name='CHIMAX', value=chimax, comment='chi2 per dof above which the color SED is used'), dict(name='BIN0', value=float(xe[0]), comment='[nm] lower edge of the first bin'), dict(name='BINSTEP', value=step, comment='[nm]')])
         G.write(t.astype('f4'), extname='TEMPLATES', header=[dict(name='LIBFILE', value=os.path.basename(tfn), comment='templates')]); G.write(lx.astype('f8'), extname='SLOPE')
+    provenance.stamp(outfn)
 
 if __name__ == '__main__':
-    a = sys.argv
+    provenance.begin(); a = sys.argv
     if a[1] == 'prep': i = a.index('--cone'); prep(float(a[i + 1]), float(a[i + 2]), float(a[i + 3]), float(a[a.index('--gmax') + 1]) if '--gmax' in a else 18.5)
     elif a[1] == 'templates': templates(*a[2:7])
     else: calib(*a[2:6])

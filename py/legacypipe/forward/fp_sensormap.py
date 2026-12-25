@@ -20,6 +20,7 @@ def mean_map(D, names):
     for nm, R, N, nb in D: i = [nm.index(n) for n in names]; w = np.where(N[i] >= 20, N[i], 0.)[:, None]; S = S + w * R[i]; W = W + w
     return S / np.maximum(W, 1.), W
 def main(fitdir, staticdir, outdir):
+    from legacypipe.forward import provenance; provenance.begin()
     G = {k: [load('%s/distortion-%s-sparse-%s.fits' % (fitdir, b, k)) for b in BANDS] for k in ('fit', 'half0', 'half1')}; nb = G['fit'][0][3]
     names = sorted(set.intersection(*[set(d[0]) for v in G.values() for d in v])); M = {k: mean_map(v, names) for k, v in G.items()}; itl = np.array([n[:3] in ITL for n in names]); P = np.zeros_like(M['fit'][0]); Q = {}
     for ven, s in (('ITL', itl), ('E2V', ~itl)):
@@ -36,5 +37,5 @@ def main(fitdir, staticdir, outdir):
             for i, n in enumerate(names):
                 if not used.get(n, False): continue
                 J = np.linalg.inv(cd[n]) / 3.6e6; s = -np.einsum('ij,jyx->yxi', J, P[i]); F.write(s.astype('f4'), extname='%s-%s' % (n, b), header=[dict(name='BINNING', value=nb), dict(name='BUNIT', value='pixel'), dict(name='VENDOR', value='ITL' if itl[i] else 'E2V')]); n_ += 1
-        os.replace(fn + '.tmp', fn); os.chmod(fn, 0o640); print(fn, n_, 'CCDs')
+        provenance.stamp(fn + '.tmp', final=fn); os.replace(fn + '.tmp', fn); os.chmod(fn, 0o640); print(fn, n_, 'CCDs')
 if __name__ == '__main__': main(*sys.argv[1:4])

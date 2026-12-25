@@ -8,7 +8,7 @@ import sys, os, hashlib, numpy as np
 from astropy.io import fits
 from astropy.table import Table
 from astropy.time import Time
-from legacypipe.forward import fppaths, fp_distort_lsst
+from legacypipe.forward import fppaths, fp_distort_lsst, provenance
 from legacypipe.forward.fp_distort_lsst import SITE, LAM, PRES, TEMP, CCDS
 from legacypipe.forward.fp_distort import tangent, tangent_inv, n1_air, refraction, mad, gaia_release
 from legacypipe.forward.fp_static import StaticModel
@@ -47,12 +47,13 @@ def solve(D, visit, band, mjd, P, Tc, meas, exptime, airmass, run):
                     ('CENTROID', 'catalog', 'star positions: pipeline catalog centroids'), ('PIXZERO', 0, 'pixel (0, 0) is the center of the first pixel')): p[k] = (float(v) if isinstance(v, (np.floating, float)) else v, c)
     cn = [(n, gd & (name == n)) for n in M.names]; hd = [fits.PrimaryHDU(header=p), fits.BinTableHDU.from_columns([fits.Column('I', 'J', array=[q_[0] for q_ in HT]), fits.Column('J', 'J', array=[q_[1] for q_ in HT]), fits.Column('HX', 'D', unit='arcsec', array=H[:, 0]), fits.Column('HY', 'D', unit='arcsec', array=H[:, 1])], name='EXPOLY'),
           fits.BinTableHDU.from_columns([fits.Column('CCDNAME', '12A', array=M.names), fits.Column('DX', 'E', unit='mas', array=[rf[m, 0].mean() if m.any() else 0. for _, m in cn]), fits.Column('DY', 'E', unit='mas', array=[rf[m, 1].mean() if m.any() else 0. for _, m in cn]), fits.Column('NSTAR', 'J', array=[int(m.sum()) for _, m in cn])], name='CCDS')]
-    out = fppaths.product('lsstcam', run, 'astrom', visit, int(night), mkdir=True); fits.HDUList(hd).writeto(out + '.part', overwrite=True); os.chmod(out + '.part', 0o640); os.rename(out + '.part', out)
+    out = fppaths.product('lsstcam', run, 'astrom', visit, int(night), mkdir=True); fits.HDUList(hd).writeto(out + '.part', overwrite=True); provenance.stamp(out + '.part', final=out); os.chmod(out + '.part', 0o640); os.rename(out + '.part', out)
     return '%s: %d of %d stars on %d CCDs, degree %d, scatter within a CCD %.1f / %.1f mas, rms %.1f mas' % (out, gd.sum(), len(gd), len(np.unique(ci[gd])), deg, *sc, p['RMS'])
 
 def main():
-    S = Table.read(sys.argv[1]); run = sys.argv[2]; os.umask(0o027); W = os.path.join(fppaths.data_dir(), 'lsstcam/dp2/selections/distort-v1-weather.ecsv'); Wt = Table.read(W) if os.path.exists(W) else None
+    provenance.begin(); S = Table.read(sys.argv[1]); run = sys.argv[2]; os.umask(0o027); W = os.path.join(fppaths.data_dir(), 'lsstcam/dp2/selections/distort-v1-weather.ecsv'); Wt = Table.read(W) if os.path.exists(W) else None
     for v in [int(a) for a in sys.argv[3:]]:
+        provenance.item()
         r = S[[int(x) == v for x in S['visit']]][0]; g = lambda *k: float(r[[c for c in k if c in S.colnames][0]]); fp_distort_lsst.MINSTAR = 200
         D = fp_distort_lsst.one((v, str(r['band']), g('expMidptMJD', 'mjd'), g('ra_bore', 'tracking_ra', 'ra'), g('dec_bore', 'tracking_dec', 'dec'), os.path.join(fppaths.data_dir(), 'lsstcam/dp2/source')))
         if D is None or 'error' in D: print(v, 'no star list:', D); continue

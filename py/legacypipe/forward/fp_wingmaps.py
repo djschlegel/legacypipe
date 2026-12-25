@@ -9,7 +9,8 @@ Maps: $FORWARD_CALIB_DIR/decam/static/wingmaps/wingmaps-<band>.fits, HDU U, made
 Run after fp_psf6 inside the legacypipe container.   usage: python -m legacypipe.forward.fp_wingmaps PREFIX EXPNUM [OUT.ecsv] [NPROC]
    PREFIX: PREFIX-psf.fits (changed in place) and PREFIX-astrom.fits; or run:RUN for the files of a calibration run (OUT.ecsv is then needed)"""
 import os, sys, time, shutil, numpy as np, fitsio
-from legacypipe.forward import fprender, fppaths
+from legacypipe.forward import fprender, fppaths, provenance
+provenance.begin()
 pre, expnum = sys.argv[1], int(sys.argv[2]); outpsf, astromfn = [fppaths.find_product(fppaths.run_dir('decam', pre[4:]), k, expnum) if pre.startswith('run:') else pre + '-%s.fits' % k for k in ('psf', 'astrom')]; outfn = sys.argv[3] if len(sys.argv) > 3 else pre + '-wingmaps.ecsv'
 KB = 3; nproc = int(sys.argv[4]) if len(sys.argv) > 4 else 32
 basisrel = os.path.join('decam', 'static', 'wingmaps', 'wingmaps-%s.fits' % str(fitsio.read_header(outpsf)['BAND']).strip()); basisfn = os.path.join(fppaths.root('FORWARD_CALIB_DIR'), basisrel)
@@ -164,4 +165,4 @@ if __name__ == '__main__':
                          dict(name='PEDESTAL', value=float(p_[-1]), comment='[nanomaggy/pixel] fitted with the coefficients'), dict(name='FSCALE', value=float(kscale)), dict(name='MAPPA', value=float(mappa), comment='[deg] position angle at the boresight of the pole of date'),
                          dict(name='ORIGIN', value='legacypipe.forward.fp_wingmaps')])
         Fo[0].write_key('WINGPCA', True, 'light beyond the core = sum_k c_k (core * U_k), HDU WINGPCA; WING, WINGQ not used')
-    os.rename(outpsf + '.tmp', outpsf); print('wrote %s (%.0f s)' % (outpsf, time.time() - t0), flush=True)
+    provenance.stamp(outpsf + '.tmp', final=outpsf); os.rename(outpsf + '.tmp', outpsf); print('wrote %s (%.0f s)' % (outpsf, time.time() - t0), flush=True)

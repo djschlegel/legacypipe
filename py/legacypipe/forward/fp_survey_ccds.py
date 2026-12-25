@@ -74,9 +74,9 @@ UNITS = dict(exptime='s', mjd_obs='d', fwhm='pixel', width='pixel', height='pixe
 
 def main():
     import fitsio
-    from legacypipe.forward import fppaths
+    from legacypipe.forward import fppaths, provenance
     ap = argparse.ArgumentParser(); ap.add_argument('camera'); ap.add_argument('run'); ap.add_argument('out'); ap.add_argument('--need', default='imcal,psf,astrom'); ap.add_argument('--expnum', default=''); ap.add_argument('--nproc', type=int, default=8)
-    a = ap.parse_args(); rundir = os.path.join(os.environ['FORWARD_CALIB_DIR'], a.camera, a.run); need = [k for k in a.need.split(',') if k]
+    a = ap.parse_args(); provenance.begin(a); rundir = os.path.join(os.environ['FORWARD_CALIB_DIR'], a.camera, a.run); need = [k for k in a.need.split(',') if k]
     global RUNDIR; RUNDIR = rundir
     if not 'imcal' in need: need = ['imcal'] + need
     ex = exposures(rundir, need)
@@ -99,7 +99,7 @@ def main():
     hdr = [dict(name='CAMERA', value=a.camera), dict(name='FPRUN', value=a.run, comment='calibration run under $FORWARD_CALIB_DIR/<camera>'),
            dict(name='NEED', value=','.join(need), comment='products every exposure listed has'), dict(name='NEXP', value=len(ex)),
            dict(name='ZPDEF', value='22.5 - 2.5 log10(nanomaggy per image unit)'), dict(name='MJDSYS', value='UTC', comment='time system of mjd_obs')]
-    fitsio.write(tmp, arr, names=cols, units=[UNITS.get(c, '') for c in cols], header=hdr, extname='CCDS', clobber=True)
+    fitsio.write(tmp, arr, names=cols, units=[UNITS.get(c, '') for c in cols], header=hdr, extname='CCDS', clobber=True); provenance.stamp(tmp, final=a.out)
     if a.out.endswith('.gz'):
         with open(tmp, 'rb') as f, gzip.open(a.out, 'wb', compresslevel=4) as g: shutil.copyfileobj(f, g)
         os.remove(tmp)

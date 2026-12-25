@@ -5,8 +5,8 @@ usage: python -m legacypipe.forward.make_starlib_lsst OUTDIR PASSBANDS.ecsv TEMP
 import numpy as np, fitsio, sys
 from speclite import filters
 from astropy.table import Table
-from legacypipe.forward import fpio
-K = 12
+from legacypipe.forward import fpio, provenance
+provenance.begin(); K = 12
 TF = sys.argv[3]
 fl = fitsio.read(TF, ext='FLUX'); tw = fitsio.read(TF, ext='WAVE').astype(float); meta = fitsio.read(TF, ext='METADATA')
 sel = (meta['LOGG'] >= 4.0) & (meta['TEFF'] > 3000) & (meta['TEFF'] < 12000); fl = fl[sel]
@@ -31,4 +31,5 @@ for band in 'ugrizy':
     with fitsio.FITS(fn, 'rw') as Fh:
         Fh['TEMPLATES'].write_key('BAND', band, comment='LSSTCam band of WEIGHT and LAMBDA'); Fh['TEMPLATES'].write_key('INSTRUME', 'LSSTCam', comment='camera of the passband')
         Fh['TEMPLATES'].write_key('PASSBAND', sys.argv[2][-60:], comment='passband table')
+    provenance.stamp(fn)
     print(band, len(gr), 'bins %.0f-%.0f nm, mean wavelength of the reference star %.1f nm' % (edges[0], edges[-1], (W * L).sum(axis=1)[np.argmin(np.hypot(gr - 0.79, rz - 0.37))]))

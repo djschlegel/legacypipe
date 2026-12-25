@@ -11,9 +11,10 @@ MAPBIN: bins of MAP in pixels (default 64); a fit with finer bins (fp_distort --
 import sys, os, numpy as np
 from astropy.io import fits
 from legacypipe.forward.fp_distort import check_converged
+from legacypipe.forward import provenance
 
 def main():
-    fn, out = sys.argv[1], sys.argv[2]; F = fits.open(fn); h = F[0].header; assert h.get('FORM') == 'joint', 'not a joint fit'; check_converged(h, fn); T = F['POLY'].data; tm = list(zip(F['TERMS'].data['PU'], F['TERMS'].data['PV']))
+    provenance.begin(); fn, out = sys.argv[1], sys.argv[2]; F = fits.open(fn); h = F[0].header; assert h.get('FORM') == 'joint', 'not a joint fit'; check_converged(h, fn); T = F['POLY'].data; tm = list(zip(F['TERMS'].data['PU'], F['TERMS'].data['PV']))
     assert h['DEGREE'] == 2, 'the final file holds a quadratic per CCD'; nc = len(T); XC, XS, YC, YS = h['XC'], h['XS'], h['YC'], h['YS']; k = lambda i, j: tm.index((i, j)); PX, PY = T['COEFX'], T['COEFY']; AX, AY = T['QAFFX'], T['QAFFY']; od = [k(0, 0), k(1, 0), k(0, 1), k(2, 0), k(1, 1), k(0, 2)]
     CD = np.zeros((nc, 2, 2)); CRP = np.zeros((nc, 2))
     for c in range(nc):
@@ -28,7 +29,7 @@ def main():
         MAP = np.where(RN[:, None] >= 20, MAP, 0.).astype('f4'); RN = RN.astype(F['RESN'].data.dtype)
     ho = fits.Header()
     for kk in ('CAMERA', 'BAND', 'FORM', 'XC', 'XS', 'YC', 'YS', 'SCALE', 'STRETCH1', 'STRETCH2', 'STRETCH3', 'KDCR', 'KTAN3', 'KLAT1', 'KLAT3', 'COLREF', 'LAMBDA', 'PRESSURE', 'TEMPER', 'NWEATHER', 'NEXP', 'GAIADR', 'NSTAR', 'GMAX', 'EXPDEG', 'RFIELD',
-               'RMSX', 'RMSY', 'ORIGINX', 'ORIGINY', 'ORIGCCD', 'ORIGPX', 'ORIGPY', 'PTSOURCE', 'RSCALE', 'RCENX', 'RCENY', 'EDGEBIN'):
+               'RMSX', 'RMSY', 'ORIGINX', 'ORIGINY', 'ORIGCCD', 'ORIGPX', 'ORIGPY', 'PTSOURCE', 'RSCALE', 'RCENX', 'RCENY', 'EDGEBIN', 'NPASS', 'CONVERGD', 'CONVLEFT'):
         if kk in h: ho[kk] = (h[kk], h.comments[kk])
     ho['FDEGREE'] = (h['FPDEG'], 'degree of the function G'); ho['BINNING'] = (h['BINNING'] * k_, '[pixel] bins of MAP'); ho['PIXZERO'] = (0, 'pixel coordinates count from 0 (tractor convention)'); ho['SOURCE'] = os.path.basename(fn)
     for s_ in __doc__.split('\n')[1:9]: ho['COMMENT'] = s_[:72]
@@ -43,7 +44,7 @@ def main():
     hd[6].header['BUNIT'] = 'mas'; hd[6].header['COMMENT'] = '(CCD, axis, ybin, xbin): mean star residual, added last; zero where MAPN < 20'
     for nm in ('INTERVALS', 'CCDINTERVAL', 'NIGHTS', 'CCDNIGHT', 'COLOR', 'MASKED'):
         if nm in F: hd.append(F[nm].copy())
-    fits.HDUList(hd).writeto(out, overwrite=True); os.chmod(out, 0o640)
+    fits.HDUList(hd).writeto(out, overwrite=True); provenance.stamp(out); os.chmod(out, 0o640)
     # check: the reader on the bin centers against the fit
     from legacypipe.forward.fp_static import StaticModel
     S = StaticModel(out); c = int(np.flatnonzero(T['USED'])[len(np.flatnonzero(T['USED'])) // 3]); x, y = np.meshgrid(np.arange(8, 2040, 97.), np.arange(8, 4090, 131.)); x, y = x.ravel(), y.ravel(); u = (x - XC) / XS; v = (y - YC) / YS

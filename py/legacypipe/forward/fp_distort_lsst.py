@@ -42,6 +42,7 @@ def one(row):
         return dict(error='%s: %s' % (row[0], repr(ex)[:150]))
 
 if __name__ == '__main__':
+    from legacypipe.forward import provenance; provenance.begin()
     from astropy.table import Table
     from legacypipe.forward import bad_images
     S = Table.read(sys.argv[1]); n_ = len(S); S = S[[not bad_images.why('lsst', int(v)) for v in S['visit']]]; print('%d of %d visits left out: bad raw exposure or bad DP2 image' % (n_ - len(S), n_), flush=True); src, root, nproc = sys.argv[2], sys.argv[3], int(sys.argv[4])
@@ -60,7 +61,7 @@ if __name__ == '__main__':
                        skyRotation=[float(info[r['visit']]['skyRotation']) for r in Rb], target=[str(info[r['visit']]['target']) for r in Rb], nstar=ns))
         E['mjd'].unit = 'd'; E['exptime'].unit = 's'; E['skyRotation'].unit = 'deg'; E.meta['comments'] = ['visits of the LSSTCam star lists (fp_distort_lsst.py); mjd: TAI at mid-exposure; e.npy indexes the rows']
         E.write(d + '/exposures.ecsv', format='ascii.ecsv', overwrite=True)
-        json.dump(dict(camera='lsstcam', band=b, ccdnames=CCDS, nx=4096, ny=4004, xc=2036., xs=2048., yc=2000., ys=2002., lam=LAM[b], pressure=PRES, temperature=TEMP, site=SITE, expkey='visit',
+        json.dump(dict(provenance=provenance.meta(), camera='lsstcam', band=b, ccdnames=CCDS, nx=4096, ny=4004, xc=2036., xs=2048., yc=2000., ys=2002., lam=LAM[b], pressure=PRES, temperature=TEMP, site=SITE, expkey='visit',
                        gaia=gaia_release(), source='dp2.Source centroids (S/N > 40) matched to Gaia %s at epoch' % gaia_release()), open(d + '/meta.json', 'w'), indent=1)
         print('%s: %d visits, %d stars (median %d per visit)' % (b, len(Rb), sum(ns), np.median(ns)), flush=True)
     print('EXTRACTDONE')
