@@ -27,7 +27,7 @@ for band in 'ugrizy':
         W[:, k] = ph[:, m].sum(axis=1); L[:, k] = (ph[:, m] * lam[m]).sum(axis=1) / np.maximum(W[:, k], 1e-30)
     W /= W.sum(axis=1, keepdims=True)
     fn = sys.argv[1] + '/starlib-lsst-%s.fits' % band
-    fpio.write_starlib(fn, meta['TEFF'][sel], meta['LOGG'][sel], gr, rz, gz, bprp_ab, W, L, edges, band, TF)
+    fpio.write_starlib(fn, meta['TEFF'][sel], meta['LOGG'][sel], gr, rz, gz, bprp_ab, W, L, edges, band, TF, meta['TEMPLATEID'][sel], meta['FEH'][sel])
     with fitsio.FITS(fn, 'rw') as Fh:
         Fh['TEMPLATES'].write_key('BAND', band, comment='LSSTCam band of WEIGHT and LAMBDA'); Fh['TEMPLATES'].write_key('INSTRUME', 'LSSTCam', comment='camera of the passband')
         Fh['TEMPLATES'].write_key('PASSBAND', sys.argv[2][-60:], comment='passband table')

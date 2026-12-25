@@ -204,15 +204,8 @@ class Calib(object):
     # ------------------------------------------------------------------ SED
     def sed(self, gr=np.nan, rz=np.nan, gz=np.nan, bprp=np.nan):
         """(weights, wavelengths [nm]) of the 12 bins: mean of the 5 library templates nearest in the colors given."""
-        near = lambda arr, v: np.argsort(np.abs(arr - v))[:5]
-        if np.isfinite(gr) and np.isfinite(rz): idx = self.kd.query([gr, rz], k=5)[1]
-        elif np.isfinite(gr): idx = near(self.lib['gr'], gr)
-        elif np.isfinite(rz): idx = near(self.lib['rz'], rz)
-        elif np.isfinite(gz): idx = near(self.lib['gz'], gz)
-        elif np.isfinite(bprp): idx = near(self.lib['bprp'], bprp)
-        else: idx = self.kd.query(list(self.refcol), k=5)[1]
-        W = self.lib['W'][idx]; Lm = self.lib['L'][idx]
-        return W.mean(axis=0), (W * Lm).sum(axis=0) / np.maximum(W.sum(axis=0), 1e-30)
+        from legacypipe.forward.sed import nearest_templates, template_sed
+        return template_sed(self.lib, nearest_templates(self.lib, self.kd, self.refcol, gr, rz, gz, bprp))
 
     def sed_xp(self, sed, xp):
         """The SED (weights, wavelengths) blended with a Gaia BP/RP spectrum xp = (flux, error), see gaia_xpsed.py."""

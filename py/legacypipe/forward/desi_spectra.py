@@ -7,11 +7,15 @@ each survey (main, sv1, sv2, sv3, special, cmx), program (dark, bright, backup, 
 Nothing is copied: the positions of the pixels that touch the area are read, then the rows of the matched targets.
 
 A target counts if it is an object (not sky), its fiber had no fault (COADD_FIBERSTATUS = 0) and it lies within `radius` of a source; targets with a Gaia
-proper motion are moved to `epoch` first.  Of several spectra of one source in one group (group(): main survey or not; dark, bright or backup program) the one
-with the largest S/N is taken; the groups differ in their real errors, and sed.source_sed takes the best spectrum in each filter.  The three arms are averaged in samples of
+proper motion are moved to `epoch` first.  Each target goes to the nearest source only.  Of several spectra of one source in one group (group(): main survey or not; dark, bright or backup program) the one
+with the largest S/N is taken; the groups differ in their real errors, and sed.choose() keeps the best one.  The three arms are averaged in samples of
 1 nm from 360 to 982 nm (where two arms overlap, weighted by their inverse variances); a sample needs half of its pixels good.
 The flux is f_lambda [1e-17 erg/s/cm2/A] of the light in the fiber (1.5 arcsec diameter), as observed (not corrected for Galactic dust): for a galaxy with a color
 gradient the SED is that of its center.
+
+For the catalog a spectrum carries ref, the release (DESI-DR1; RELEASES gives it for the name of the reduction), ident, the DESI name of the target
+(DESI J033.1234+04.5678: its RA and Dec cut to four decimals; about 1% of the names are not unique), targetid, and program, <survey>-<program>.  TARGETID,
+survey and program find the spectrum again.
 
   T = DesiSpectra(ra, dec)      match to positions [deg]
   T.sed(i)                      list of SpectrumSED of position i, by S/N; empty if there is none"""
@@ -20,6 +24,15 @@ import numpy as np
 from legacypipe.forward.sed import SpectrumSED
 SURVEYS = ('main', 'sv3', 'sv1', 'sv2', 'special', 'cmx'); PROGRAMS = ('dark', 'bright', 'backup', 'other'); NSIDE = 64
 WAVE0, DWAVE, NWAVE = 360.5, 1., 622
+
+RELEASES = dict(fuji='EDR', iron='DR1', loa='DR2')
+def release(d):
+    """DESI-DR1 for .../redux/iron; DESI-<name of the reduction> if it is not in RELEASES"""
+    n = os.path.basename(os.path.realpath(d) if os.path.islink(d) else d); return 'DESI-' + RELEASES.get(n, n)
+
+def desi_name(ra, dec):
+    """The DESINAME of a target, as desiutil.names.radec_to_desiname makes it (which the container does not have)"""
+    r, d = int(np.trunc(1e4 * ra)), int(np.trunc(1e4 * abs(dec))); return 'DESI J%03d.%04d%s%02d.%04d' % (r // 10000, r % 10000, '-' if np.trunc(1e4 * dec) < 0 else '+', d // 10000, d % 10000)
 
 def group(survey, program):
     """Group of spectra of like quality: main or sv (all other surveys, with longer exposures) / dark (with 'other'), bright, backup"""
@@ -102,6 +115,7 @@ class DesiSpectra(object):
             L.sort(); f, e = read_spectra(fn, [x[0] for x in L]); tid = [int(A['T']['TARGETID'][x[2]]) for x in L]; cl, z, zw = read_classes(fn.replace('/coadd-', '/redrock-'), tid)
             for q, (row, i, j) in enumerate(L):
                 self.seds.setdefault(i, []).append(SpectrumSED(('desi', tid[q], A['survey'], A['program']), 'desi', cl[q] if zw[q] == 0 else 'GALAXY', WAVE0, DWAVE, f[q], e[q],
-                                           dict(targetid=tid[q], survey=A['survey'], program=A['program'], spectype=cl[q], z=float(z[q]), zwarn=int(zw[q]), snr=float(A['snr'][j]), fiberfrac=fiber_fraction(A['T'][j])), group(A['survey'], A['program'])))
+                                           dict(targetid=tid[q], survey=A['survey'], program=A['program'], spectype=cl[q], z=float(z[q]), zwarn=int(zw[q]), snr=float(A['snr'][j]), fiberfrac=fiber_fraction(A['T'][j])), group(A['survey'], A['program']),
+                                           ref=release(self.dir), ident=desi_name(float(A['T']['TARGET_RA'][j]), float(A['T']['TARGET_DEC'][j])), targetid=tid[q], program='%s-%s' % (A['survey'], A['program'])))
         for v in self.seds.values(): v.sort(key=lambda s: -s.info['snr'])
     def sed(self, i): return self.seds.get(int(i), [])

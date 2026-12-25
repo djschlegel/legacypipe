@@ -1098,7 +1098,7 @@ def stage_srcs(pixscale=None, targetwcs=None,
     # Input colors for chromatic astrometric corrections (no-op unless
     # $LEGACYPIPE_ASTROM_COLOR_CAT is set)
     from legacypipe.astrom_colors import attach_astrom_colors
-    attach_astrom_colors(survey, targetwcs, cat, T)
+    attach_astrom_colors(survey, targetwcs, cat, T, bands=bands)
 
     tnow = Time()
     debug('Peaks:', tnow-tlast)
@@ -4170,7 +4170,7 @@ def stage_writecat(
 
     T = prepare_fits_catalog(cat, invvars, T, bands, force_keep=T.force_keep_source)
     from legacypipe.astrom_colors import catalog_color_columns
-    catalog_color_columns(cat, T)
+    catalog_color_columns(cat, T, bands=bands)
     # Override type for DUP objects
     T.type[T.dup] = 'DUP'
 

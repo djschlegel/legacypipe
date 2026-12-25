@@ -35,10 +35,12 @@ def write_table(fn, ext, cols, units, desc, header=None, comments=(), clobber=Fa
         _comments(h, comments)
 
 # ---------------------------------------------------------------- stellar library
-def write_starlib(fn, teff, logg, gr, rz, gz, bprp_ab, W, L, edges, band, source):
-    cols = dict(TEFF=teff, LOGG=logg, GR=gr, RZ=rz, GZ=gz, BPRP_AB=bprp_ab, WEIGHT=W, LAMBDA=L)
-    units = dict(TEFF='K', LOGG='dex(cm s-2)', GR='mag', RZ='mag', GZ='mag', BPRP_AB='mag', WEIGHT='', LAMBDA='nm')
-    desc = dict(TEFF='effective temperature of the template',
+def write_starlib(fn, teff, logg, gr, rz, gz, bprp_ab, W, L, edges, band, source, template_id, feh):
+    cols = dict(TEFF=teff, LOGG=logg, GR=gr, RZ=rz, GZ=gz, BPRP_AB=bprp_ab, WEIGHT=W, LAMBDA=L, TEMPLATEID=np.asarray(template_id, np.int32), FEH=np.asarray(feh, np.float32))
+    units = dict(TEMPLATEID='', FEH='dex', TEFF='K', LOGG='dex(cm s-2)', GR='mag', RZ='mag', GZ='mag', BPRP_AB='mag', WEIGHT='', LAMBDA='nm')
+    desc = dict(TEMPLATEID='TEMPLATEID in HDU METADATA of the file SOURCE',
+                FEH='metallicity [Fe/H] of the template',
+                TEFF='effective temperature of the template',
                 LOGG='surface gravity of the template',
                 GR='synthetic DECam g-r (AB)', RZ='synthetic DECam r-z (AB)', GZ='synthetic DECam g-z (AB)',
                 BPRP_AB='synthetic Gaia BP-RP on the AB system (observed Vega BP-RP = this + 0.357)',

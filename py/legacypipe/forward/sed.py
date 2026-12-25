@@ -1,13 +1,19 @@
 """Spectral energy distributions (SEDs) of sources, for everything that depends on wavelength: the PSF of a source and its shift by refraction and lateral color.
 
-An SED is an input, never fitted.  Every source starts with the SED that the star library gives for its colors (fprender.Calib.sed); any number of
-measured spectra can be attached to it (SourceColor.add_sed), each an object with
+An SED is an input, never fitted.  Every source starts with the SED that the star library gives for its colors: the mean of the NNEAR templates nearest in
+them (nearest_templates; without colors those of the reference color REFCOL).  Measured spectra can be attached to it (SourceColor.add_sed), each an object with
 
     key                  hashable and unique: PSF images are cached by it
     bins(cal, base)      -> ((W, L), w)      the SED in the 12 wavelength bins of the filter of the fprender.Calib `cal`: W, detected photons per bin (sum as
                          in base), L, their mean wavelength [nm]; base: the same from the colors; w: 0 (not usable here: base returned) to 1 (spectrum alone)
 
-source_sed() takes the attached spectrum with the largest w, filter by filter.  Two kinds exist:
+    ref, ident           what the catalog says about it: release of the spectra (DESI-DR1, GAIA-DR4) and the name of the source there
+
+A source keeps at most one spectrum of each kind, and each filter uses one of them.  choose() keeps of several of one kind the spectrum with the smallest
+expected error of the refraction centroid, squared and summed over the filters of the run; that error squared is SIG0^2 (1 - w) in a filter, so it is the
+one with the largest sum of SIG0^2 w (SIG0: below).  In each filter the spectrum with the largest w is then used: for a star with both, that is mostly DESI in g,
+r, i, z and Gaia in u and y, which DESI does not cover.  This is done once, when the spectra are attached (astrom_colors.attach_astrom_colors), and written to the
+catalog (sed_* columns, see there).  Two kinds of spectra exist:
 
   GaiaXpSED     Gaia BP/RP spectrum, with its own calibration files (gaia_xpsed.py)
   SpectrumSED   any flux-calibrated spectrum: wavelengths, f_lambda in any unit, errors.  desi_spectra.py makes them from DESI spectra.
@@ -35,12 +41,31 @@ import os
 import numpy as np
 
 MAXFILL = 0.6
+NNEAR = 5
+REFCOL = (0.79, 0.37)          # g-r, r-z of the reference star (REFGR, REFRZ of the PSF files)
+# values of the catalog column sed_ref besides the releases of spectra
+REF_TEMPLATE, REF_REFCOLOR = 'TEMPLATE', 'REFCOLOR'
 MAS = np.degrees(1.) * 3.6e6
 def n_air(l):
     s = 1e3 / np.asarray(l, float); return (8342.13 + 2406030. / (130. - s * s) + 15997. / (38.9 - s * s)) * 1e-8
 
+def nearest_templates(lib, kd, refcol, gr=np.nan, rz=np.nan, gz=np.nan, bprp=np.nan):
+    """Rows of the star library for a source with these colors (NaN: unknown), nearest first: NNEAR templates nearest in (g-r, r-z), or in the first
+    known of g-r, r-z, g-z, Gaia BP-RP, or in the reference color."""
+    near = lambda arr, v: np.argsort(np.abs(arr - v))[:NNEAR]
+    if np.isfinite(gr) and np.isfinite(rz): return kd.query([gr, rz], k=NNEAR)[1]
+    if np.isfinite(gr): return near(lib['gr'], gr)
+    if np.isfinite(rz): return near(lib['rz'], rz)
+    if np.isfinite(gz): return near(lib['gz'], gz)
+    if np.isfinite(bprp): return near(lib['bprp'], bprp)
+    return kd.query(list(refcol), k=NNEAR)[1]
+
+def template_sed(lib, idx):
+    """(W, L): mean of the library templates idx"""
+    W = lib['W'][idx]; Lm = lib['L'][idx]; return W.mean(axis=0), (W * Lm).sum(axis=0) / np.maximum(W.sum(axis=0), 1e-30)
+
 class SED(object):
-    key = None
+    key = None; ref = ''; ident = ''; targetid = 0; program = ''
     def bins(self, cal, base):
         return base, 0.
     def __repr__(self):
@@ -49,8 +74,8 @@ class SED(object):
 class GaiaXpSED(SED):
     """Gaia BP/RP spectrum: flux, error [W m-2 nm-1] on the wavelengths of the xpsed files."""
     kind = 'gaia'
-    def __init__(self, source_id, flux, err):
-        self.key = ('gaia', int(source_id)); self.flux, self.err = flux, err
+    def __init__(self, source_id, flux, err, release='DR4'):
+        self.key = ('gaia', int(source_id)); self.flux, self.err = flux, err; self.ref = 'GAIA-' + release; self.ident = str(int(source_id))
     def bins(self, cal, base):
         return (base, 0.) if cal.xpbins is None else cal.xpbins.blend(base, self.flux, self.err)
 
@@ -58,8 +83,9 @@ class SpectrumSED(SED):
     """A flux-calibrated spectrum on a uniform wavelength grid.
     key: hashable, unique; kind: name of the source of the spectra; cls: STAR, GALAXY or QSO (sets SIG0); wave0, dwave [nm]: center of the first sample
     and step (vacuum); flux: f_lambda, any unit; err: 1 sigma, not finite or <= 0 where there is no data; info: dict of anything worth keeping; group: spectra of like
-    quality (row of SPECERR)."""
-    def __init__(self, key, kind, cls, wave0, dwave, flux, err, info=None, group=''):
+    quality (row of SPECERR); ref, ident, targetid, program: for the catalog."""
+    def __init__(self, key, kind, cls, wave0, dwave, flux, err, info=None, group='', ref='', ident='', targetid=0, program=''):
+        self.ref, self.ident, self.targetid, self.program = ref, ident, int(targetid), program
         self.key, self.kind, self.cls, self.wave0, self.dwave = key, kind, cls, float(wave0), float(dwave); self.info = info or {}; self.group = group
         err = np.asarray(err, np.float32); flux = np.asarray(flux, np.float32); bad = ~(np.isfinite(err) & np.isfinite(flux) & (err > 0))
         self.flux = np.where(bad, 0., flux).astype(np.float32); self.err = np.where(bad, 0., err).astype(np.float32); self._bins = {}
@@ -124,6 +150,51 @@ def spec_bins(starlib_fn):
     if starlib_fn not in _files:
         fn = bins_file(starlib_fn); _files[starlib_fn] = None if fn is None else SpecBins(fn)
     return _files[starlib_fn]
+
+class Library(object):
+    """The star library of one filter of a camera and the files next to it, without the calibration of an exposure: what choose() needs"""
+    refcol = REFCOL
+    def __init__(self, camera, band):
+        import fitsio
+        from legacypipe.forward import fppaths, fprender
+        fn = library_file(camera, band); self.camera, self.band = camera, band; self._libkey = (fn, fprender.BPRP_ZP); self.lib, self.kd, self.xpbins = fprender.star_library(*self._libkey)
+        F = fitsio.FITS(fn)['TEMPLATES']; self.template_id = F.read_column('TEMPLATEID') if 'TEMPLATEID' in F.get_colnames() else np.full(len(self.lib['gr']), -1)
+    def nearest(self, inputs): return nearest_templates(self.lib, self.kd, self.refcol, *inputs)
+    def sed(self, *inputs): return template_sed(self.lib, self.nearest(inputs))
+
+def library_file(camera, band):
+    from legacypipe.forward import fppaths
+    lsst = camera in ('lsst', 'lsstcam'); return fppaths.static('lsst' if lsst else camera, 'starlib', 'starlib-%s%s.fits' % ('lsst-' if lsst else '', band))
+
+def libraries(bands):
+    """[Library] of the filters `bands` for the cameras of $LEGACYPIPE_FORWARD_RUN; empty without our calibrations"""
+    out = []
+    for r in os.environ.get('LEGACYPIPE_FORWARD_RUN', '').split(','):
+        cam = r.partition('=')[0].strip()
+        out += [Library(cam, b) for b in bands if cam and os.path.exists(library_file(cam, b))]
+    return out
+
+def choose(color, inputs, libs):
+    """Keeps, of the spectra attached to `color` (astrom_corr.SourceColor), one of each kind (largest sum of SIG0^2 w over `libs`), and only if it is the one used in
+    some filter.  Notes on `color`: weights {band: w}, refs {band: ref of the spectrum used there} and template (TEMPLATEID of the library template
+    nearest in the colors).  inputs: (g-r, r-z, g-z, BP-RP)"""
+    color.weights, color.refs = {}, {}; color.template = int(libs[0].template_id[libs[0].nearest(inputs)[0]])
+    if not len(color.seds): return
+    base = [l.sed(*inputs) for l in libs]; cls = ([s.cls for s in color.seds if hasattr(s, 'cls')] + ['STAR'])[0]; sb = [spec_bins(l._libkey[0]) for l in libs]
+    g = np.array([np.nan if b is None else b.err.get(cls, b.err.get('GALAXY', np.nan)) ** 2 for b in sb]); g = np.ones(len(libs)) if not np.isfinite(g).any() else np.where(np.isfinite(g), g, np.nanmedian(g))
+    best = {}
+    for s in color.seds:
+        w = np.array([s.bins(l, b)[1] for l, b in zip(libs, base)]); m = float(np.sum(g * w))
+        if m > 0. and m > best.get(s.kind, (0.,))[0]: best[s.kind] = (m, s, w)
+    used = []
+    for k, l in enumerate(libs):
+        v = [(b[2][k], b[1]) for b in best.values()]
+        if not len(v): break
+        w, s = max(v, key=lambda x: x[0])
+        if w > 0.:
+            if w > color.weights.get(l.band, 0.): color.weights[l.band], color.refs[l.band] = float(w), s.ref
+            if s not in used: used.append(s)
+    color.seds = tuple(used); color._key = None
 
 def source_sed(cal, base, seds=()):
     """(W, L) of a source in the filter of `cal`: base, or the attached spectrum with the largest weight blended into it"""

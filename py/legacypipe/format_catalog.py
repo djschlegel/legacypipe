@@ -144,7 +144,8 @@ def format_catalog(T, bands, allbands, release,
             'ref_cat', 'ref_id']
     if 'astrom_col_src' in T.get_columns():
         cols.extend(['astrom_col_gr', 'astrom_col_rz', 'astrom_col_src'])
-        cols.extend([c for c in ['astrom_col_xp', 'astrom_col_desi'] if c in T.get_columns()])
+        cols.extend([c for c in ['sed_ref', 'sed_id', 'sed_targetid', 'sed_program', 'sed_template'] +
+                     ['sed_%s_%s' % (k, clean_column_name(b)) for k in ('ref', 'weight') for b in allbands] if c in T.get_columns()])
     if motions:
         cols.extend(['pmra', 'pmdec', 'parallax',
             'pmra_ivar', 'pmdec_ivar', 'parallax_ivar', 'ref_epoch',])

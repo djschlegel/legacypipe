@@ -27,5 +27,5 @@ for band in 'grz':
         W[:, k] = ph[:, m].sum(axis=1); L[:, k] = (ph[:, m] * lam[m]).sum(axis=1) / np.maximum(W[:, k], 1e-30)
     W /= W.sum(axis=1, keepdims=True)
     from legacypipe.forward import fpio
-    fpio.write_starlib(sys.argv[1] + '/starlib-%s.fits' % band, meta['TEFF'][sel], meta['LOGG'][sel], gr, rz, gz, bprp_ab, W, L, edges, band, TF); provenance.stamp(sys.argv[1] + '/starlib-%s.fits' % band)
+    fpio.write_starlib(sys.argv[1] + '/starlib-%s.fits' % band, meta['TEFF'][sel], meta['LOGG'][sel], gr, rz, gz, bprp_ab, W, L, edges, band, TF, meta['TEMPLATEID'][sel], meta['FEH'][sel]); provenance.stamp(sys.argv[1] + '/starlib-%s.fits' % band)
     print(band, len(gr))

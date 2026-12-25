@@ -12,6 +12,7 @@ def get_units_for_columns(cols, bands=None, extras=None):
     unitmap = dict(
         ra=deg, dec=deg, ra_ivar=degiv, dec_ivar=degiv,
         ebv='mag',
+        astrom_col_gr='mag', astrom_col_rz='mag',
         shape_r=arcsec,
         shape_r_ivar=arcseciv,
         nearest_neighbor=arcsec)

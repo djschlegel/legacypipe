@@ -77,11 +77,11 @@ class XpTable(object):
         try: from astrometry.util.util import radecdegtohealpix, healpix_xy_to_nested; pix = lambda r, d: healpix_xy_to_nested(radecdegtohealpix(r, d, 32), 32)
         except ImportError: import healpy; pix = lambda r, d: int(healpy.ang2pix(32, r, d, nest=True, lonlat=True))
         q = np.unique(np.round(np.c_[np.asarray(ra, float) % 360., np.asarray(dec, float)], 1), axis=0) if len(ra) > 5000 else np.c_[np.asarray(ra, float) % 360., np.asarray(dec, float)]
-        P = sorted(set(pix(float(r), float(np.clip(d, -90., 90.))) for r, d in q)); self.ix = {}; self.F = []; self.E = []; self.missing = []; n = 0; self.pixels = P
+        P = sorted(set(pix(float(r), float(np.clip(d, -90., 90.))) for r, d in q)); self.ix = {}; self.F = []; self.E = []; self.missing = []; n = 0; self.pixels = P; self.release = ''
         for p in P:
             fn = os.path.join(xpsed_dir(), 'xpsed-%05d.fits' % p)
             if not os.path.exists(fn): self.missing.append(p); continue
-            d = fitsio.read(fn, ext='SPECTRA'); d = d[d['HAS_BP'] & d['HAS_RP']]; self.F.append(d['FLUX']); self.E.append(d['FLUX_ERROR'])
+            d, h = fitsio.read(fn, ext='SPECTRA', header=True); self.release = str(h.get('GAIADR', '')).strip() or self.release; d = d[d['HAS_BP'] & d['HAS_RP']]; self.F.append(d['FLUX']); self.E.append(d['FLUX_ERROR'])
             for i, s in enumerate(d['SOURCE_ID']): self.ix[int(s)] = n + i
             n += len(d)
         self.F = np.concatenate(self.F) if n else np.zeros((0, 1)); self.E = np.concatenate(self.E) if n else np.zeros((0, 1)); self.n = n

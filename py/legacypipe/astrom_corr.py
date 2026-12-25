@@ -177,8 +177,10 @@ class SourceColor(object):
     predict what depends on its SED (chromatic centroid shift, PSF); it is an
     input, never fitted.  *origin* records where it came from
     (legacypipe.astrom_colors.ORIGIN_*).  Measured spectra are attached with
-    add_sed(): objects of legacypipe.forward.sed; which one is used is decided
-    there, filter by filter.
+    add_sed(): objects of legacypipe.forward.sed; sed.choose() keeps those
+    that are used and sets, by band, *refs* (which one) and *weights* (its
+    weight), and *template* (the TEMPLATEID of the library template nearest in
+    the colors).
     '''
     def __init__(self, fluxes, origin=0, bprp=None):
         self.fluxes = dict((k, float(v)) for k, v in fluxes.items())
@@ -186,6 +188,9 @@ class SourceColor(object):
         # Gaia BP-RP, used where there are no two bands
         self.bprp = bprp
         self.seds = ()
+        self.weights = {}
+        self.refs = {}
+        self.template = -1
 
     def add_sed(self, sed):
         '''Attach a measured spectrum (legacypipe.forward.sed.SED).'''
