@@ -30,7 +30,7 @@ program run, <run>/provenance/.  meta() gives the same contents for an ECSV or J
 """
 import os, sys, time, datetime, fcntl, hashlib, json, subprocess, tempfile
 
-ROOTS = ('FORWARD_CALIB_DIR', 'FORWARD_DATA_DIR', 'FORWARD_CP_DIR', 'FORWARD_REFCAT_DIR', 'FORWARD_GAIA_DIR', 'FORWARD_WORK_DIR',
+ROOTS = ('FORWARD_CALIB_DIR', 'FORWARD_DATA_DIR', 'FORWARD_CP_DIR', 'FORWARD_REFCAT_DIR', 'FORWARD_GAIA_DIR', 'FORWARD_DESI_DIR', 'FORWARD_WORK_DIR',
          'FORWARD_ARCHIVE_DIR', 'LEGACY_SURVEY_DIR')
 ENV_PREFIXES = ('FORWARD_', 'GAIA_CAT', 'LEGACYPIPE_', 'LEGACY_SURVEY', 'SHIFTER_IMAGE')
 ENV_NAMES = ('PYTHONPATH', 'OMP_NUM_THREADS', 'LARGEGALAXIES_CAT', 'TYCHO2_KD_DIR', 'SKY_TEMPLATE_DIR', 'PS1CAT_DIR')
@@ -123,6 +123,7 @@ def role(path):
             if k == 'FORWARD_CALIB_DIR': return ('static' if 'static' in q[:2] else q[2] if len(q) > 3 else 'table'), k, r
             if k == 'FORWARD_GAIA_DIR': return ('gaia_xp' if 'Xp' in r or 'index' in q[:2] else 'gaia'), k, r
             if k == 'FORWARD_REFCAT_DIR': return 'refcat', k, r
+            if k == 'FORWARD_DESI_DIR': return 'desi', k, r
             if k == 'FORWARD_DATA_DIR':                       # 'data': a table of one night or exposure
                 return ('gaia_xp' if q[0] == 'gaia' else 'image' if r.endswith(('.zip', '.fz')) else 'data' if any(len(x) == 8 and x.isdigit() for x in q) else 'table'), k, r
             if k == 'LEGACY_SURVEY_DIR' and q[0] != 'images': return ('table' if 'survey-' in q[-1] else q[1] if q[0] == 'calib' and len(q) > 2 else 'survey'), k, r
@@ -162,7 +163,7 @@ def inputs():
     out = []
     for r, root, rel, s, t, p, n in sorted(rows, key=lambda x: (x[0], x[2])):
         m = ''
-        if p and r != 'image' and root not in ('FORWARD_CP_DIR', 'FORWARD_REFCAT_DIR', 'FORWARD_GAIA_DIR', 'LEGACY_SURVEY_DIR'):
+        if p and r != 'image' and root not in ('FORWARD_CP_DIR', 'FORWARD_REFCAT_DIR', 'FORWARD_GAIA_DIR', 'FORWARD_DESI_DIR', 'LEGACY_SURVEY_DIR'):
             try:
                 st = os.stat(p)
                 if (st.st_size, st.st_mtime_ns) == (s, t): m = _md5(p, s, t)          # else replaced since it was read: no md5

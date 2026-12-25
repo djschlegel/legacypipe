@@ -563,6 +563,17 @@ def get_dependency_versions(unwise_dir, unwise_tr_dir, unwise_modelsky_dir, gale
         else:
             depvers.append((dep, value))
 
+    # focal-plane calibrations (legacypipe.forward), the spectra used as SEDs, and the commit of the tractor in use
+    if os.environ.get('LEGACYPIPE_FORWARD_RUN'):
+        for dep in ['LEGACYPIPE_FORWARD_RUN', 'FORWARD_CALIB_DIR', 'FORWARD_DESI_DIR']:
+            value = os.environ.get(dep, '')
+            if value and not (dep == 'FORWARD_DESI_DIR' and os.environ.get('LEGACYPIPE_FORWARD_NO_DESI', '0') == '1'):
+                depvers.append((dep, value))
+        from legacypipe.forward.provenance import tractor_version
+        tv = tractor_version()
+        if tv is not None:
+            depvers.append(('tractor_commit', tv[1]))
+
     if galex_dir is not None:
         depvers.append(('galex', galex_dir))
 

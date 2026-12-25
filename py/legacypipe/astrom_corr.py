@@ -174,17 +174,30 @@ COLOR_MODEL_ENV = 'LEGACYPIPE_ASTROM_COLOR_MODEL'
 class SourceColor(object):
     '''
     Broad-band photometry of a source (nanomaggies, by band), used only to
-    predict its chromatic centroid shift; it is an input, never fitted.
-    *origin* records where it came from (legacypipe.astrom_colors.ORIGIN_*).
-    (To be generalized to an SED.)
+    predict what depends on its SED (chromatic centroid shift, PSF); it is an
+    input, never fitted.  *origin* records where it came from
+    (legacypipe.astrom_colors.ORIGIN_*).  Measured spectra are attached with
+    add_sed(): objects of legacypipe.forward.sed; which one is used is decided
+    there, filter by filter.
     '''
     def __init__(self, fluxes, origin=0, bprp=None):
         self.fluxes = dict((k, float(v)) for k, v in fluxes.items())
         self.origin = int(origin)
-        # Gaia BP-RP, used where there are no two bands; Gaia BP/RP spectrum (flux, error) and its source_id
+        # Gaia BP-RP, used where there are no two bands
         self.bprp = bprp
-        self.xp = None
-        self.xpid = None
+        self.seds = ()
+
+    def add_sed(self, sed):
+        '''Attach a measured spectrum (legacypipe.forward.sed.SED).'''
+        self.seds = tuple(self.seds) + (sed,)
+        self._key = None
+
+    def get_sed(self, kind):
+        '''The attached spectrum of this kind ('gaia', 'desi', ...), or None.'''
+        for s in self.seds:
+            if s.kind == kind:
+                return s
+        return None
 
     def color(self, b1, b2):
         f1 = self.fluxes.get(b1, 0.)

@@ -29,8 +29,8 @@ A CCD whose exposure has both files gets
 
   - its PSF from the PSF file (FpPixelizedPsf, a pixelized PSF evaluated at
     any CCD position), or with $LEGACYPIPE_FORWARD_COLOR_PSF set the PSF of
-    the color of each point source (tractor PointSource._getPsf hook
-    getPsfForSource; in the blob fits through fp_optimizer), and
+    the SED of each source (hook getPsfForSource in tractor's PointSource and
+    ProfileGalaxy; in the blob fits through fp_optimizer), and
   - a correction to its WCS (FpAstromCorr: static astrometric map, smooth
     correction of the exposure, and the centroid shift of a source of known
     color through LegacySurveyWcs.positionToPixel).
@@ -94,8 +94,8 @@ def _find_in_runs(kind, expnum):
         if g:
             return d, g[0]
     return None, None
-# Use the PSF of each source's own color for point sources (else the PSF of
-# the reference color for every source).  Needs the tractor hook.
+# Use the PSF of each source's own SED (else the PSF of the reference color
+# for every source): see source_color().  Needs the tractor hooks.
 COLOR_PSF_ENV = 'LEGACYPIPE_FORWARD_COLOR_PSF'
 # Brighter-fatter term for point sources (stopgap; see above), with the fixed
 # amplitudes of the PSF file; on unless $LEGACYPIPE_FORWARD_BF is 0, off, no or
@@ -120,6 +120,19 @@ def halo_taper(half, pixscale):
     return _tapers[key]
 
 _calibs = {}
+
+def source_color(src):
+    '''The color of the PSF of a source: what its position carries, or None for the PSF of the reference color.  $LEGACYPIPE_FORWARD_COLOR_PSF:
+    1 all sources, stars only point sources (as before 2026-12-25), not set none.'''
+    v = os.environ.get(COLOR_PSF_ENV, '').strip().lower()
+    if v in ('', '0', 'off', 'no', 'false'):
+        return None
+    if v == 'stars':
+        from tractor import PointSource
+        if not isinstance(src, PointSource):
+            return None
+    pos = src.getPosition() if hasattr(src, 'getPosition') else None
+    return getattr(pos, 'color', None)
 
 def bf_enabled():
     return os.environ.get(BF_ENV, '').strip().lower() not in ('0', 'off', 'no', 'false')
@@ -238,22 +251,23 @@ def sed_inputs(color):
     return (nan, nan, nan, v if np.isfinite(v) else nan)
 
 def color_key(color):
-    '''Hashable key of a source color, for caches; a source with its own Gaia BP/RP spectrum has its own key.'''
+    '''Hashable key of a source color, for caches; a source with a measured spectrum has its own key.'''
     d = getattr(color, '__dict__', None)
     if d is None:
         return _color_key(color)
-    # kept with the color; the spectrum and BP-RP are attached after it is made
+    # kept with the color; spectra and BP-RP are attached after it is made
     k = d.get('_key')
-    if k is None or k[0] is not d.get('xpid') or k[1] is not d.get('bprp'):
-        k = color._key = (d.get('xpid'), d.get('bprp'), _color_key(color))
+    if k is None or k[0] is not d.get('seds') or k[1] is not d.get('bprp'):
+        k = color._key = (d.get('seds'), d.get('bprp'), _color_key(color))
     return k[2]
 
 def _color_key(color):
-    return tuple(None if not np.isfinite(v) else round(v, 3) for v in sed_inputs(color)) + (getattr(color, 'xpid', None),)
+    return tuple(None if not np.isfinite(v) else round(v, 3) for v in sed_inputs(color)) + tuple(s.key for s in getattr(color, 'seds', ()))
 
 def source_sed(cal, color):
-    '''The SED of a source for fprender: library templates nearest in its colors, blended with its Gaia BP/RP spectrum if it has one.'''
-    return cal.sed_xp(cal.sed(*sed_inputs(color)), getattr(color, 'xp', None))
+    '''The SED of a source for fprender: library templates nearest in its colors, and its measured spectrum if it has one (sed.py).'''
+    from legacypipe.forward.sed import source_sed as best_sed
+    return best_sed(cal, cal.sed(*sed_inputs(color)), getattr(color, 'seds', ()))
 
 # ---------------------------------------------------------------------------
 # Astrometry
@@ -546,10 +560,8 @@ class _FpPsfMixin(object):
         return bf_applies(self.psfex, self.psfex.bases().max(), counts)
 
     def getPsfForSource(self, src):
-        '''The same PSF model for the color the source's position carries (tractor PointSource hook).'''
-        if not os.environ.get(COLOR_PSF_ENV):
-            return self
-        color = getattr(src.getPosition(), 'color', None)
+        '''The same PSF model for the SED the source's position carries (hook of tractor's point sources and galaxies).'''
+        color = source_color(src)
         if color is None:
             return self
         m = self.psfex.for_color(color)
@@ -563,7 +575,8 @@ class FpConstantPsf(PixelizedPSF):
     '''
     The PSF at one CCD position, as a pixelized image (reference color).
     getPsfForSource(src) returns the same for the color the source's
-    position carries (tractor PointSource hook); images are cached by color.
+    position carries (hook of tractor's point sources and galaxies); images
+    are cached by color.
     '''
     normalize = False
     def __init__(self, img, model=None, x=0., y=0., **kwargs):
@@ -580,9 +593,9 @@ class FpConstantPsf(PixelizedPSF):
     def copy(self):
         return self.__class__(self.img.copy(), model=self.model, x=self.x, y=self.y)
     def getPsfForSource(self, src):
-        if self.model is None or not os.environ.get(COLOR_PSF_ENV):
+        if self.model is None:
             return self
-        color = getattr(src.getPosition(), 'color', None)
+        color = source_color(src)
         if color is None:
             return self
         k = color_key(color)

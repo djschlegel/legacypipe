@@ -144,6 +144,7 @@ def format_catalog(T, bands, allbands, release,
             'ref_cat', 'ref_id']
     if 'astrom_col_src' in T.get_columns():
         cols.extend(['astrom_col_gr', 'astrom_col_rz', 'astrom_col_src'])
+        cols.extend([c for c in ['astrom_col_xp', 'astrom_col_desi'] if c in T.get_columns()])
     if motions:
         cols.extend(['pmra', 'pmdec', 'parallax',
             'pmra_ivar', 'pmdec_ivar', 'parallax_ivar', 'ref_epoch',])

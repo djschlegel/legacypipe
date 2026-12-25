@@ -12,6 +12,7 @@ The top-level directories come only from environment variables; the layout below
   FORWARD_GAIA_DIR     the directory of one Gaia release; everything Gaia is read below it and from nowhere else:
                        healpix/healpix-<NNNNN>.fits   the catalog by HEALPix pixel (nside 32, nested): the form legacypipe reads
                        parquet/Spectroscopy/XpContinuousMeanSpectrum/, index/   the BP/RP spectra and the index of their files (gaia_xp.py)
+  FORWARD_DESI_DIR     one DESI spectroscopic reduction (.../spectro/redux/<name>, with healpix/ below it): spectra as SEDs of sources (desi_spectra.py)
 optional
   FORWARD_GAIA_VER         number of the Gaia release in FORWARD_GAIA_DIR (default 4)
   FORWARD_DATA_WRITE_DIR   FORWARD_DATA_DIR through a mount that allows writing (ingest of new images); default FORWARD_DATA_DIR
