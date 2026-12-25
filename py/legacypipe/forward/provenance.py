@@ -203,6 +203,10 @@ def summary():
     v, c, f, d = code_version(); T = tractor_version(); out = [('legacypipe version', v), ('legacypipe commit', c)]
     if f: out += [('legacypipe changed files', f), ('legacypipe md5 of git diff', d)]
     if T: out += [('tractor version', T[0]), ('tractor commit', T[1])]
+    m = getattr(sys.modules.get('__main__'), '__file__', None)
+    if m and os.path.exists(m) and not os.path.abspath(m).startswith(os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep):
+        fd = os.open(m, os.O_RDONLY); b = os.read(fd, 1 << 24); os.close(fd)        # a script that is not part of legacypipe has no git version
+        out += [('script', os.path.abspath(m)), ('script md5', hashlib.md5(b).hexdigest())]
     out += [('program', program()), ('command', ' '.join(sys.argv)), ('written', _utc(datetime.datetime.now().timestamp()) + ' UTC'), ('user', os.environ.get('USER', '')),
             ('computer', os.environ.get('NERSC_HOST') or os.uname().nodename), ('batch job', os.environ.get('SLURM_JOB_ID', '')),
             ('container', os.environ.get('SHIFTER_IMAGEREQUEST', '')), ('python', sys.version.split()[0])]
