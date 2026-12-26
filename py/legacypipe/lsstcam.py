@@ -179,9 +179,9 @@ class LsstCamImage(LegacySurveyImage):
                 from scipy.ndimage import binary_dilation
                 m = binary_dilation(m, iterations=SATUR_GROW)
             new_dq |= (DQ_BITS[names.get(name, 'badpix')] * m).astype(np.int16)
-        # streaks of stray light, for the visits that have a mask file
-        from legacypipe.forward import stray_light
-        m = stray_light.pixel_mask(self.expnum, self.ccdname, self.height, self.width, slc=slc)
+        # our own bit masks (streaks of stray light, ...)
+        from legacypipe.forward import pixel_masks
+        m = pixel_masks.zero_weight(self.expnum, self.ccdname, slc=slc)
         if m is not None:
             new_dq |= (DQ_BITS['badpix'] * m).astype(np.int16)
         return new_dq

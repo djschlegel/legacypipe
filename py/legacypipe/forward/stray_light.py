@@ -9,12 +9,8 @@ It is divided by a reference map of the band (median of many visits: flat field,
 mean along 24 cells (10 arcmin) at 45 angles, in units of its scatter over the field.  A streak is a long, thin group of cells whose lines agree in direction.
 Reference and noise maps: $FORWARD_CALIB_DIR/lsstcam/static/stray_light/sky-<band>.fits (made by --reference).
 
-Mask files: $FORWARD_DATA_DIR/lsstcam/dp2/stray_light/<night>/stray-<visit>.fits, one for each visit with a streak.
-  table CCDS: ccdname, mask (32 x 32, 1 = not to be used); mask[j, i] covers the pixels y from j H / 32 to (j + 1) H / 32, x from i W / 32 to (i + 1) W / 32 of the
-  CCD image (H rows, W columns).  Only CCDs with masked cells are listed.
-  image FOCALPLANE: the same cells for the whole focal plane, for looking at (1 = masked, 0 = not, -1 = no CCD).
-The brick reader (legacypipe/lsstcam.py) gives these pixels zero weight.  The PSF fitter uses them: a gradient this faint does not matter for its stars.
-FORWARD_STRAY_MASK=0 in the environment: no mask is used.
+The pixels of a streak get the bit STRAY_LIGHT in the bit mask of the exposure (pixel_masks.py; the mask has the resolution of the cells above); the brick reader
+gives them zero weight.  The PSF fitter uses them: a gradient this faint does not matter for its stars.
 
 usage: python -m legacypipe.forward.stray_light VISIT [VISIT ...] [--write [--accept]] [--nproc 8]     look for streaks; --write makes the mask files, --accept also
                                                                                              for lines along the CCD rows or columns
@@ -33,29 +29,6 @@ STARS = dict(Sirius=(101.287, -16.716, -1.46), Canopus=(95.988, -52.696, -.74), 
     gammaVel=(122.383, -47.337, 1.8), Wezen=(107.098, -26.393, 1.83), KausAustralis=(276.043, -34.385, 1.85), Sargas=(264.330, -42.998, 1.87), Avior=(125.628, -59.510, 1.86), Alhena=(99.428, 16.399, 1.93), Peacock=(306.412, -56.735, 1.94), Atria=(252.166, -69.028, 1.92),
     deltaVel=(131.176, -54.709, 1.96), Mirzam=(95.675, -17.956, 1.98), Alphard=(141.897, -8.659, 1.98), Hamal=(31.793, 23.462, 2.0), Diphda=(10.897, -17.987, 2.04), Nunki=(283.816, -26.297, 2.05))
 PLANETS = ('moon', 'venus', 'jupiter', 'mars', 'saturn', 'mercury')
-
-# ---------------------------------------------------------------- mask files (read by the brick reader)
-_C = {}
-def directory(write=False): return os.path.join(fppaths.data_dir(write=write), 'lsstcam', 'dp2', 'stray_light')
-def mask_file(visit, write=False): return '%s/%d/stray-%d.fits' % (directory(write), int(visit) // 100000, int(visit))
-def cells(visit):
-    """{CCD name: 32 x 32 bool} of the visit; {} without a mask file"""
-    visit = int(visit)
-    if os.environ.get('FORWARD_STRAY_MASK', '1') == '0': return {}
-    if visit not in _C:
-        fn = mask_file(visit); d = {}
-        if os.path.exists(fn):
-            from astropy.io import fits
-            with fits.open(fn) as F: d = {str(n).strip(): np.array(m, bool) for n, m in zip(F['CCDS'].data['ccdname'], F['CCDS'].data['mask'])}
-        _C[visit] = d
-    return _C[visit]
-def pixel_mask(visit, ccdname, height, width, slc=None):
-    """Masked pixels of a CCD image (bool, or of its part slc = (rows, columns)); None if there are none"""
-    m = cells(visit).get(str(ccdname).strip())
-    if m is None or not m.any(): return None
-    iy, ix = np.arange(height) * NC // height, np.arange(width) * NC // width
-    if slc is not None: iy, ix = iy[slc[0]], ix[slc[1]]
-    return m[np.ix_(iy, ix)]
 
 # ---------------------------------------------------------------- sky map of a visit
 class _Part(io.RawIOBase):
@@ -186,18 +159,15 @@ def verdict(R):
     if F: return 'line', 'line (satellite?): signal %.0f at %.1f %.1f deg' % (F[0]['signal'], F[0]['x'], F[0]['y'])
     return ('possible', 'source %s deg: streaks possible, no line found' % s) if s else ('-', '')
 def write_mask(visit, band, m, src, how, overwrite=False):
-    """The mask file of a visit from a focal-plane mask m; returns (file, masked share of the CCD area)"""
-    from astropy.io import fits; import datetime
-    fn = mask_file(visit, True)
-    if os.path.exists(fn) and not overwrite: return fn, None
-    n = []; a = []; P = np.full((SIZE, SIZE), -1, np.int16)
-    for c in NAMES:
-        y, x = _corner(c); q = m[y:y + NC, x:x + NC]; P[y:y + NC, x:x + NC] = q
-        if q.any(): n.append(c); a.append(q.astype(np.uint8))
-    h = fits.Header(); h['VISIT'] = (int(visit), 'LSSTCam visit'); h['BAND'] = band; h['SOURCE'] = (src[:60], 'bright sources, distance [deg]'); h['HOW'] = (how[:60], 'how the mask was made'); h['MASKFRAC'] = (round(float((P == 1).sum() / (189. * NC * NC)), 4), 'masked share of the CCD area'); h['NCELL'] = (NC, 'cells per CCD and side')
-    h['CREATED'] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'); h['COMMENT'] = 'Streaks of stray light (arXiv 2606.31939).  Table CCDS: mask[j,i] = 1: pixels y from j H/32'; h['COMMENT'] = 'to (j+1) H/32, x from i W/32 to (i+1) W/32 of the CCD image (H rows, W columns) are not to be used.'
-    T = fits.BinTableHDU.from_columns([fits.Column('ccdname', '7A', array=np.array(n)), fits.Column('mask', '%dB' % (NC * NC), dim='(%d,%d)' % (NC, NC), array=np.array(a, np.uint8).reshape(len(n), NC, NC))], name='CCDS')
-    fppaths.makedirs(os.path.dirname(fn)); fits.HDUList([fits.PrimaryHDU(header=h), T, fits.CompImageHDU(P, name='FOCALPLANE')]).writeto(fn + '.part', overwrite=True, checksum=True); os.chmod(fn + '.part', 0o640); os.replace(fn + '.part', fn); _C.pop(int(visit), None); return fn, h['MASKFRAC']
+    """Set the bit STRAY_LIGHT of an exposure from a focal-plane mask m; returns (file or None if it had one, masked share of the CCD area)"""
+    from legacypipe.forward import pixel_masks, rubin_svi
+    z = fppaths.rubin_visit_zip(visit); C = {}
+    with open(z, 'rb') as f:
+        for _, n, off, size in fppaths.rubin_members(z):
+            if n not in NUM: continue
+            y, x = _corner(n); q = m[y:y + NC, x:x + NC]
+            if q.any(): h = rubin_svi.read_meta(f, off)[1]; H, W = int(h.get('ZNAXIS2', h['NAXIS2'])), int(h.get('ZNAXIS1', h['NAXIS1'])); C[n] = q[np.ix_(np.arange(H) * NC // H, np.arange(W) * NC // W)]
+    return pixel_masks.update(visit, band, 'STRAY_LIGHT', C, '%s; %s' % (src, how), overwrite), float(m.sum() / (189. * NC * NC))
 def make_reference(npz):
     """Reference and noise maps from the sky maps of many visits (npz: visit, band, image, bg)"""
     from astropy.io import fits; from scipy.ndimage import gaussian_filter; from multiprocessing import get_context
@@ -217,6 +187,7 @@ def main():
     if a.reference: return make_reference(a.reference)
     for v in a.visits:
         R = look(v, a.nproc); w, t = verdict(R); print('%d %s %s' % (v, R['band'], t or 'nothing found'), end='')
-        if (w == 'streak' or (w == 'look' and a.accept)) and a.write: fn, f = write_mask(v, R['band'], build_mask(R['T'], R['A'], R['lines']) & R['ok'], ', '.join('%s %.1f' % (o[0], o[1]) for o in R['sources'][:3]), 'automatic', a.overwrite); print(' -> %s%s' % (fn, '' if f is None else ', %.1f%% of the area' % (100 * f)), end='')
+        if (w == 'streak' or (w == 'look' and a.accept)) and a.write:
+            fn, f = write_mask(v, R['band'], build_mask(R['T'], R['A'], R['lines']) & R['ok'], ', '.join('%s %.1f' % (o[0], o[1]) for o in R['sources'][:3]), 'automatic', a.overwrite); print(' -> %s' % ('%s, %.1f%% of the area' % (fn, 100 * f) if fn else 'has a mask already'), end='')
         print(flush=True)
 if __name__ == '__main__': main()

@@ -17,9 +17,9 @@ What it looks for                                                               
              of the DP2 image
   shape      stars of one detector 1.25 times larger or smaller than the smooth     raw manifest of the night, bad_ccds (it is
              trend over the field, or ellipticity 0.15 from it                      in the raw image)
-  stray      streaks of stray light (stray_light.py): lines in the sky map of a      mask file dp2/stray_light/<night>/ (these
-             visit with a planet or a star brighter than V = 2.05 at 19 to 27 deg     pixels get zero weight in bricks); the visit
-             from the field center; without such a source: probably a satellite      stays in use
+  stray      streaks of stray light (stray_light.py): lines in the sky map of a      bit STRAY_LIGHT in lsstcam/mask/<night>/
+             visit with a planet or a star brighter than V = 2.05 at 19 to 27 deg     (these pixels get zero weight in bricks);
+             from the field center; without such a source: probably a satellite      the visit stays in use
   numbers    clouds (extinction from the zero points), seeing, lopsidedness, largest
              distortion of a detector against the static model (turbulence),        dp2/visit_quality.ecsv, one line per visit; no judgment
              number of detectors
@@ -143,7 +143,7 @@ def detectors(visit, nproc=16, clouds=0.):
 COLS = [('visit', 'int64', None, 'LSSTCam visit'), ('band', 'string', None, 'filter'), ('nccd', 'int64', None, 'detectors in the visit'), ('fwhm', 'float64', 'arcsec', 'FWHM of the stars, median of the field'), ('clouds', 'float64', 'mag', 'extinction against a clear night, from the Rubin zero points'),
         ('lopsided', 'float64', '%', 'largest first harmonic of the light around bright stars in rings between 3 and 8 arcsec radius, over the mean light of the ring; above 20: telescope motion'), ('direction', 'float64', 'deg', 'direction of the excess light, from x_t towards the zenith'),
         ('distortion', 'float64', 'mas', 'largest distance of the stars of a detector from the static model and a polynomial of degree 4 of the visit: turbulence; above 150 the astrometric solution of the visit needs a look'),
-        ('stray', 'string', None, 'stray light: streak, with a mask file in dp2/stray_light; look = perhaps one, along the CCDs, no mask; line = a line without a bright source at 19 to 27 deg, probably a satellite; possible = such a source, no line found; - = nothing; ? = not looked for'),
+        ('stray', 'string', None, 'stray light: streak, with the bit STRAY_LIGHT in lsstcam/mask/<night>/mask-<visit>.fits; look = perhaps one, along the CCDs, no mask; line = a line without a bright source at 19 to 27 deg, probably a satellite; possible = such a source, no line found; - = nothing; ? = not looked for'),
         ('bad_ccds', 'string', None, 'detectors that failed a test (background, flat, flux, WCS, shape), separated by commas; - if none')]
 def write_quality(rows, root):
     from astropy.table import Table
@@ -176,7 +176,7 @@ def main():
         if rawbad: say += ' -> raw manifest: ' + bad_images.mark_raw(v, '; '.join('%s: %s' % x for x in sorted(rawbad.items())), bad=False, ccds=sorted(rawbad))
         try:
             X = stray_light.look(v, a.nproc); q['stray'], t = stray_light.verdict(X); say += '  STRAY LIGHT: ' * bool(t) + t
-            if q['stray'] == 'streak': say += ' (no mask file written)' if a.dry_run or a.no_mark else ' -> %s' % stray_light.write_mask(v, X['band'], stray_light.build_mask(X['T'], X['A'], X['lines']) & X['ok'], ', '.join('%s %.1f' % (o[0], o[1]) for o in X['sources'][:3]), 'automatic (visit_check)')[0]
+            if q['stray'] == 'streak': say += ' (no mask written)' if a.dry_run or a.no_mark else ' -> %s' % (stray_light.write_mask(v, X['band'], stray_light.build_mask(X['T'], X['A'], X['lines']) & X['ok'], ', '.join('%s %.1f' % (o[0], o[1]) for o in X['sources'][:3]), 'automatic (visit_check)')[0] or 'has a mask already')
         except Exception as ex: q['stray'] = '?'; say += '  STRAY LIGHT NOT TESTED: ' + repr(ex)[:200]
         if not np.isfinite(q['lopsided']): say += '  motion not measured'
         print('%d %s %d CCDs FWHM %.2f clouds %.2f mag lopsided %.0f%%%s' % (v, q['band'], q['nccd'], q['fwhm'], q['clouds'], q['lopsided'], say), flush=True)
