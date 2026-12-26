@@ -17,6 +17,9 @@ What it looks for                                                               
              of the DP2 image
   shape      stars of one detector 1.25 times larger or smaller than the smooth     raw manifest of the night, bad_ccds (it is
              trend over the field, or ellipticity 0.15 from it                      in the raw image)
+  stray      streaks of stray light (stray_light.py): lines in the sky map of a      mask file dp2/stray_light/<night>/ (these
+             visit with a planet or a star brighter than V = 2.05 at 19 to 27 deg     pixels get zero weight in bricks); the visit
+             from the field center; without such a source: probably a satellite      stays in use
   numbers    clouds (extinction from the zero points), seeing, lopsidedness, largest
              distortion of a detector against the static model (turbulence),        dp2/visit_quality.ecsv, one line per visit; no judgment
              number of detectors
@@ -27,7 +30,7 @@ usage: python -m legacypipe.forward.visit_check VISIT [VISIT ...] | --list FILE 
   --no-mark: write the table of numbers, but mark nothing
   --dry-run: print only"""
 import os, sys, glob, argparse, tempfile, shutil, numpy as np
-from legacypipe.forward import fppaths, bad_images
+from legacypipe.forward import fppaths, bad_images, stray_light
 MOTION_BAD, NOISE_BAD = 20., 1.6
 FLAT_BAD, FLUX_BAD, SIG_BAD, WCS_BAD, SIZE_BAD, ELL_BAD, NMIN = dict(u=20.), dict(u=.2), 6., 200., 1.25, .15, 8          # limits of the tests per detector: variance ratio (other bands 3), mag (other bands 0.05), sigma, mas, size ratio, ellipticity, stars.
 #          Largest values in 239 good visits (2026-12-24): variance ratio 2.1 (u, where the read noise counts: 10, next to a bright star), 0.02 mag in clear visits, 126 mas (short, turbulent), 1.15, 0.12
@@ -140,12 +143,13 @@ def detectors(visit, nproc=16, clouds=0.):
 COLS = [('visit', 'int64', None, 'LSSTCam visit'), ('band', 'string', None, 'filter'), ('nccd', 'int64', None, 'detectors in the visit'), ('fwhm', 'float64', 'arcsec', 'FWHM of the stars, median of the field'), ('clouds', 'float64', 'mag', 'extinction against a clear night, from the Rubin zero points'),
         ('lopsided', 'float64', '%', 'largest first harmonic of the light around bright stars in rings between 3 and 8 arcsec radius, over the mean light of the ring; above 20: telescope motion'), ('direction', 'float64', 'deg', 'direction of the excess light, from x_t towards the zenith'),
         ('distortion', 'float64', 'mas', 'largest distance of the stars of a detector from the static model and a polynomial of degree 4 of the visit: turbulence; above 150 the astrometric solution of the visit needs a look'),
+        ('stray', 'string', None, 'stray light: streak, with a mask file in dp2/stray_light; look = perhaps one, along the CCDs, no mask; line = a line without a bright source at 19 to 27 deg, probably a satellite; possible = such a source, no line found; - = nothing; ? = not looked for'),
         ('bad_ccds', 'string', None, 'detectors that failed a test (background, flat, flux, WCS, shape), separated by commas; - if none')]
 def write_quality(rows, root):
     from astropy.table import Table
     fn = '%s/lsstcam/dp2/visit_quality.ecsv' % root; old = {}
-    if os.path.exists(fn): T = Table.read(fn, format='ascii.ecsv'); old = {int(r['visit']): [r[c[0]] if c[0] in T.colnames else np.nan for c in COLS] for r in T}
-    old.update({q['visit']: [q['visit'], q['band'], q['nccd'], round(q['fwhm'], 2), round(q['clouds'], 2), round(q['lopsided'], 1), round(q['direction'], 0), round(q['distortion'], 0), ','.join(sorted(set(q['bad']) | set(q['failed']))) or '-'] for q in rows})
+    if os.path.exists(fn): T = Table.read(fn, format='ascii.ecsv'); old = {int(r['visit']): [r[c[0]] if c[0] in T.colnames else (np.nan if c[1] != 'string' else '?') for c in COLS] for r in T}
+    old.update({q['visit']: [q['visit'], q['band'], q['nccd'], round(q['fwhm'], 2), round(q['clouds'], 2), round(q['lopsided'], 1), round(q['direction'], 0), round(q['distortion'], 0), q.get('stray', '?'), ','.join(sorted(set(q['bad']) | set(q['failed']))) or '-'] for q in rows})
     T = Table(rows=[old[v] for v in sorted(old)], names=[c[0] for c in COLS])
     for n, t, u, d in COLS: T[n].description = d; T[n].unit = u
     T.meta['comments'] = ['Measured quality of the Rubin DP2 visit images on disk (legacypipe.forward.visit_check).  Numbers only: what must not be used is in lsstcam/raw/<night>/manifest-<night>.ecsv and dp2/bad_images.ecsv.']
@@ -170,6 +174,10 @@ def main():
             if red: say += ' -> ' + bad_images.list_reduced(v, q['band'], [n], '; '.join(red))
             if raw: rawbad[n] = '; '.join(raw)
         if rawbad: say += ' -> raw manifest: ' + bad_images.mark_raw(v, '; '.join('%s: %s' % x for x in sorted(rawbad.items())), bad=False, ccds=sorted(rawbad))
+        try:
+            X = stray_light.look(v, a.nproc); q['stray'], t = stray_light.verdict(X); say += '  STRAY LIGHT: ' * bool(t) + t
+            if q['stray'] == 'streak': say += ' (no mask file written)' if a.dry_run or a.no_mark else ' -> %s' % stray_light.write_mask(v, X['band'], stray_light.build_mask(X['T'], X['A'], X['lines']) & X['ok'], ', '.join('%s %.1f' % (o[0], o[1]) for o in X['sources'][:3]), 'automatic (visit_check)')[0]
+        except Exception as ex: q['stray'] = '?'; say += '  STRAY LIGHT NOT TESTED: ' + repr(ex)[:200]
         if not np.isfinite(q['lopsided']): say += '  motion not measured'
         print('%d %s %d CCDs FWHM %.2f clouds %.2f mag lopsided %.0f%%%s' % (v, q['band'], q['nccd'], q['fwhm'], q['clouds'], q['lopsided'], say), flush=True)
     if not a.dry_run: write_quality(R, root)

@@ -20,6 +20,8 @@ Modules (run the scripts as  python -m legacypipe.forward.<name>):
   image calibration    fp_imcal_lsst, fp_imcal_decam (imcal files), rubin_wcsmap (Rubin's full WCS as a map; for
                        checks only since 2026-12-22, no fit reads it),
                        dp2_visit_apcorr (Rubin catalog apertures for the flux convention)
+  data quality         visit_check (tests of LSSTCam visits when they are downloaded), bad_images (lists of what is not used),
+                       stray_light (streaks of stray light in LSSTCam visits: search and mask files)
   static inputs        make_starlib, make_starlib_lsst (star SED libraries), bf_combine (brighter-fatter amplitudes),
                        ccd_static (per-CCD broadening), optics_table and decam_optics (lateral color)
   bookkeeping          fp_index (index of a run), fp_promote (copy an exposure's files between runs)
