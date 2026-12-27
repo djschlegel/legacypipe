@@ -50,12 +50,12 @@ def lsf(x, fwhm, beta, w2=0.):
     return np.exp(lgamma(beta - .5) - lgamma(beta - 1.)) / np.sqrt(np.pi * a2) * (1. + x ** 2 / a2) ** (.5 - beta)
 class Outer(object):
     def __init__(self, fn):
-        F = fitsio.FITS(fn); self.fn = fn; h = F['HALO'].read_header(); self.R, self.S = [F['HALO'].read()[k].astype(float) for k in ('R', 'S')]; self.slope = float(h['SLOPE'])
+        F = fitsio.FITS(fn); self.fn = fn; h = F['HALO'].read_header(); self.R, self.S = [F['HALO'].read()[k].astype(float) for k in ('R', 'S')]; ok = np.isfinite(self.S); self.R, self.S = self.R[ok], self.S[ok]; self.slope = float(h['SLOPE'])
         hs = F['SPIKES'].read_header(); self.L = F['SPIKES'].read().astype(float); self.T, self.P = [np.array([float(t) for t in str(hs[k]).split(',')]) for k in ('TNODES', 'PNODES')]; self.ang = [float(hs['ANGLE%d' % (k + 1)]) for k in range(4)]
         self.w0, self.al, self.lslope = float(hs['W0']), float(hs['ALPHA']), float(hs['SLOPE'])
         ext = [e.get_extname() for e in F]; self.type = {str(r['CCDNAME']).strip(): str(r['TYPE']).strip() for r in F['CCDTYPE'].read()}; self.polar = {}
         for e in ext:
-            if e.startswith('POLAR_'): h_ = F[e].read_header(); self.polar[e[6:]] = (F[e].read().astype(float), np.array([float(t) for t in str(h_['RNODES']).split(',')]), np.array([float(t) for t in str(h_['PNODES']).split(',')]), float(h_['SLOPE']))
+            if e.startswith('POLAR_'): h_ = F[e].read_header(); m_ = F[e].read().astype(float); ok = np.isfinite(m_).all(1); self.polar[e[6:]] = (m_[ok], np.array([float(t) for t in str(h_['RNODES']).split(',')])[ok], np.array([float(t) for t in str(h_['PNODES']).split(',')]), float(h_['SLOPE']))
         self.conv = bool(h.get('CONV', False)); self._cv = {}
         self.kern = None             # (FWHM, BETA) of the core of the visit, measured on its stars (OUTFWHM, OUTBETA); None: that given to density()
         self.spk = (1., 0.)          # strength and slope of the spikes of the visit (SPKAMP, SPKSLOPE)
