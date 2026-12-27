@@ -48,7 +48,10 @@ def subtract_one(X):
 # images has taken the light, and the profile was measured only to 60 arcsec.
 HALO_GMAX = 18.
 HALO_NSIG = 0.02
-HALO_RMAX = 60.
+HALO_RMAX = 60.       # files with the header key RMAX (light measured in raw frames) go out to that radius instead
+
+HALO_RFULL = 60.      # [arcsec] within this radius the halo is computed in every pixel, farther out every HALO_STEP pixels
+HALO_STEP = 4
 
 def forward_halo_model(refs, tim):
     '''
@@ -59,7 +62,7 @@ def forward_halo_model(refs, tim):
     from legacypipe.survey import radec_at_mjd
     from legacypipe.forward.fpcalib import get_fp_calib, HALO_R0, HALO_R1
     cal = get_fp_calib(tim.imobj.expnum)
-    if cal is None or cal.outstat is None or cal.outstat.gaia is None:
+    if cal is None or cal.outstat is None or (cal.outstat.gaia is None and cal.outstat.gcol is None):
         warning('No halo model for', str(tim))
         return 0.
     ccd = tim.imobj.ccdname.strip()
@@ -69,9 +72,18 @@ def forward_halo_model(refs, tim):
     bprp[(np.asarray(refs.phot_bp_mean_mag) == 0) | (np.asarray(refs.phot_rp_mean_mag) == 0)] = np.nan
     flux = cal.outstat.gaia_flux(G, bprp)
     ra, dec = radec_at_mjd(refs.ra, refs.dec, refs.ref_epoch.astype(float), refs.pmra, refs.pmdec, refs.parallax, tim.time.toMjd())
+    # stars too bright for Gaia: Tycho-2, with G and BP-RP from its two colors (BT, VT)
+    if 'mag_vt' in refs.get_columns() and 'istycho' in refs.get_columns():
+        vt, bt = np.asarray(refs.mag_vt, float), np.asarray(refs.mag_bt, float)
+        K = np.flatnonzero((G == 0) & np.asarray(refs.istycho, bool) & np.isfinite(vt) & (vt > 0) & (vt < 9.))
+        if len(K):
+            c = np.where(np.isfinite(bt[K]) & (bt[K] > 0), np.clip(bt[K] - vt[K], -0.3, 2.), 0.8)
+            bprp[K] = 1.16 * c - 0.05 * c**2 - 0.01
+            flux[K] = cal.outstat.gaia_flux(vt[K] - 0.02 - 0.27 * c + 0.034 * c**2 - 0.059 * c**3, bprp[K])
+            I = np.append(I, K)
     H, W = tim.shape
     halo = np.zeros((H, W), np.float32)
-    rgrid = np.arange(HALO_R0, HALO_RMAX + 0.5, 0.5)
+    rgrid = np.arange(HALO_R0, max(HALO_RMAX, cal.outstat.rmax) + 0.5, 0.5)
     # along a spike: the slowest decline
     a = np.deg2rad(cal.outstat.ang[0])
     prof = cal.outstat.density(rgrid * np.cos(a), rgrid * np.sin(a), 0., cal.prm[0], cal.prm[1], field=(0., 0.)) * cal.pix**2
@@ -88,16 +100,37 @@ def forward_halo_model(refs, tim):
         ylo, yhi = max(0, int(yt) - pr), min(H, int(yt) + pr + 2)
         if xlo >= xhi or ylo >= yhi:
             continue
-        dx = np.arange(xlo, xhi)[np.newaxis, :] - xt
-        dy = np.arange(ylo, yhi)[:, np.newaxis] - yt
-        rr = np.hypot(dx, dy) * cal.pix
-        w = np.clip((rr - HALO_R0) / (HALO_R1 - HALO_R0), 0., 1.) * np.clip((rmax - rr) / min(10., 0.2 * rmax), 0., 1.)
-        iy, ix = np.nonzero(w > 0)
-        if len(iy) == 0:
-            continue
         nx, ny = tim.imobj.width, tim.imobj.height
-        v = cal.wings(ccd, min(max(x, 0.), nx - 1.), min(max(y, 0.), ny - 1.), dx[0, ix], dy[iy, 0])
-        halo[ylo + iy, xlo + ix] += (flux[i] * w[iy, ix] * v).astype(np.float32)
+        xc, yc = min(max(x, 0.), nx - 1.), min(max(y, 0.), ny - 1.)
+        def light(X, Y):
+            dx = np.asarray(X, float)[np.newaxis, :] - xt
+            dy = np.asarray(Y, float)[:, np.newaxis] - yt
+            rr = np.hypot(dx, dy) * cal.pix
+            w = np.clip((rr - HALO_R0) / (HALO_R1 - HALO_R0), 0., 1.) * np.clip((rmax - rr) / min(10., 0.2 * rmax), 0., 1.)
+            iy, ix = np.nonzero(w > 0)
+            v = np.zeros(w.shape, np.float32)
+            if len(iy):
+                v[iy, ix] = flux[i] * w[iy, ix] * cal.wings(ccd, xc, yc, dx[0, ix], dy[iy, 0], bprp=bprp[i])
+            return v
+        near = int(HALO_RFULL / cal.pix)
+        if pr <= 1.5 * near:
+            halo[ylo:yhi, xlo:xhi] += light(np.arange(xlo, xhi), np.arange(ylo, yhi))
+        else:
+            # far from the star every HALO_STEP pixels, interpolated; every pixel within HALO_RFULL arcsec
+            s = HALO_STEP
+            X, Y = np.arange(xlo, xhi + s, s), np.arange(ylo, yhi + s, s)
+            L = light(X, Y)
+            jx, tx = np.divmod(np.arange(xhi - xlo), s)
+            tx = (tx / s).astype(np.float32)
+            jy, ty = np.divmod(np.arange(yhi - ylo), s)
+            ty = (ty / s).astype(np.float32)
+            Lx = L[:, jx] * (1 - tx) + L[:, np.minimum(jx + 1, len(X) - 1)] * tx
+            F = Lx[jy] * (1 - ty)[:, np.newaxis] + Lx[np.minimum(jy + 1, len(Y) - 1)] * ty[:, np.newaxis]
+            x0, x1 = max(xlo, int(xt) - near), min(xhi, int(xt) + near + 1)
+            y0, y1 = max(ylo, int(yt) - near), min(yhi, int(yt) + near + 1)
+            if x0 < x1 and y0 < y1:
+                F[y0 - ylo:y1 - ylo, x0 - xlo:x1 - xlo] = light(np.arange(x0, x1), np.arange(y0, y1))
+            halo[ylo:yhi, xlo:xhi] += F
         n += 1
     info('Halos of %i Gaia stars (G < %.0f) subtracted from expnum %i %s' % (n, HALO_GMAX, tim.imobj.expnum, ccd))
     return halo

@@ -182,7 +182,9 @@ class Calib(object):
             self.pca = (c_, Ub[:len(c_)], float(uh['CDELT1']), int(round(float(uh['CRPIX1']))) - 1, self.pca[2])
         if self._outfn:
             from legacypipe.forward import fp_outer
-            self.outstat = fp_outer.Outer(_resolve(self._outfn)); self.outstat.spk = (float(h.get('SPKAMP', 1.)), float(h.get('SPKSLOPE', 0.))); self.outstat.kern = (float(h['OUTFWHM']), float(h['OUTBETA'])) if float(h.get('OUTFWHM', 0.)) > 0 else None; self.outq0 = float(h['OUTQ0']); self.outedge = float(h.get('OUTEDGE', 0.)); self.outbore = (float(h['OUTRA']), float(h['OUTDEC']))
+            self.outstat = fp_outer.Outer(psf_fn if 'HALO' in ext else _resolve(self._outfn));          # in the PSF file itself, or (files before 2026-12-27) the file it names
+            self.outstat.fn = os.path.abspath(self.outstat.fn); self.outstat.spk = (float(h.get('SPKAMP', 1.)), float(h.get('SPKSLOPE', 0.))); self.outstat.kern = (float(h['OUTFWHM']), float(h['OUTBETA'])) if float(h.get('OUTFWHM', 0.)) > 0 else None; self.outq0 = float(h['OUTQ0']); self.outedge = float(h.get('OUTEDGE', 0.)); self.outbore = (float(h['OUTRA']), float(h['OUTDEC']))
+            self.outstat.exp = fp_outer.exposure_light_of(self.outstat, psf_fn, self.band, h)
         self.static_fn = static_fn or (_local('static', files.get('static_map')) if files.get('static_map', 'none') != 'none' else None)
         self._static = {}
         # ---- star library: 12 wavelength bins, photon weights and mean wavelengths per template
@@ -275,24 +277,25 @@ class Calib(object):
         den = np.cos(db_) - Y * np.sin(db_); ra_ = rb_ + np.arctan2(X, den); dec_ = np.arctan(np.cos(ra_ - rb_) * (np.sin(db_) + Y * np.cos(db_)) / den)
         ra, dec = float(np.rad2deg(ra_)), float(np.rad2deg(dec_))
         return xi, eta, ra, dec, self.jacobian(ccd, ra, dec)
-    def outer_static(self, ccd, ra, dec, qE, qN, px, py, window=True):
+    def outer_static(self, ccd, ra, dec, qE, qN, px, py, window=True, bprp=None):
         """The fixed outer light [flux fraction per pixel] at sky offsets (qE, qN) [arcsec] and pixel offsets (px, py) from a star, coming in
         where the small-scale map goes out (window); 0 without one."""
         if self.outstat is None: return 0.
         from legacypipe.forward.fp_outer_stamps import up_pa
         from legacypipe.forward.fp_outer import field_tel
-        tt = field_tel(*gnomonic(ra, dec, *self.outbore), self.outq0); fac = self.outstat.field_factor(np.hypot(*tt), ccd)
+        tt = field_tel(*gnomonic(ra, dec, *self.outbore), self.outq0); var = self.outstat.fldr is not None or self.outstat.colr is not None
+        fac = self.outstat.factor(np.hypot(qE, qN), np.hypot(*tt), ccd, bprp) if var else self.outstat.field_factor(np.hypot(*tt), ccd)
         v = self.outstat.density(qE, qN, up_pa(ra, dec, self.outbore, self.outq0), self.prm[0], self.prm[1], px, py, ccd, tt, fac) * self.pix ** 2
         r2 = np.asarray(qE) ** 2 + np.asarray(qN) ** 2
         if self.outedge: v = v + self.outedge * (np.maximum(r2, 4.) / 16.) ** -3.5                         # edge of the core
-        if fac != 1. and window: v = v + (fac - 1.) * self.ana(r2)          # the wing of the exposure too
+        if (var or fac != 1.) and window: v = v + (fac - 1.) * self.ana(r2)          # the wing of the exposure too
         if not window: return v
         t = np.clip((np.hypot(qE, qN) - (self.rcore - self.taperw)) / self.taperw, 0., 1.); return v * 0.5 * (1. - np.cos(np.pi * t))
-    def wings(self, ccd, x, y, dx, dy, core=True):
+    def wings(self, ccd, x, y, dx, dy, core=True, bprp=None):
         """The model beyond the small-scale map [flux fraction per pixel] at pixel offsets (dx, dy) (arrays) from a star at CCD pixel (x, y):
         analytic profile plus fixed outer light, for the halo subtraction."""
         xi, eta, ra, dec, J = self.pixel_geometry(ccd, x, y); E = J[0, 0] * dx + J[0, 1] * dy; N = J[1, 0] * dx + J[1, 1] * dy
-        return self.ana(E ** 2 + N ** 2) + self.outer_static(ccd, ra, dec, E, N, dx, dy)
+        return self.ana(E ** 2 + N ** 2) + self.outer_static(ccd, ra, dec, E, N, dx, dy, bprp=bprp)
     def psf_image(self, ccd, x, y, half=31, sed=None, recenter=True):
         """Unit PSF image (2 half + 1)^2 for a star centered on the central pixel, with the PSF of CCD pixel (x, y): what a
         pixelized-PSF model of that position needs.  sed: (weights, wavelengths) from sed(); default the reference star.

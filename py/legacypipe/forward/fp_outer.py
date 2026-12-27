@@ -1,6 +1,8 @@
 """The PSF beyond its core that is fixed to the telescope and the detectors: scattered light, diffraction spikes, light spread inside the sensors.
 
-One file per filter ($FORWARD_CALIB_DIR/<camera>/static/psfouter/outer-<band>.fits), nothing in it depends on the exposure:
+One file per filter ($FORWARD_CALIB_DIR/<camera>/static/psfouter/outer-<band>.fits), nothing in it depends on the exposure.  The PSF fitter copies these HDUs into the
+PSF file of every exposure (embed), because the wing, the gray part and the cloud light fitted there are what is left over this table and are valid with it only; the
+PSF file is then complete, and the file of the filter is read by the fitter alone (class Outer reads either):
   HALO     R [arcsec], S [1/arcsec^2]: light scattered evenly around the star, on top of the wing of the atmosphere; between rows S R^2.7 is linear in
            log R; constant inside the first row, a power law (header SLOPE) beyond the last one.
            Header CONV = T: S (and POLAR) is the light as it would be without seeing; it is convolved with the core of the exposure, as measured on its stars (Moffat FWHM,
@@ -17,8 +19,20 @@ One file per filter ($FORWARD_CALIB_DIR/<camera>/static/psfouter/outer-<band>.fi
   TELPOLAR what is left, the same in every exposure: [1/arcsec^2] on R x angle from x_t towards y_t (every DTHETA deg), added; zero beyond the last row
   FIELD    RHO [deg], F (or F_<TYPE> per sensor type): the light outside the small-scale map, atmosphere wing and scattered light alike but not the spikes, is
            F(rho) times the value the other tables and the wing of the exposure give, rho the distance from the boresight; its mean over the stars is 1
+  FIELDR   image F (radius, rho, sensor type), RNODES [arcsec], RHONODES [deg], header TYPE1, TYPE2: the same as FIELD but a function of radius too (linear in
+           log R and in rho); it replaces FIELD where present
+  COLORR   image C (radius, color, sensor type), RNODES [arcsec], CNODES (Gaia BP-RP): the light outside the small-scale map is also multiplied by C; 1 at
+           BP-RP 0.8; stars without a color get 1
   CCDTYPE  sensor type of every CCD
+  GAIACOL  C (Gaia BP-RP), DM: the same quantity as the polynomial of GAIAFLUX, 2.5 log10(flux [nanomaggy]) + G, as a table from -0.3 to 3, from Gaia spectra of
+           bright stars; it replaces the polynomial where present (which stops at BP-RP 0.6, and is wrong by up to 0.7 mag for hot stars)
   GAIAFLUX C0..C3: 2.5 log10(flux [nanomaggy] within 3.5 arcsec) + G = polynomial in BP-RP (clipped to BPRPMIN, BPRPMAX)
+The table of the exposures ($FORWARD_CALIB_DIR/<camera>/halo/halo-exposures.fits, one row for every exposure) holds the two parts of the light far from the star
+that change with the weather and with the dust on the optics; added to all of the above, complete beyond 14 arcsec:
+  GRAY     strength of the gray part (light falling as r^-2.1, the same in every filter) over its mean, which HALO contains: (GRAY - 1) x GRAY40 (r / 40)^GRAYPOW
+  CLOUD    light scattered by thin cloud within 300 arcsec over the light of the star; profile (1 + (r / x0)^2)^-CLDN, x0 = CLDX0 x wavelength x CLDSIZE
+The PSF file of an exposure holds the same terms, with the constants of their shapes (header_keys: GRAYAMP, GRAY40, GRAYPOW, CLDAMP, CLDX0, CLDN, HALOR0, HALOR1); they replace the row, and the table is then not read: the PSF fit solves them together with its wing (halo_prior), so that the wing of the
+PSF and the halo are one profile from 2.5 arcsec to the last row of HALO.  WING and the covariances of the table are what that fit takes from the raw frames.  The roughness of the mirrors, the largest part of HALO, is fixed.
 All values are fractions of the light within 3.5 arcsec radius, the normalization of the PSF files.
 Frame of the telescope: y_t points to the zenith at the boresight and is carried over the field straight in the tangent plane (fp_outer_stamps.up_pa),
 x_t = E cos q - N sin q, y_t = E sin q + N cos q, q the position angle of y_t at the star.
@@ -45,15 +59,41 @@ class Outer(object):
         self.conv = bool(h.get('CONV', False)); self._cv = {}
         self.kern = None             # (FWHM, BETA) of the core of the visit, measured on its stars (OUTFWHM, OUTBETA); None: that given to density()
         self.spk = (1., 0.)          # strength and slope of the spikes of the visit (SPKAMP, SPKSLOPE)
+        self.exp = None              # what changes with the exposure: (gray, power, cloud, x0, n, RIN0, RIN1), exposure_terms()
         self.fld = None
         if 'FIELD' in ext: t_ = F['FIELD'].read(); self.fld = (t_['RHO'].astype(float), {n[2:]: t_[n].astype(float) for n in t_.dtype.names if n != 'RHO'})
+        self.fldr = self.colr = None
+        for e_, k_ in (('FIELDR', 'fldr'), ('COLORR', 'colr')):
+            if e_ in ext:
+                h_ = F[e_].read_header(); nod = lambda k: np.array([float(t) for t in str(h_[k]).split(',')])
+                setattr(self, k_, (F[e_].read().astype(float), nod('RNODES'), nod('RHONODES' if e_ == 'FIELDR' else 'CNODES'), [str(h_['TYPE1']).strip(), str(h_['TYPE2']).strip()]))
+        self.joint = bool(h.get('JOINT', False))          # made for one fit of the wing, the gray part and the cloud light per exposure (halo_prior)
+        self.rmax = float(h.get('RMAX', 60.))             # [arcsec] radius to which the light was measured
         self.tel = None
         if 'TELPOLAR' in ext: h_ = F['TELPOLAR'].read_header(); self.tel = (F['TELPOLAR'].read().astype(float), np.array([float(t) for t in str(h_['RNODES']).split(',')]), float(h_['DTHETA']))
+        t_ = F['GAIACOL'].read() if 'GAIACOL' in ext else None; self.gcol = None if t_ is None else (t_['C'].astype(float), t_['DM'].astype(float))
         g = F['GAIAFLUX'].read()[0] if 'GAIAFLUX' in ext else None; self.gaia = None if g is None else ([float(g['C%d' % k]) for k in range(4)], float(g['BPRPMIN']), float(g['BPRPMAX']))
     def field_factor(self, rho, ccd=None):
         """Strength of the light outside the core at rho [deg] from the boresight, relative to its mean over the field (HDU FIELD); 1 without the table."""
         if self.fld is None: return 1.
         x, F = self.fld; k = self.type.get(str(ccd).strip(), ''); return float(np.interp(rho, x, F[k] if k in F else np.mean([F[i] for i in F], 0)))
+    def _table(self, tab, ccd, x, r):
+        M, rn, xn, ty = tab; k = self.type.get(str(ccd).strip(), ''); m = M[ty.index(k)] if k in ty else M.mean(0); x = np.clip(x, xn[0], xn[-1])
+        return np.interp(np.log(np.clip(r, rn[0], rn[-1])), np.log(rn), np.array([np.interp(x, xn, m[:, j]) for j in range(len(rn))]))
+    def factor(self, r, rho, ccd=None, bprp=None):
+        """Strength of the light outside the core at radius r [arcsec] (array) of a star at rho [deg] from the boresight with Gaia color bprp, relative to HALO and
+        the other tables: FIELDR (else FIELD) times COLORR."""
+        f = self._table(self.fldr, ccd, rho, r) if self.fldr is not None else self.field_factor(rho, ccd)
+        return f if self.colr is None or bprp is None or not np.isfinite(bprp) else f * self._table(self.colr, ccd, bprp, r)
+    def exposure_light(self, r):
+        """[1/arcsec^2] gray part above or below its mean, and light scattered by cloud."""
+        return Outer.light_of(self.exp)(r)
+    @staticmethod
+    def light_of(exp):
+        g, p, c, x0, n, r0, r1 = exp
+        def light(r):
+            r = np.maximum(np.asarray(r, float), 1.); return np.clip((r - r0) / (r1 - r0), 0., 1.) * (g * (r / 40.) ** p + c * (1. + (r / x0) ** 2) ** -n)
+        return light
     def _inner(self, r, R0):
         return np.where(r < R0, (np.maximum(r, 1.) / R0) ** -2., 1.)
     def ratio(self, fwhm, beta, typ=None):
@@ -112,13 +152,79 @@ class Outer(object):
         if self.kern is not None: fwhm, beta = self.kern
         dE = np.asarray(dE, float); dN = np.asarray(dN, float); r = np.hypot(dE, dN); c, s = np.cos(np.deg2rad(q)), np.sin(np.deg2rad(q)); ty = self.type.get(str(ccd).strip())
         v = self.polar_conv(dx, dy, r, ty, fwhm, beta) if (ty in self.polar and dx is not None) else self.halo_conv(r, fwhm, beta); xt = dE * c - dN * s; yt = dE * s + dN * c
-        v = fac * v + self.spikes(xt, yt, fwhm, beta, field); return v if self.tel is None else v + fac * self.tel_at(xt, yt, r)
+        v = fac * v + self.spikes(xt, yt, fwhm, beta, field)
+        if self.exp is not None: v = v + self.exposure_light(r)
+        return v if self.tel is None else v + fac * self.tel_at(xt, yt, r)
     def gaia_flux(self, G, bprp):
         """Flux [nanomaggy] within 3.5 arcsec predicted from Gaia G and BP-RP (median color where BP-RP is missing)."""
+        if self.gcol is not None:
+            k = np.where(np.isfinite(bprp) & (np.asarray(bprp) != 0), bprp, .9); return 10. ** (0.4 * (np.interp(k, *self.gcol) - np.asarray(G, float)))
         c, a, b = self.gaia; k = np.clip(np.where(np.isfinite(bprp) & (np.asarray(bprp) != 0), bprp, .5 * (a + b)), a, b); return 10. ** (0.4 * (c[0] + c[1] * k + c[2] * k ** 2 + c[3] * k ** 3 - np.asarray(G, float)))
 def field_tel(xi, eta, q0):
     """(tx, ty) [deg]: tangent-plane position (xi East, eta North) in the frame of the telescope, q0 the position angle of up at the boresight."""
     c, s = np.cos(np.deg2rad(q0)), np.sin(np.deg2rad(q0)); return xi * c - eta * s, xi * s + eta * c
+_EXP = {}
+def exposure_terms(fn, expnum, band, gray=None, cloud=None, size=None):
+    """Outer.exp of an exposure from the table fn (halo-exposures.fits), or from the values given; None where the exposure is not in the table."""
+    if fn not in _EXP:
+        T, h = fitsio.read(fn, ext='EXPOSURES', header=True); _EXP[fn] = ({int(e): (float(a), float(b), float(c)) for e, a, b, c in zip(T['EXPNUM'], T['GRAY'], T['CLOUD'], T['CLDSIZE'])}, dict(h))
+    rows, h = _EXP[fn]; v = rows.get(int(expnum)) if gray is None else (gray, cloud or 0., size or 1.)
+    if v is None: return None
+    x0 = float(h['CLDX0']) * float(h['LAM_' + band.upper()]) * v[2]; n = float(h['CLDN']); area = cloud_area(x0, n)
+    return (v[0] - 1.) * float(h['GRAY40']), float(h['GRAYPOW']), v[1] / area, x0, n, float(h['RIN0']), float(h['RIN1'])
+def halo_prior(outer, expnum, band):
+    """What the raw frames and the exposures around say about the light beyond the core of an exposure, for the joint fit with the rings of its own bright stars (fp_psf6): dict with x = (wing A, light = A r^(-11/3);
+    gray part g, in units of the mean one, less 1; cloud c, light within 300 arcsec), cov (3 x 3), and per unit of g and c the light [1/arcsec^2] as functions gray(r), cloud(r); terms(g, c) gives Outer.exp.
+    None without a table (halo-exposures.fits) or for outer files that were not made for it (header key JOINT of HALO)."""
+    fn = exposure_table(outer)
+    if fn is None or not outer.joint: return None
+    T, h = fitsio.read(fn, ext='EXPOSURES', header=True); i = np.flatnonzero(T['EXPNUM'] == int(expnum))
+    if len(i) == 0 or 'COVGW' not in T.dtype.names: return None
+    t = T[i[0]]; e = [float(t[k]) for k in ('WINGERR', 'GRAYERR', 'CLOUDERR')]; cov = np.diag(np.square(e)); cov[0, 1] = cov[1, 0] = t['COVGW']; cov[0, 2] = cov[2, 0] = t['COVCW']; cov[1, 2] = cov[2, 1] = t['COVCG']
+    cov[0, 0] += (.03 * float(t['WING'])) ** 2                    # agreement of the two kinds of data over 222 visits
+    sz = float(t['CLDSIZE']); terms = lambda g, c: exposure_terms(fn, expnum, band, 1. + g, c, sz); a, b = Outer.light_of(terms(1., 0.)), Outer.light_of(terms(0., 1.))
+    return dict(x=np.array([float(t['WING']), float(t['GRAY']) - 1., float(t['CLOUD'])]), cov=cov, gray=a, cloud=b, terms=terms, size=sz, nstar=int(t['NSTAR']))
+def cloud_area(x0, n):
+    """Integral of the cloud profile (1 + (r / x0)^2)^-n within 300 arcsec [arcsec^2]."""
+    return np.pi * x0 ** 2 / (n - 1.) * (1. - (1. + (300. / x0) ** 2) ** (1. - n))
+def header_keys(prior, g, c):
+    """Keys of the PSF file that hold the part of the halo that belongs to the exposure, shape constants included (exposure_light_of reads them back)."""
+    t = prior['terms'](1., 1.); return dict(GRAYAMP=(1. + g, 'gray part of the halo / its mean, which is in OUTERF'), GRAY40=(t[0], '[1/arcsec2] mean gray part at 40 arcsec'), GRAYPOW=(t[1], 'gray part: power of the radius'),
+        CLDAMP=(c, 'light scattered by cloud within 300 arcsec'), CLDX0=(t[3], '[arcsec] cloud profile (1 + (r / CLDX0)^2)^-CLDN'), CLDN=(t[4], 'its power'), HALOR0=(t[5], '[arcsec] both terms are zero inside this radius'), HALOR1=(t[6], '[arcsec] and complete outside this one'))
+HDU_TEXT = dict(HALO='light scattered evenly around the star; the same for every exposure', SPIKES='diffraction spikes; the same for every exposure', POLAR_E2V='light spread inside e2v sensors, with HALO; replaces HALO there', POLAR_ITL='light spread inside ITL sensors, with HALO; replaces HALO there',
+    CCDTYPE='sensor type of every CCD', TELPOLAR='uneven light fixed to the telescope, added', FIELDR='factor on the light outside the core: distance from the boresight, radius', COLORR='factor on the light outside the core: Gaia BP-RP, radius', FIELD='factor on the light outside the core: distance from the boresight',
+    GAIACOL='flux from Gaia G and BP-RP', GAIAFLUX='flux from Gaia G and BP-RP, polynomial')
+def embed(psf_fn, outer, ext_prefix=''):
+    """Copy the HDUs of the outer file behind Outer object outer into the PSF file psf_fn (tables that others replace are left out).  HALO gets two columns more, for people: GRAY and CLOUD, the light of this exposure
+    to be added to S (computed from the header keys, which are what the code uses).  Does nothing if HALO is there already."""
+    with fitsio.FITS(psf_fn, 'rw') as P, fitsio.FITS(outer.fn) as F:
+        if 'HALO' in [e.get_extname() for e in P]: return
+        names = [e.get_extname() for e in F[1:]]
+        for e in F[1:]:
+            n = e.get_extname()
+            if (n == 'FIELD' and 'FIELDR' in names) or (n == 'GAIAFLUX' and 'GAIACOL' in names): continue
+            h = e.read_header(); hd = [dict(name=c['name'], value=c['value'], comment=c.get('comment', '')) for c in h.records() if c['name'] and not c['name'].startswith(('TTYPE', 'TFORM', 'TUNIT', 'TDIM', 'NAXIS')) and c['name'] not in ('XTENSION', 'BITPIX', 'PCOUNT', 'GCOUNT', 'TFIELDS', 'EXTNAME', 'CHECKSUM', 'DATASUM', 'COMMENT', 'HISTORY', 'CONTINUE', 'SIMPLE', 'EXTEND', 'BSCALE', 'BZERO')]
+            hd.append(dict(name='CONTENTS', value=HDU_TEXT.get(n, 'light beyond the core')))
+            if e.get_exttype() == 'IMAGE_HDU': P.write(e.read(), extname=n, header=hd); continue
+            d = e.read(); cols = [d[c] for c in d.dtype.names]; nm = list(d.dtype.names); un = [str(h.get('TUNIT%d' % (i + 1), '')).strip() for i in range(len(nm))]
+            if n == 'HALO' and outer.exp is not None:
+                g, p, c, x0, k, r0, r1 = outer.exp; cols += [Outer.light_of((g, p, 0., x0, k, r0, r1))(d['R']), Outer.light_of((0., p, c, x0, k, r0, r1))(d['R'])]; nm += ['GRAY', 'CLOUD']; un += ['1/arcsec2', '1/arcsec2']
+            P.write(cols, names=nm, units=un, extname=n, header=hd)
+def exposure_table(outer):
+    d = os.path.dirname(os.path.abspath(outer.fn)); fn = [f for f in (os.path.join(d, 'halo-exposures.fits'), os.path.join(os.path.dirname(os.path.dirname(d)), 'halo', 'halo-exposures.fits')) if os.path.exists(f)]
+    return fn[0] if fn else None
+def exposure_light_of(outer, psf_fn, band, h):
+    """Outer.exp of the exposure of a PSF file with header h: from its keys GRAYAMP, CLDAMP, CLDSIZE, else from the table <camera>/halo/halo-exposures.fits next to
+    the static directory of the outer file (or the table in the directory of the outer file itself).  Only with outer files that go beyond 60 arcsec: the older ones were not measured with it."""
+    import re
+    if outer.rmax <= 60.: return None
+    if 'GRAYAMP' in h and 'GRAY40' in h:          # everything in the PSF file itself: no table is read
+        g, c, x0, n = [float(h[k]) for k in ('GRAYAMP', 'CLDAMP', 'CLDX0', 'CLDN')]; return (g - 1.) * float(h['GRAY40']), float(h['GRAYPOW']), c / cloud_area(x0, n), x0, n, float(h['HALOR0']), float(h['HALOR1'])
+    fn = exposure_table(outer)
+    if fn is None: return None
+    m = re.search(r'psf-(\d+)\.fits', os.path.basename(psf_fn)); g = h.get('GRAYAMP')
+    if g is None and not m: return None
+    return exposure_terms(fn, int(m.group(1)) if m else 0, band, *((float(g), float(h.get('CLDAMP', 0.)), float(h.get('CLDSIZE', 1.))) if g is not None else ()))
 def outer_file(instr, band):
     from legacypipe.forward import fppaths
     return fppaths.static(instr, 'psfouter', 'outer-%s.fits' % band)

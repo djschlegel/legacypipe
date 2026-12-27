@@ -709,7 +709,7 @@ def stage_halos(pixscale=None, targetwcs=None,
 
     # Subtract star halos?
     if star_halos and refobjs:
-        Igaia, = np.nonzero(refobjs.isgaia * refobjs.pointsource)
+        Igaia, = np.nonzero(np.logical_or(refobjs.isgaia, refobjs.istycho) * refobjs.pointsource)
         debug(len(Igaia), 'stars for halo subtraction')
         if len(Igaia):
             from legacypipe.halos import subtract_halos
@@ -3814,7 +3814,7 @@ def stage_forced_phot(survey=None, bands=None, forced_bands=None,
     # from stage_halos...
     info('Subtracting stellar halos...')
     if star_halos and refobjs:
-        Igaia, = np.nonzero(refobjs.isgaia * refobjs.pointsource)
+        Igaia, = np.nonzero(np.logical_or(refobjs.isgaia, refobjs.istycho) * refobjs.pointsource)
         debug(len(Igaia), 'stars for halo subtraction')
         if len(Igaia):
             from legacypipe.halos import subtract_halos

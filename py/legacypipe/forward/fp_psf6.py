@@ -630,15 +630,15 @@ def set_outer(stars):
         return n_ * PIX ** 2 * ((1. - w_) * (b_ - 1.) / (np.pi * a2_) * (1. + r2 / a2_) ** (-b_) + w_ * (bw_ - 1.) / (np.pi * aw_ ** 2) * (1. + r2 / aw_ ** 2) ** (-bw_))
     for s in stars:
         # the slow part (density) depends on the position and the core profile only: kept until one of them changes
-        ck = (s['fx'], s['fy'], fw, be, q0, tuple(np.ravel(s['J'])), getattr(O, 'spk', None)); c_ = s.get('_mo0')
+        ck = (s['fx'], s['fy'], fw, be, q0, tuple(np.ravel(s['J'])), getattr(O, 'spk', None), getattr(O, 'exp', None)); c_ = s.get('_mo0')
         if c_ is None or c_[0] != ck:
             ox = (PX - s['fx']).ravel(); oy = (PY - s['fy']).ravel(); J = s['J']; E = J[0, 0] * ox + J[0, 1] * oy; N = J[1, 0] * ox + J[1, 1] * oy; w = outer_window(np.hypot(E, N)); k = np.flatnonzero(w > 0)
-            tt = fp_outer.field_tel(s['xi'], s['eta'], q0); fac = O.field_factor(np.hypot(*tt), s['ccd'])
+            tt = fp_outer.field_tel(s['xi'], s['eta'], q0); fac = O.field_factor(np.hypot(*tt), s['ccd']) if O.fldr is None and O.colr is None else O.factor(np.hypot(E[k], N[k]), np.hypot(*tt), s['ccd'], s.get('bprp'))      # as fprender.outer_static
             m0 = w[k] * PIX ** 2 * O.density(E[k], N[k], up_pa(s['ra'], s['dec'], (G['rb'], G['db']), q0), fw, be, ox[k], oy[k], s['ccd'], tt, fac)
             c_ = s['_mo0'] = (ck, k, m0, w[k], E[k] ** 2 + N[k] ** 2, fac)
         _, k, v, wk_, r2_, fac = c_
         if CTX.get('oedge'): x_ = 16. / r2_; v = v + wk_ * CTX['oedge'] * (x_ * x_ * x_ * np.sqrt(x_))
-        if an_ is not None and fac != 1.: v = v + wk_ * (fac - 1.) * wing_(r2_)
+        if an_ is not None and np.any(fac != 1.): v = v + wk_ * (fac - 1.) * wing_(r2_)
         m = np.zeros(PX.size, np.float32); m[k] = v; s['mo'] = m
     x = np.arange(-RNORM, RNORM + 1e-6, 0.05); X, Y = np.meshgrid(x, x); r = np.hypot(X, Y); k = (r <= RNORM) & (r > RCORE - a.taper); t = [None] if not O.polar else [next(c for c, v in O.type.items() if v == ty) for ty in O.polar]
     CTX['oenc'] = float(np.mean([np.sum(outer_window(r[k]) * O.density(X[k], Y[k], 0., fw, be, X[k], Y[k], c_)) * 0.05 ** 2 for c_ in t]))
@@ -667,7 +667,7 @@ def fit_analytic(fit_gaia, band):
         W.append(w)
     bw = BWING[band]; ring = None; WP = CTX.get('wingprof')
     if a.ana_rings > 0 and WP is not None:          # the light of the bright stars outside the small-scale map, with a free constant
-        q_ = np.asarray(WP['R'], float) > RCORE + 0.1; ring = (np.asarray(WP['R'], float)[q_] ** 2, np.asarray(WP['V'], float)[q_], np.asarray(WP['E'], float)[q_], np.sqrt(a.ana_rings * sum(int((w > 0).sum()) for w in W) / q_.sum()))
+        q_ = np.asarray(WP['R'], float) > RCORE + 0.1; ring = (np.asarray(WP['R'], float)[q_] ** 2, np.asarray(WP['V'], float)[q_] - (0. if CTX.get('hprior') is None else PIX ** 2 * CTX['outer'].exposure_light(np.asarray(WP['R'], float)[q_])), np.asarray(WP['E'], float)[q_], np.sqrt(a.ana_rings * sum(int((w > 0).sum()) for w in W) / q_.sum()))
     def resid(x):
         prm = (x[0], x[1], x[2], x[3], bw, 1., x[4], x[5])
         out = []
@@ -1666,10 +1666,19 @@ def refit_wings(stars, fs, Pt, var):
         q = WP['R'] > RCORE + 0.1; r2_ = np.asarray(WP['R'][q], float) ** 2; e_ = np.asarray(WP['E'][q], float); y_ = np.asarray(WP['V'][q], float)
         c_ = norm * PIX ** 2 * (beta - 1.) / (np.pi * a2) * (1. + r2_ / a2) ** (-beta); g_ = norm * PIX ** 2 * (bw0 - 1.) / (np.pi * w2) * (1. + r2_ / w2) ** (-bw0)
         # and the edge of the core, r^-7, which the Moffat core of the fit does not always describe at 2.5 to 4 arcsec
-        t_ = (r2_ / 16.) ** -3.5 * 1e-6; A_ = np.c_[(g_ - c_) / e_, 1e-8 / e_, t_ / e_]; A2_ = np.r_[A_, [[0., 0., 0.05]]]; x_ = np.linalg.lstsq(A2_, np.r_[(y_ - c_) / e_, 0.], rcond=None)[0]; fw1 = float(np.clip(x_[0], 0.001, 0.95)); rs_ = (y_ - c_) / e_ - A_ @ x_
+        t_ = (r2_ / 16.) ** -3.5 * 1e-6; A_ = np.c_[(g_ - c_) / e_, 1e-8 / e_, t_ / e_]; hp_ = CTX.get('hprior')
+        if hp_ is None: A2_ = np.r_[A_, [[0., 0., 0.05]]]; x_ = np.linalg.lstsq(A2_, np.r_[(y_ - c_) / e_, 0.], rcond=None)[0]
+        else:
+            # one fit of wing, gray part and cloud light: the rings of this exposure (visit images: own constant) and what the raw frames say (7 to 400 arcsec; mean and covariance)
+            Kw = norm * (bw0 - 1.) / np.pi * aw ** (2. * bw0 - 2.); r_ = np.sqrt(r2_); A_ = np.c_[A_, PIX ** 2 * hp_['gray'](r_) / e_, PIX ** 2 * hp_['cloud'](r_) / e_]; Li = np.linalg.cholesky(np.linalg.inv(hp_['cov'])).T; P_ = np.zeros((4, 5)); P_[0, 2] = 0.05; P_[1:, [0, 3, 4]] = Li * np.array([Kw, 1., 1.])
+            A2_ = np.r_[A_, P_]; b2_ = np.r_[(y_ - c_) / e_, 0., Li @ hp_['x']]; x_ = np.linalg.lstsq(A2_, b2_, rcond=None)[0]
+            if x_[4] < 0.: k_ = [0, 1, 2, 3]; x_ = np.r_[np.linalg.lstsq(A2_[:, k_], b2_, rcond=None)[0], 0.]
+            new_ = (float(x_[3]), float(x_[4])); ch_ = max(abs(new_[0] - CTX['hterms'][0]), 20. * abs(new_[1] - CTX['hterms'][1])); CTX['hterms'] = new_; CTX['hwing'] = (float(x_[0] * Kw), float(hp_['x'][0])); CTX['outer'].exp = hp_['terms'](*new_)
+            print('    joint fit with the raw frames: wing %.4f (raw frames alone %.4f +- %.4f), gray part %.2f (%.2f), cloud %.4f (%.4f)' % (x_[0] * Kw, hp_['x'][0], np.sqrt(hp_['cov'][0, 0]), 1 + new_[0], 1 + hp_['x'][1], new_[1], hp_['x'][2]), flush=True)
+        fw1 = float(np.clip(x_[0], 0.001, 0.95)); rs_ = (y_ - c_) / e_ - A_ @ x_
         ed0 = CTX.get('oedge', 0.); CTX['oedge'] = float(x_[2] * 1e-6)
         CTX['wing_info'] = (len(y_), float(x_[1] * 1e-8)); CTX['ana'] = (fwhm, beta, fw1, aw, bw0, norm) + tuple(prm[6:]); CTX['rr'] = (stars, var)
-        if abs(fw1 - fw0) > 1e-4 or abs(CTX['oedge'] - ed0) > 1e-9: set_outer(stars)                 # its field term scales the wing
+        if abs(fw1 - fw0) > 1e-4 or abs(CTX['oedge'] - ed0) > 1e-9 or (hp_ is not None and ch_ > 1e-3): set_outer(stars)                 # its field term scales the wing
         from multiprocessing import get_context
         chunks = [c_ for c_ in np.array_split(np.arange(len(stars)), 4 * a.nproc) if len(c_)]
         with _Workers(a.nproc) as P:
@@ -2456,8 +2465,9 @@ def apply_gp_map(stars, tag, nfold=5):
     # outliers are judged against the stars of the same CCD, not against the field: an exposure can have a distortion of 0.3 arcsec in one corner, and all stars of a CCD there are then
     # far from the median of the field, and badly fitted (clipped) because their positions are wrong (before 2026-12-24 such CCDs lost all their stars and got no correction)
     cA = np.array([s['ccd'] for s in A]); cl = np.array([bool(s.get('clipped', False)) for s in A]); ok = np.zeros(len(A), bool); loc = np.zeros_like(off); far = []; pix = 1000. * a_pix(A[0]['J0'])
+    # the scatter that opens the limit beyond 0.4 pixel is that of the 15 brightest stars of the CCD: a real distortion shows in them too, while the noise of faint stars (u band: 0.1 arcsec) does not count
     for c_ in np.unique(cA):
-        q = np.flatnonzero(cA == c_); m_ = np.median(off[q], axis=0); w_ = 1.4826 * np.median(np.abs(off[q] - m_), axis=0); lim = np.clip(5. * w_, 0.4 * pix, 2. * pix) if len(q) >= 8 else np.full(2, 0.4 * pix)
+        q = np.flatnonzero(cA == c_); m_ = np.median(off[q], axis=0); b_ = q[np.argsort([A[i_]['g'] for i_ in q])[:15]]; w_ = 1.4826 * np.median(np.abs(off[b_] - m_), axis=0); lim = np.clip(5. * w_, 0.4 * pix, 2. * pix) if len(q) >= 8 else np.full(2, 0.4 * pix)
         if len(q) < 8: m_ = np.zeros(2)
         loc[q] = m_; ok[q] = np.all(np.abs(off[q] - m_) < lim, axis=1) & (~cl[q] if cl[q].mean() < 0.4 else True)
         if np.hypot(*m_) > 0.4 * pix: far.append('%s %.0f %.0f' % (c_, *m_))
@@ -2835,7 +2845,9 @@ if __name__ == '__main__':
         fo_ = fp_outer.outer_file(INSTR, band) if INSTR == 'lsst' else 'none'; fo_ = fo_ if fo_ != 'none' and os.path.exists(fo_) else 'none'
     if fo_ != 'none':
         from legacypipe.forward import fp_outer
-        CTX['outer'] = fp_outer.Outer(fo_); set_outer(stars)
+        CTX['outer'] = fp_outer.Outer(fo_); hp_ = CTX['hprior'] = fp_outer.halo_prior(CTX['outer'], a.expnum, band)
+        if hp_ is not None: CTX['hterms'] = tuple(hp_['x'][1:]); CTX['outer'].exp = hp_['terms'](*CTX['hterms']); print('halo of the exposure from raw frames (%d stars): wing %.4f r^(-11/3), gray part %.2f, cloud %.4f' % (hp_['nstar'], hp_['x'][0], 1 + hp_['x'][1], hp_['x'][2]), flush=True)
+        set_outer(stars)
     wp_ = a.wing_prof
     if wp_ == 'auto': wp_ = os.path.join(fppaths.root('FORWARD_WORK_DIR'), 'lsstcam', 'outer', 'wingprof', 'wingprof-%d.ecsv' % a.expnum) if INSTR == 'lsst' else 'none'; wp_ = wp_ if os.path.exists(wp_) else 'none'
     if wp_ != 'none':
@@ -3059,9 +3071,10 @@ if __name__ == '__main__':
                ENC_B63=(sums_['b63'], 'sum of the PSF over 63 x 63 pixels (the DR11 PSFEx stamp)'),
                ENC_STMP=(sums_['stamp'], 'sum of the PSF over the fitted stamp'),
                WINGPROF=(CTX.get('wingprof') is not None, 'wing fraction from the bright stars of the visit'),
-               OUTER=(CTX.get('outer') is not None, 'fixed outer light added outside the small-scale map'), OUTERF=(fppaths.relpath(os.path.abspath(CTX['outer'].fn)) if CTX.get('outer') is not None else 'none', 'its file (fp_outer.py)'),
+               OUTER=(CTX.get('outer') is not None, 'fixed outer light added outside the small-scale map'), OUTERF=(fppaths.relpath(os.path.abspath(CTX['outer'].fn)) if CTX.get('outer') is not None else 'none', 'file of the filter it was copied from (fp_outer.embed)'),
                OUTFWHM=(float(CTX['outer'].kern[0]) if CTX.get('outer') is not None and CTX['outer'].kern else 0., '[arcsec] core of the visit for the convolution of OUTERF (0: ANA_FWHM)'), OUTBETA=(float(CTX['outer'].kern[1]) if CTX.get('outer') is not None and CTX['outer'].kern else 0., 'its Moffat beta (0: ANA_BETA)'),
                SPKAMP=(float(CTX['outer'].spk[0]) if CTX.get('outer') is not None else 1., 'strength of the diffraction spikes / that of OUTERF, 9 arcsec from the star'), SPKSLOPE=(float(CTX['outer'].spk[1]) if CTX.get('outer') is not None else 0., 'it goes as (distance / 9 arcsec)^SPKSLOPE'),
+               **({} if CTX.get('hprior') is None else dict(**__import__('legacypipe.forward.fp_outer', fromlist=['x']).header_keys(CTX['hprior'], *CTX['hterms']), HALOWING=(CTX.get('hwing', (0., 0.))[0], 'wing: light = HALOWING r^(-11/3) [1/arcsec2]'), HALOWRAW=(float(CTX['hprior']['x'][0]), 'the same from the raw frames alone'))),
                OUTEDGE=(float(CTX.get('oedge', 0.)), '[1/pixel] edge of the core: added OUTEDGE (r / 4 arcsec)^-7'),
                OUTQ0=(float(CTX.get('outq0', 0.)), '[deg] position angle of telescope up at the boresight'), OUTRA=(float(next(iter(CTX['geo'].values()))['rb']), '[deg] boresight'), OUTDEC=(float(next(iter(CTX['geo'].values()))['db']), '[deg] boresight'),
                RCORE=(RCORE, '[arcsec] radius of the small-scale PSF map'),
@@ -3175,6 +3188,7 @@ if __name__ == '__main__':
                       files=[('static_map', fppaths.relpath(a.static_map) if a.static_map else 'none'), ('star_library', fppaths.relpath(starlib_file(band))),
                              ('psf', fppaths.relpath(os.path.abspath(outfile('psf'))))])
     if INSTR == 'lsst' or a.wcs == 'own': fp_wcs.append_solution(outfile('astrom'), solh_)
+    if CTX.get('outer') is not None and CTX['outer'].joint: __import__('legacypipe.forward.fp_outer', fromlist=['x']).embed(outfile('psf'), CTX['outer'])          # the PSF file holds the whole PSF
     provenance.output(*[outfile(k_) for k_ in ('stars', 'psf', 'astrom')])
     for k_ in ('stars', 'psf', 'astrom'): provenance.stamp(outfile(k_))
     print('astrometry file written: %i CCDs, smooth correction rms %.1f mas (E) %.1f mas (N) over the nodes (%.0f s)' %
