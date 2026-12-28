@@ -33,6 +33,12 @@ PSF file is then complete, and the file of the filter is read by the fitter alon
            For another spectrum that part is multiplied by G = <K> / <K>_ref; COLORR then holds only for the light of the mirrors, HALO_OTHER
   PATH_<TYPE>  effective path s [um] on R x PHI (as POLAR), fitted to the colors of bright stars: 1 to 1.7 times the distance from the star on ITL sensors, along the rows to 80 arcsec
            (4 mm); on e2v sensors less than the distance beyond 25 arcsec, so that there most of this light went outside of the silicon
+  BEAM     RHO [deg], SINE: mean direction sine of the rays that reach the focal plane at the distance RHO from the field center (ray trace); they travel towards the center: s = -SINE x
+           (field position) / RHO.  The far side of a sensor turns light aside by a certain change of its sideways momentum (direction sine x index, the same inside and outside of the
+           silicon, 1.0 where light starts to be trapped, 3.55 = index of cold silicon where it runs along the sensor), so the whole pattern moves with s:
+           S(R, phi; s) = S0(R, phi') (q'/Q)^-g, q' = Q (cos phi, sin phi) - s, phi' its angle, g = GX cos^2 phi' + GY sin^2 phi'
+  BEAM_<TYPE>  log S0 on R x PHI (RNODES, PNODES), Q, GX, GY per ring (header, comma lists), fitted to stacks of bright stars per CCD; BEAMAV_<TYPE>: log of the mean of S over the CCDs of
+           the type, on R x PHI (0 to 90 deg, every degree): POLAR - HALO_OTHER is multiplied by S over that mean
   SILCOLOR G on path (PATHS) x Gaia BP-RP (COLORS): for stars without a spectrum at hand, the halos of bright stars
   CCDTYPE  sensor type of every CCD
   GAIACOL  C (Gaia BP-RP), DM: the same quantity as the polynomial of GAIAFLUX, 2.5 log10(flux [nanomaggy]) + G, as a table from -0.3 to 3, from Gaia spectra of
@@ -87,6 +93,11 @@ class Outer(object):
             for e in ext:
                 if e.startswith('PATH_'): hp = F[e].read_header(); self.sil['path'][e[5:]] = (F[e].read().astype(float), nod(hp, 'RNODES'), nod(hp, 'PNODES'))
             self.sil['ref'] = t_['REFW'][u].astype(float) @ self._silk(t_['REFLAM'][u].astype(float)) / t_['REFW'][u].sum()
+        self.beam = None
+        if 'BEAM' in ext:
+            t_ = F['BEAM'].read(); self.beam = dict(rho=t_['RHO'].astype(float), s=t_['SINE'].astype(float), typ={})
+            for e in ext:
+                if e.startswith('BEAM_'): h_ = F[e].read_header(); nod = lambda k: np.array([float(t) for t in str(h_[k]).split(',')]); self.beam['typ'][e[5:]] = (F[e].read().astype(float), nod('RNODES'), nod('PNODES'), nod('Q'), nod('GX'), nod('GY'), F['BEAMAV_' + e[5:]].read().astype(float))
         self.edge_t = None
         if 'EDGE' in ext: t_ = F['EDGE'].read(); self.edge_t = (t_['RHO'].astype(float), t_['F'].astype(float))
         self.joint = bool(h.get('JOINT', False))          # made for one fit of the wing, the gray part and the cloud light per exposure (halo_prior)
@@ -105,6 +116,25 @@ class Outer(object):
     def halo_other(self, r):
         """HALO_OTHER at r [arcsec]."""
         R, S, sl = self.other; r = np.maximum(r, R[0]); v = np.interp(np.log(r), np.log(R), S * R ** 2.7) * r ** -2.7; return np.where(r > R[-1], S[-1] * (r / R[-1]) ** sl, v)
+    def beam_sine(self, field, q, dE, dN, dx, dy):
+        """Mean direction sine of the beam (along the rows, along the columns) at the field position field [deg, telescope frame]; the turn from sky to pixels is taken from the
+        offsets themselves."""
+        rho = np.hypot(*field)
+        if rho < 1e-6: return 0., 0.
+        c, s = np.cos(np.deg2rad(q)), np.sin(np.deg2rad(q)); e = np.array([field[0] * c + field[1] * s, -field[0] * s + field[1] * c]) / rho; k = slice(None, None, max(1, np.size(dE) // 200))
+        A = np.stack([np.ravel(dE)[k], np.ravel(dN)[k]], 1); M = A.T @ A
+        if not np.linalg.det(M) > 1e-6 * np.trace(M) ** 2: return 0., 0.
+        v = np.linalg.solve(M, A.T @ np.stack([np.ravel(dx)[k], np.ravel(dy)[k]], 1)).T @ e; v = -np.interp(rho, self.beam['rho'], self.beam['s']) * v / np.hypot(*v); return float(v[0]), float(v[1])
+    def beam_ratio(self, dx, dy, r, typ, s):
+        """Light spread in the sensor for the beam direction s over its mean over the field (HDUs BEAM_<TYPE>, BEAMAV_<TYPE>)."""
+        L, Rn, Pn, Q, gx, gy, A = self.beam['typ'][typ]; dx = np.asarray(dx, float); dy = np.asarray(dy, float); d = np.maximum(np.hypot(dx, dy), 1e-9); cp, sp = dx / d, dy / d; ph = np.rad2deg(np.arctan2(np.abs(sp), np.abs(cp)))
+        n = np.log(Rn); l = np.clip(np.log(np.maximum(r, 1e-3)), n[0], n[-1]); out = np.zeros(np.shape(d)); nd = np.arange(A.shape[1], dtype=float)
+        for k in range(len(Rn)):
+            w = np.interp(l, n, np.eye(len(n))[k])
+            if not np.any(w > 0): continue
+            a, b = Q[k] * cp - s[0], Q[k] * sp - s[1]; p = np.arctan2(np.abs(b), np.abs(a)); c2 = np.cos(p) ** 2
+            out += w * (np.interp(np.rad2deg(p), Pn, L[k]) - .5 * (gx[k] * c2 + gy[k] * (1. - c2)) * np.log((a * a + b * b) / Q[k] ** 2) - np.interp(ph, nd, A[k]))
+        return np.exp(np.clip(out, -2., 2.))
     def _silk(self, lam):
         """K(lambda, s) on wavelengths [nm] x path nodes."""
         a = np.exp(np.interp(lam, self.sil['lam'], self.sil['la']))[:, None]; return a * np.exp(-self.sil['s'] * a) / np.expm1(self.sil['thick'] * a)
@@ -194,7 +224,8 @@ class Outer(object):
         v = self.halo_other(r) if (not own and self.other is not None) else self.polar_conv(dx, dy, r, ty, fwhm, beta) if (ty in self.polar and dx is not None) else self.halo_conv(r, fwhm, beta); xt = dE * c - dN * s; yt = dE * s + dN * c
         if self.sil is not None:
             m = self.halo_other(r)
-            if own and ty in self.polar and dx is not None: v = v + np.maximum(v - m, 0.) * (self.silicon(dx, dy, r, ty, sed, bprp) - 1.)
+            if own and ty in self.polar and dx is not None:
+                b = 1. if self.beam is None or field is None else self.beam_ratio(dx, dy, r, ty, self.beam_sine(field, q, dE, dN, dx, dy)); v = v + np.maximum(v - m, 0.) * (b * self.silicon(dx, dy, r, ty, sed, bprp) - 1.)
             if self.colr is not None and bprp is not None and np.isfinite(bprp): v = v + m * (self._table(self.colr, ccd, bprp, r) - 1.)
         v = fac * v + self.spikes(xt, yt, fwhm, beta, field)
         if self.exp is not None: v = v + self.exposure_light(r)
@@ -243,7 +274,7 @@ def header_keys(prior, g, c):
     t = prior['terms'](1., 1.); return dict(GRAYAMP=(1. + g, 'gray part of the halo / its mean, which is in OUTERF'), GRAY40=(t[0], '[1/arcsec2] mean gray part at 40 arcsec'), GRAYPOW=(t[1], 'gray part: power of the radius'),
         CLDAMP=(c, 'light scattered by cloud within 300 arcsec'), CLDX0=(t[3], '[arcsec] cloud profile (1 + (r / CLDX0)^2)^-CLDN'), CLDN=(t[4], 'its power'), HALOR0=(t[5], '[arcsec] both terms are zero inside this radius'), HALOR1=(t[6], '[arcsec] and complete outside this one'))
 HDU_TEXT = dict(HALO='light scattered evenly around the star; the same for every exposure', SPIKES='diffraction spikes; the same for every exposure', POLAR_E2V='light spread inside e2v sensors, with HALO; replaces HALO there', POLAR_ITL='light spread inside ITL sensors, with HALO; replaces HALO there',
-    CCDTYPE='sensor type of every CCD', SILICON='light spread in the sensor: absorption of silicon, reference spectrum', PATH_ITL='effective path through the silicon', PATH_E2V='effective path through the silicon', SILCOLOR='factor on the light spread in the sensor: path, Gaia BP-RP', HALO_OTHER='what a star throws on the CCDs that it does not lie on; replaces HALO and POLAR there', EDGE='factor on the halo of a star outside the field', TELPOLAR='uneven light fixed to the telescope, added', FIELDR='factor on the light outside the core: distance from the boresight, radius', COLORR='factor on the light outside the core: Gaia BP-RP, radius', FIELD='factor on the light outside the core: distance from the boresight',
+    CCDTYPE='sensor type of every CCD', SILICON='light spread in the sensor: absorption of silicon, reference spectrum', PATH_ITL='effective path through the silicon', PATH_E2V='effective path through the silicon', BEAM='mean direction of the rays over the field', BEAM_ITL='light spread in the sensor against the direction of the rays', BEAM_E2V='light spread in the sensor against the direction of the rays', BEAMAV_ITL='its mean over the CCDs', BEAMAV_E2V='its mean over the CCDs', SILCOLOR='factor on the light spread in the sensor: path, Gaia BP-RP', HALO_OTHER='what a star throws on the CCDs that it does not lie on; replaces HALO and POLAR there', EDGE='factor on the halo of a star outside the field', TELPOLAR='uneven light fixed to the telescope, added', FIELDR='factor on the light outside the core: distance from the boresight, radius', COLORR='factor on the light outside the core: Gaia BP-RP, radius', FIELD='factor on the light outside the core: distance from the boresight',
     GAIACOL='flux from Gaia G and BP-RP', GAIAFLUX='flux from Gaia G and BP-RP, polynomial')
 def embed(psf_fn, outer, ext_prefix=''):
     """Copy the HDUs of the outer file behind Outer object outer into the PSF file psf_fn (tables that others replace are left out).  HALO gets two columns more, for people: GRAY and CLOUD, the light of this exposure
