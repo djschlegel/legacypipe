@@ -98,7 +98,7 @@ def halo_map(cal, n, S, shape, gy, gx, rin=5., far=False):
             j, k = slice(*np.searchsorted(gx, [x - l, x + l])), slice(*np.searchsorted(gy, [y - l, y + l])); dx, dy = np.meshgrid(gx[j] - x, gy[k] - y); r = np.hypot(dx, dy) * cal.pix
             if S['G'][i] < 13.5 and r.size: near[k, j] = np.minimum(near[k, j], r / (12. * 10 ** (.08 * (12. - min(S['G'][i], 12.)))))
             q = (r < lim[i]) & (r > rin)
-            if q.any(): v = cal.wings(n, min(max(x, 0.), w - 1.), min(max(y, 0.), h - 1.), dx[q], dy[q], bprp=S['col'][i]); H[k, j][q] += S['flux'][i] * np.where(np.isfinite(v), v, 0.) * np.clip((lim[i] - r[q]) / (.2 * lim[i]), 0., 1.) * (far_weight(r[q]) if far else 1.)
+            if q.any(): v = cal.wings(n, min(max(x, 0.), w - 1.), min(max(y, 0.), h - 1.), dx[q], dy[q], bprp=S['col'][i], own=-.5 <= x < w - .5 and -.5 <= y < h - .5, rho=np.hypot(S['x'][i], S['y'][i]) / 3600.); H[k, j][q] += S['flux'][i] * np.where(np.isfinite(v), v, 0.) * np.clip((lim[i] - r[q]) / (.2 * lim[i]), 0., 1.) * (far_weight(r[q]) if far else 1.)
     finally: cal.outstat.exp = ex; cal.outstat.spk = spk
     return H, near
 class CloudLight(object):

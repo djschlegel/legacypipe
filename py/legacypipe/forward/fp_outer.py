@@ -23,6 +23,9 @@ PSF file is then complete, and the file of the filter is read by the fitter alon
            log R and in rho); it replaces FIELD where present
   COLORR   image C (radius, color, sensor type), RNODES [arcsec], CNODES (Gaia BP-RP): the light outside the small-scale map is also multiplied by C; 1 at
            BP-RP 0.8; stars without a color get 1
+  HALO_OTHER   (only where the sensors spread light: y band) R, S as in HALO: what a star throws on the CCDs that it does not lie on.  Light spread inside a sensor
+           stays in that sensor, so this is the light of the mirrors and the atmosphere alone (measured on 123 visits: 1.0 times the halo of z); it replaces HALO, POLAR and the factors there
+  EDGE     RHO [deg], F: factor on the whole halo of a star outside the field (rho from the boresight): its beam no longer reaches the mirrors completely.  Measured from 1.72 to 1.9 deg, beyond that a guess
   CCDTYPE  sensor type of every CCD
   GAIACOL  C (Gaia BP-RP), DM: the same quantity as the polynomial of GAIAFLUX, 2.5 log10(flux [nanomaggy]) + G, as a table from -0.3 to 3, from Gaia spectra of
            bright stars; it replaces the polynomial where present (which stops at BP-RP 0.6, and is wrong by up to 0.7 mag for hot stars)
@@ -67,6 +70,10 @@ class Outer(object):
             if e_ in ext:
                 h_ = F[e_].read_header(); nod = lambda k: np.array([float(t) for t in str(h_[k]).split(',')])
                 setattr(self, k_, (F[e_].read().astype(float), nod('RNODES'), nod('RHONODES' if e_ == 'FIELDR' else 'CNODES'), [str(h_['TYPE1']).strip(), str(h_['TYPE2']).strip()]))
+        self.other = None
+        if 'HALO_OTHER' in ext: t_ = F['HALO_OTHER'].read(); self.other = (t_['R'].astype(float), t_['S'].astype(float), float(F['HALO_OTHER'].read_header()['SLOPE']))
+        self.edge_t = None
+        if 'EDGE' in ext: t_ = F['EDGE'].read(); self.edge_t = (t_['RHO'].astype(float), t_['F'].astype(float))
         self.joint = bool(h.get('JOINT', False))          # made for one fit of the wing, the gray part and the cloud light per exposure (halo_prior)
         self.rmax = float(h.get('RMAX', 60.))             # [arcsec] radius to which the light was measured
         self.tel = None
@@ -77,6 +84,12 @@ class Outer(object):
         """Strength of the light outside the core at rho [deg] from the boresight, relative to its mean over the field (HDU FIELD); 1 without the table."""
         if self.fld is None: return 1.
         x, F = self.fld; k = self.type.get(str(ccd).strip(), ''); return float(np.interp(rho, x, F[k] if k in F else np.mean([F[i] for i in F], 0)))
+    def edge(self, rho):
+        """Factor on the halo of a star at rho [deg] from the boresight that is there because the telescope cuts its beam (HDU EDGE)."""
+        return 1. if self.edge_t is None else float(np.interp(rho, *self.edge_t))
+    def halo_other(self, r):
+        """HALO_OTHER at r [arcsec]."""
+        R, S, sl = self.other; r = np.maximum(r, R[0]); v = np.interp(np.log(r), np.log(R), S * R ** 2.7) * r ** -2.7; return np.where(r > R[-1], S[-1] * (r / R[-1]) ** sl, v)
     def _table(self, tab, ccd, x, r):
         M, rn, xn, ty = tab; k = self.type.get(str(ccd).strip(), ''); m = M[ty.index(k)] if k in ty else M.mean(0); x = np.clip(x, xn[0], xn[-1])
         return np.interp(np.log(np.clip(r, rn[0], rn[-1])), np.log(rn), np.array([np.interp(x, xn, m[:, j]) for j in range(len(rn))]))
@@ -145,13 +158,13 @@ class Outer(object):
         M, Rn, dt = self.tel; nt = M.shape[1]; l = np.log(np.clip(r, Rn[0], Rn[-1])); n = np.log(Rn); j = np.clip(np.searchsorted(n, l, side='right') - 1, 0, len(n) - 2); t = (l - n[j]) / (n[j + 1] - n[j])
         a = (np.rad2deg(np.arctan2(yt, xt)) % 360.) / dt; i = np.floor(a).astype(int); u = a - i; i %= nt; k = (i + 1) % nt; g = np.clip((1.12 * Rn[-1] - r) / (.24 * Rn[-1]), 0., 1.)
         return g * ((1 - t) * ((1 - u) * M[j, i] + u * M[j, k]) + t * ((1 - u) * M[j + 1, i] + u * M[j + 1, k]))
-    def density(self, dE, dN, q, fwhm, beta, dx=None, dy=None, ccd=None, field=None, fac=1.):
+    def density(self, dE, dN, q, fwhm, beta, dx=None, dy=None, ccd=None, field=None, fac=1., own=True):
         """[1/arcsec^2] at sky offsets (dE, dN) [arcsec]; q: position angle [deg] of y_t at the star; dx, dy: the same offsets along the pixel rows and columns
         [any unit], needed with ccd (name) where the sensors spread light; field: (tx, ty) [deg] of the star in the frame of the telescope (spikes);
-        fac: factor on everything but the spikes (field_factor)."""
+        fac: factor on everything but the spikes (field_factor); own: the star lies on this CCD (HALO_OTHER)."""
         if self.kern is not None: fwhm, beta = self.kern
         dE = np.asarray(dE, float); dN = np.asarray(dN, float); r = np.hypot(dE, dN); c, s = np.cos(np.deg2rad(q)), np.sin(np.deg2rad(q)); ty = self.type.get(str(ccd).strip())
-        v = self.polar_conv(dx, dy, r, ty, fwhm, beta) if (ty in self.polar and dx is not None) else self.halo_conv(r, fwhm, beta); xt = dE * c - dN * s; yt = dE * s + dN * c
+        v = self.halo_other(r) if (not own and self.other is not None) else self.polar_conv(dx, dy, r, ty, fwhm, beta) if (ty in self.polar and dx is not None) else self.halo_conv(r, fwhm, beta); xt = dE * c - dN * s; yt = dE * s + dN * c
         v = fac * v + self.spikes(xt, yt, fwhm, beta, field)
         if self.exp is not None: v = v + self.exposure_light(r)
         return v if self.tel is None else v + fac * self.tel_at(xt, yt, r)
@@ -199,7 +212,7 @@ def header_keys(prior, g, c):
     t = prior['terms'](1., 1.); return dict(GRAYAMP=(1. + g, 'gray part of the halo / its mean, which is in OUTERF'), GRAY40=(t[0], '[1/arcsec2] mean gray part at 40 arcsec'), GRAYPOW=(t[1], 'gray part: power of the radius'),
         CLDAMP=(c, 'light scattered by cloud within 300 arcsec'), CLDX0=(t[3], '[arcsec] cloud profile (1 + (r / CLDX0)^2)^-CLDN'), CLDN=(t[4], 'its power'), HALOR0=(t[5], '[arcsec] both terms are zero inside this radius'), HALOR1=(t[6], '[arcsec] and complete outside this one'))
 HDU_TEXT = dict(HALO='light scattered evenly around the star; the same for every exposure', SPIKES='diffraction spikes; the same for every exposure', POLAR_E2V='light spread inside e2v sensors, with HALO; replaces HALO there', POLAR_ITL='light spread inside ITL sensors, with HALO; replaces HALO there',
-    CCDTYPE='sensor type of every CCD', TELPOLAR='uneven light fixed to the telescope, added', FIELDR='factor on the light outside the core: distance from the boresight, radius', COLORR='factor on the light outside the core: Gaia BP-RP, radius', FIELD='factor on the light outside the core: distance from the boresight',
+    CCDTYPE='sensor type of every CCD', HALO_OTHER='what a star throws on the CCDs that it does not lie on; replaces HALO and POLAR there', EDGE='factor on the halo of a star outside the field', TELPOLAR='uneven light fixed to the telescope, added', FIELDR='factor on the light outside the core: distance from the boresight, radius', COLORR='factor on the light outside the core: Gaia BP-RP, radius', FIELD='factor on the light outside the core: distance from the boresight',
     GAIACOL='flux from Gaia G and BP-RP', GAIAFLUX='flux from Gaia G and BP-RP, polynomial')
 def embed(psf_fn, outer, ext_prefix=''):
     """Copy the HDUs of the outer file behind Outer object outer into the PSF file psf_fn (tables that others replace are left out).  HALO gets two columns more, for people: GRAY and CLOUD, the light of this exposure

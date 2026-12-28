@@ -115,6 +115,10 @@ def forward_halo_model(refs, tim):
             continue
         nx, ny = tim.imobj.width, tim.imobj.height
         xc, yc = min(max(x, 0.), nx - 1.), min(max(y, 0.), ny - 1.)
+        # light spread inside a sensor (y band) stays on the CCD of the star; stars outside the field are fainter
+        own = (-0.5 <= x < nx - 0.5) and (-0.5 <= y < ny - 0.5)
+        rho = np.hypot((ra[i] - cal.outbore[0] + 180.) % 360. - 180., 0.) * np.cos(np.deg2rad(dec[i]))
+        rho = float(np.hypot(rho, dec[i] - cal.outbore[1]))
         def light(X, Y):
             dx = np.asarray(X, float)[np.newaxis, :] - xt
             dy = np.asarray(Y, float)[:, np.newaxis] - yt
@@ -123,13 +127,13 @@ def forward_halo_model(refs, tim):
             iy, ix = np.nonzero(w > 0)
             v = np.zeros(w.shape, np.float32)
             if len(iy):
-                l = cal.wings(ccd, xc, yc, dx[0, ix], dy[iy, 0], bprp=bprp[i])
+                l = cal.wings(ccd, xc, yc, dx[0, ix], dy[iy, 0], bprp=bprp[i], own=own, rho=rho)
                 if sky is not None:
                     f = sky.far_weight(rr[iy, ix])
                     k = f > 0
                     if np.any(k):
                         cal.outstat.spk = (0., 0.)
-                        l[k] -= f[k] * cal.wings(ccd, xc, yc, dx[0, ix[k]], dy[iy[k], 0], bprp=bprp[i])
+                        l[k] -= f[k] * cal.wings(ccd, xc, yc, dx[0, ix[k]], dy[iy[k], 0], bprp=bprp[i], own=own, rho=rho)
                         cal.outstat.spk = spk
                 v[iy, ix] = flux[i] * w[iy, ix] * l
             return v
