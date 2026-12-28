@@ -2845,7 +2845,8 @@ if __name__ == '__main__':
         fo_ = fp_outer.outer_file(INSTR, band) if INSTR == 'lsst' else 'none'; fo_ = fo_ if fo_ != 'none' and os.path.exists(fo_) else 'none'
     if fo_ != 'none':
         from legacypipe.forward import fp_outer
-        CTX['outer'] = fp_outer.Outer(fo_); hp_ = CTX['hprior'] = fp_outer.halo_prior(CTX['outer'], a.expnum, band)
+        CTX['outer'] = fp_outer.Outer(fo_); sk_ = fppaths.find_product(fppaths.run_dir('lsstcam', a.calib_run), 'sky', a.expnum) if INSTR == 'lsst' and a.calib_run else None; hp_ = CTX['hprior'] = fp_outer.halo_prior(CTX['outer'], a.expnum, band, sk_)
+        if hp_ is not None: print('light of clouds from', sk_ or 'the table of the exposures', flush=True)
         if hp_ is not None: CTX['hterms'] = tuple(hp_['x'][1:]); CTX['outer'].exp = hp_['terms'](*CTX['hterms']); print('halo of the exposure from raw frames (%d stars): wing %.4f r^(-11/3), gray part %.2f, cloud %.4f' % (hp_['nstar'], hp_['x'][0], 1 + hp_['x'][1], hp_['x'][2]), flush=True)
         set_outer(stars)
     wp_ = a.wing_prof

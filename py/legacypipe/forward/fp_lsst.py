@@ -85,6 +85,9 @@ def load_image(ccd, refpsf=False):
     bits = sum(1 << s.planes.index(p) for p in BADPL if p in s.planes)
     spike = (mk.astype(np.int64) & (1 << s.planes.index('SPIKE'))) != 0 if 'SPIKE' in s.planes else np.zeros(mk.shape, bool)          # good pixels, but no star centered on one is fitted (fp_psf6)
     bad = ((mk.astype(np.int64) & bits) != 0) | ~np.isfinite(img) | ~(var > 0)
+    from legacypipe.forward import pixel_masks
+    own = pixel_masks.zero_weight(ccd.expnum, ccd.ccdname)          # tracks of satellites, bars of stray light
+    if own is not None: bad |= own
     iv = np.where(bad, 0., 1. / np.where(var > 0, var, 1.)); img = np.where(np.isfinite(img), img, 0.)
     H, W = img.shape; del s.img, s.var, s.mask
     return dict(img=img, iv=iv, spike=spike, wcs=ccd.wcs, psf=PiffRef(s) if refpsf else None, H=H, W=W, tread=t1_ - t0_, tdecode=t2_ - t1_)          # tread, tdecode: seconds to read the bytes and to decode the planes

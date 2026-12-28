@@ -113,7 +113,10 @@ class CloudLight(object):
 
 # ---- one exposure
 def _ccd(n):
-    cal, im, S = _G; D = Delivered(im[n]); h, w = D.shape; gy, gx = [(np.arange(k // FINE) + .5) * FINE - .5 for k in (h, w)]; H, near = halo_map(cal, n, S, (h, w), gy, gx); sc = D.scale(gy, gx); R = (medians(D.img, D.bad, FINE) - H) / sc; R[near < .6] = np.nan; m = NB * BIN // FINE; k = BIN // FINE
+    from legacypipe.forward import pixel_masks
+    cal, im, S, v = _G; D = Delivered(im[n]); h, w = D.shape; own = pixel_masks.zero_weight(v, n)
+    if own is not None: D.bad |= own                             # tracks of satellites, bars of stray light
+    gy, gx = [(np.arange(k // FINE) + .5) * FINE - .5 for k in (h, w)]; H, near = halo_map(cal, n, S, (h, w), gy, gx); sc = D.scale(gy, gx); R = (medians(D.img, D.bad, FINE) - H) / sc; R[near < .6] = np.nan; m = NB * BIN // FINE; k = BIN // FINE
     def blocks(A, fill): B = np.full((m, m), fill, float); q = A[:m, :m]; B[:q.shape[0], :q.shape[1]] = q; return B.reshape(NB, k, NB, k).transpose(0, 2, 1, 3).reshape(NB, NB, -1)
     T = blocks(R + D.poly(gy, gx), np.nan); fr = np.isfinite(T).mean(-1); C = np.nanmedian(T, -1); C[fr < .1] = np.nan; b = (np.arange(NB) + .5) * BIN - .5
     geo = np.array([[cal.pixel_geometry(n, x, y)[2:4] for x in b[::5]] for y in b[::5]]); X, Y = _tan(geo[..., 0], geo[..., 1], *cal.outbore); from scipy.interpolate import RectBivariateSpline as RS; up = lambda A: RS(b[::5], b[::5], A, kx=3, ky=3)(b, b)
@@ -150,13 +153,18 @@ def smooth(E, X, Y, sig=SMOOTH, prior=PRIOR, cell=1.28):
 def smoothing(E, X, Y):
     """Width of the smooth rest: the finer one only where it predicts blocks of 4 x 4 bins that were left out clearly better (by a quarter in scatter)."""
     b = np.repeat(np.repeat(np.random.default_rng(1).random((len(E), 8, 8)) < .2, 4, 1), 4, 2)[:, :NB, :NB]; T = np.where(b, np.nan, E); a, c = [np.nanmedian(np.abs((E - smooth(T, X, Y, s))[b])) for s in (SMOOTH, FINER)]; return FINER if c < .75 * a else SMOOTH
-def fit(visit, psf_run, nproc=8, templates=None, rest=True, only=None):
-    """All numbers of one exposure (dict); see main() for the file."""
+def fit(visit, psf_run, nproc=8, templates=None, rest=True, only=None, outer=None):
+    """All numbers of one exposure (dict); see main() for the file.  outer: directory of static files (outer-<band>.fits, halo-exposures.fits) to use for the halos in place of what the PSF file has:
+    for a first sky, and the light of clouds, before the PSF is fitted with them."""
     global _G
     from multiprocessing import get_context; from legacypipe.forward import fprender
     pf = fppaths.find_product(fppaths.run_dir('lsstcam', psf_run), 'psf', visit); af = fppaths.find_product(fppaths.run_dir('lsstcam', psf_run), 'astrom', visit)
     if pf is None or af is None: raise RuntimeError('no PSF or astrometry file of visit %d in run %s' % (visit, psf_run))
-    cal = fprender.Calib(pf, af); im = fppaths.rubin_images(visit); S = stars(cal, _mjd(im)); _G = (cal, im, S); names = [n for n in sorted(im) if n in cal.ic and (only is None or n in only)]
+    cal = fprender.Calib(pf, af)
+    if outer:
+        from legacypipe.forward import fp_outer
+        o = fp_outer.Outer(os.path.join(outer, 'outer-%s.fits' % cal.band)); o.spk, o.kern = cal.outstat.spk, cal.outstat.kern; o.exp = fp_outer.exposure_terms(fp_outer.exposure_table(o), visit, cal.band); cal.outstat = o
+    im = fppaths.rubin_images(visit); S = stars(cal, _mjd(im)); _G = (cal, im, S, visit); names = [n for n in sorted(im) if n in cal.ic and (only is None or n in only)]
     with get_context('fork').Pool(nproc) as p: R = p.map(_safe, names, chunksize=1)
     err = [r for r in R if 'error' in r]; R = {r['n']: r for r in R if 'error' not in r}; flats = set(r['flat'] for r in R.values())
     if len(flats) != 1: raise RuntimeError('visit %d: %d different flats' % (visit, len(flats)))
@@ -208,10 +216,10 @@ class Sky(object):
 def sky_file(run, visit): return fppaths.find_product(fppaths.run_dir('lsstcam', run), 'sky', visit)
 def main():
     from legacypipe.forward import provenance
-    p = argparse.ArgumentParser(description='sky of LSSTCam exposures'); p.add_argument('visits', type=int, nargs='+'); p.add_argument('--psf-run', required=True, help='run directory of the PSF and astrometry files'); p.add_argument('--run', help='run directory of the output (default: that of the PSF files)'); p.add_argument('--templates', help='templates file, {band} for the filter; default static/sky'); p.add_argument('--nproc', type=int, default=8); p.add_argument('--no-rest', action='store_true', help='templates only, without the smooth rest'); a = p.parse_args(); provenance.begin(a); import time
+    p = argparse.ArgumentParser(description='sky of LSSTCam exposures'); p.add_argument('visits', type=int, nargs='+'); p.add_argument('--psf-run', required=True, help='run directory of the PSF and astrometry files'); p.add_argument('--run', help='run directory of the output (default: that of the PSF files)'); p.add_argument('--templates', help='templates file, {band} for the filter; default static/sky'); p.add_argument('--nproc', type=int, default=8); p.add_argument('--outer', help='directory of static files for the halos, in place of those in the PSF file (a first sky, before the PSF fit)'); p.add_argument('--no-rest', action='store_true', help='templates only, without the smooth rest'); a = p.parse_args(); provenance.begin(a); import time
     for v in a.visits:
         provenance.item(); t0 = time.time()
         try:
-            A = fit(v, a.psf_run, a.nproc, a.templates, not a.no_rest); fn = fppaths.product('lsstcam', a.run or a.psf_run, 'sky', v, fppaths.night_of('lsstcam', v), mkdir=True); t = fn + '.part'; write(A, t); provenance.stamp(t, fn); os.chmod(t, 0o640); os.replace(t, fn); c = A['cloud']; print('%d %s sky %.0f e; left over %.3f%% of the sky; clouds: %s; smoothed over %g mm; CCDs without data %d; %.0f s' % (v, A['band'], A['level'], 148.26 * np.nanmedian(np.abs(A['bins'])), 'light within 300" %.4f, scale %.0f"' % (c['light'], c['x0']) if c['light'] else 'none', A['sigma'], len(A['errors']), time.time() - t0), flush=True)
+            A = fit(v, a.psf_run, a.nproc, a.templates, not a.no_rest, outer=a.outer); fn = fppaths.product('lsstcam', a.run or a.psf_run, 'sky', v, fppaths.night_of('lsstcam', v), mkdir=True); t = fn + '.part'; write(A, t); provenance.stamp(t, fn); os.chmod(t, 0o640); os.replace(t, fn); c = A['cloud']; print('%d %s sky %.0f e; left over %.3f%% of the sky; clouds: %s; smoothed over %g mm; CCDs without data %d; %.0f s' % (v, A['band'], A['level'], 148.26 * np.nanmedian(np.abs(A['bins'])), 'light within 300" %.4f, scale %.0f"' % (c['light'], c['x0']) if c['light'] else 'none', A['sigma'], len(A['errors']), time.time() - t0), flush=True)
         except Exception as e: import traceback; print('%d failed: %s' % (v, traceback.format_exc()[-600:]), flush=True)
 if __name__ == '__main__': main()

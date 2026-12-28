@@ -1,6 +1,6 @@
 """The PSF beyond its core that is fixed to the telescope and the detectors: scattered light, diffraction spikes, light spread inside the sensors.
 
-One file per filter ($FORWARD_CALIB_DIR/<camera>/static/psfouter/outer-<band>.fits), nothing in it depends on the exposure.  The PSF fitter copies these HDUs into the
+One file per filter ($FORWARD_CALIB_DIR/<camera>/static/psfouter-v3/outer-<band>.fits), nothing in it depends on the exposure.  The PSF fitter copies these HDUs into the
 PSF file of every exposure (embed), because the wing, the gray part and the cloud light fitted there are what is left over this table and are valid with it only; the
 PSF file is then complete, and the file of the filter is read by the fitter alone (class Outer reads either):
   HALO     R [arcsec], S [1/arcsec^2]: light scattered evenly around the star, on top of the wing of the atmosphere; between rows S R^2.7 is linear in
@@ -27,7 +27,7 @@ PSF file is then complete, and the file of the filter is read by the fitter alon
   GAIACOL  C (Gaia BP-RP), DM: the same quantity as the polynomial of GAIAFLUX, 2.5 log10(flux [nanomaggy]) + G, as a table from -0.3 to 3, from Gaia spectra of
            bright stars; it replaces the polynomial where present (which stops at BP-RP 0.6, and is wrong by up to 0.7 mag for hot stars)
   GAIAFLUX C0..C3: 2.5 log10(flux [nanomaggy] within 3.5 arcsec) + G = polynomial in BP-RP (clipped to BPRPMIN, BPRPMAX)
-The table of the exposures ($FORWARD_CALIB_DIR/<camera>/halo/halo-exposures.fits, one row for every exposure) holds the two parts of the light far from the star
+The table of the exposures (halo-exposures.fits in the same directory, one row for every exposure) holds the two parts of the light far from the star
 that change with the weather and with the dust on the optics; added to all of the above, complete beyond 14 arcsec:
   GRAY     strength of the gray part (light falling as r^-2.1, the same in every filter) over its mean, which HALO contains: (GRAY - 1) x GRAY40 (r / 40)^GRAYPOW
   CLOUD    light scattered by thin cloud within 300 arcsec over the light of the star; profile (1 + (r / x0)^2)^-CLDN, x0 = CLDX0 x wavelength x CLDSIZE
@@ -172,9 +172,10 @@ def exposure_terms(fn, expnum, band, gray=None, cloud=None, size=None):
     if v is None: return None
     x0 = float(h['CLDX0']) * float(h['LAM_' + band.upper()]) * v[2]; n = float(h['CLDN']); area = cloud_area(x0, n)
     return (v[0] - 1.) * float(h['GRAY40']), float(h['GRAYPOW']), v[1] / area, x0, n, float(h['RIN0']), float(h['RIN1'])
-def halo_prior(outer, expnum, band):
+def halo_prior(outer, expnum, band, sky=None):
     """What the raw frames and the exposures around say about the light beyond the core of an exposure, for the joint fit with the rings of its own bright stars (fp_psf6): dict with x = (wing A, light = A r^(-11/3);
     gray part g, in units of the mean one, less 1; cloud c, light within 300 arcsec), cov (3 x 3), and per unit of g and c the light [1/arcsec^2] as functions gray(r), cloud(r); terms(g, c) gives Outer.exp.
+    sky: sky file of the exposure (fp_sky.py), whose light of clouds replaces that of the table: far from the stars it is told from the sky by the fit of the whole field, near them it is not.
     None without a table (halo-exposures.fits) or for outer files that were not made for it (header key JOINT of HALO)."""
     fn = exposure_table(outer)
     if fn is None or not outer.joint: return None
@@ -182,8 +183,14 @@ def halo_prior(outer, expnum, band):
     if len(i) == 0 or 'COVGW' not in T.dtype.names: return None
     t = T[i[0]]; e = [float(t[k]) for k in ('WINGERR', 'GRAYERR', 'CLOUDERR')]; cov = np.diag(np.square(e)); cov[0, 1] = cov[1, 0] = t['COVGW']; cov[0, 2] = cov[2, 0] = t['COVCW']; cov[1, 2] = cov[2, 1] = t['COVCG']
     cov[0, 0] += (.03 * float(t['WING'])) ** 2                    # agreement of the two kinds of data over 222 visits
-    sz = float(t['CLDSIZE']); terms = lambda g, c: exposure_terms(fn, expnum, band, 1. + g, c, sz); a, b = Outer.light_of(terms(1., 0.)), Outer.light_of(terms(0., 1.))
-    return dict(x=np.array([float(t['WING']), float(t['GRAY']) - 1., float(t['CLOUD'])]), cov=cov, gray=a, cloud=b, terms=terms, size=sz, nstar=int(t['NSTAR']))
+    sz = float(t['CLDSIZE']); c0 = float(t['CLOUD'])
+    if sky is not None:
+        k = fitsio.read_header(sky); c = float(k['CLDAMP'])
+        if c > 0: sz = float(k['CLDX0']) / (float(h['CLDX0']) * float(h['LAM_' + band.upper()]))
+        cov[2, :] = cov[:, 2] = 0.; cov[2, 2] = (max(.05 * c, .001)) ** 2; c0 = c
+        cov[1, 1] = max(cov[1, 1], .1 ** 2)          # the gray part is that of the night (dust): it changes little from visit to visit and must not make up for an uneven cloud
+    terms = lambda g, c: exposure_terms(fn, expnum, band, 1. + g, c, sz); a, b = Outer.light_of(terms(1., 0.)), Outer.light_of(terms(0., 1.))
+    return dict(x=np.array([float(t['WING']), float(t['GRAY']) - 1., c0]), cov=cov, gray=a, cloud=b, terms=terms, size=sz, nstar=int(t['NSTAR']))
 def cloud_area(x0, n):
     """Integral of the cloud profile (1 + (r / x0)^2)^-n within 300 arcsec [arcsec^2]."""
     return np.pi * x0 ** 2 / (n - 1.) * (1. - (1. + (300. / x0) ** 2) ** (1. - n))
@@ -227,7 +234,8 @@ def exposure_light_of(outer, psf_fn, band, h):
     return exposure_terms(fn, int(m.group(1)) if m else 0, band, *((float(g), float(h.get('CLDAMP', 0.)), float(h.get('CLDSIZE', 1.))) if g is not None else ()))
 def outer_file(instr, band):
     from legacypipe.forward import fppaths
-    return fppaths.static(instr, 'psfouter', 'outer-%s.fits' % band)
+    # LSSTCam: the tables of psfouter-v3 (2026-12-27, from raw frames, to 700 arcsec, with halo-exposures.fits beside them) where they are; PSF files made with the older ones name their own file
+    new = fppaths.static(instr, 'psfouter-v3', 'outer-%s.fits' % band); return new if os.path.exists(new) else fppaths.static(instr, 'psfouter', 'outer-%s.fits' % band)
 def boresight_up(ha_deg, dec_deg, lat_deg):
     """Position angle [deg] of the zenith at the boresight."""
     h, d, p = np.deg2rad([ha_deg, dec_deg, lat_deg]); return float(np.rad2deg(np.arctan2(np.sin(h), np.tan(p) * np.cos(d) - np.sin(d) * np.cos(h))))
