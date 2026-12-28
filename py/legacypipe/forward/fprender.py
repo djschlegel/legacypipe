@@ -277,7 +277,7 @@ class Calib(object):
         den = np.cos(db_) - Y * np.sin(db_); ra_ = rb_ + np.arctan2(X, den); dec_ = np.arctan(np.cos(ra_ - rb_) * (np.sin(db_) + Y * np.cos(db_)) / den)
         ra, dec = float(np.rad2deg(ra_)), float(np.rad2deg(dec_))
         return xi, eta, ra, dec, self.jacobian(ccd, ra, dec)
-    def outer_static(self, ccd, ra, dec, qE, qN, px, py, window=True, bprp=None, own=True):
+    def outer_static(self, ccd, ra, dec, qE, qN, px, py, window=True, bprp=None, own=True, sed=None):
         """The fixed outer light [flux fraction per pixel] at sky offsets (qE, qN) [arcsec] and pixel offsets (px, py) from a star, coming in
         where the small-scale map goes out (window); 0 without one."""
         if self.outstat is None: return 0.
@@ -286,7 +286,7 @@ class Calib(object):
         tt = field_tel(*gnomonic(ra, dec, *self.outbore), self.outq0); var = self.outstat.fldr is not None or self.outstat.colr is not None
         if not own and self.outstat.other is not None: var, fac = False, 1.
         else: fac = self.outstat.factor(np.hypot(qE, qN), np.hypot(*tt), ccd, bprp) if var else self.outstat.field_factor(np.hypot(*tt), ccd)
-        v = self.outstat.density(qE, qN, up_pa(ra, dec, self.outbore, self.outq0), self.prm[0], self.prm[1], px, py, ccd, tt, fac, own) * self.pix ** 2
+        v = self.outstat.density(qE, qN, up_pa(ra, dec, self.outbore, self.outq0), self.prm[0], self.prm[1], px, py, ccd, tt, fac, own, sed, bprp) * self.pix ** 2
         r2 = np.asarray(qE) ** 2 + np.asarray(qN) ** 2
         if self.outedge: v = v + self.outedge * (np.maximum(r2, 4.) / 16.) ** -3.5                         # edge of the core
         if (var or fac != 1.) and window: v = v + (fac - 1.) * self.ana(r2)          # the wing of the exposure too
@@ -312,7 +312,7 @@ class Calib(object):
             return self.unit_model(0., 0., J, sed[0], dE, dN, g, 0, 0, half, outer=self.pca_outer(xi, eta, sed[0], dE, dN, g), base_taper=True)
         u = self.unit_model(0., 0., J, sed[0], dE, dN, g, 0, 0, half, quad=self.quad_tables(xi, eta), outer=self.outer_map(xi, eta))
         if self.outstat is not None:
-            qy, qx = np.mgrid[-half:half + 1, -half:half + 1].astype(float); u = u + sed[0].sum() * self.outer_static(ccd, ra, dec, J[0, 0] * qx + J[0, 1] * qy, J[1, 0] * qx + J[1, 1] * qy, qx, qy)
+            qy, qx = np.mgrid[-half:half + 1, -half:half + 1].astype(float); u = u + sed[0].sum() * self.outer_static(ccd, ra, dec, J[0, 0] * qx + J[0, 1] * qy, J[1, 0] * qx + J[1, 1] * qy, qx, qy, sed=sed)
         return u
     def centroid_scalars(self, sed=None):
         """Two numbers that give the centroid of a star of this SED relative to the reference star: (A [mas], B [nm]).
@@ -544,7 +544,7 @@ class Calib(object):
         if self.outstat is not None:
             qy, qx = np.mgrid[-half:half + 1, -half:half + 1].astype(float); qx = qx - (x - ix); qy = qy - (y - iy); X_, Y_ = np.deg2rad(xi), np.deg2rad(eta); r0_, d0_ = np.deg2rad(self.rb), np.deg2rad(self.db); den_ = np.cos(d0_) - Y_ * np.sin(d0_)
             a_ = r0_ + np.arctan2(X_, den_); b_ = np.arctan(np.cos(a_ - r0_) * (np.sin(d0_) + Y_ * np.cos(d0_)) / den_)
-            unit = unit + sed[0].sum() * self.outer_static(ccd, float(np.rad2deg(a_)), float(np.rad2deg(b_)), J[0, 0] * qx + J[0, 1] * qy, J[1, 0] * qx + J[1, 1] * qy, qx, qy)
+            unit = unit + sed[0].sum() * self.outer_static(ccd, float(np.rad2deg(a_)), float(np.rad2deg(b_)), J[0, 0] * qx + J[0, 1] * qy, J[1, 0] * qx + J[1, 1] * qy, qx, qy, sed=sed)
         img = flux * unit + sky
         b = self.bf(ccd, unit, flux, sky) if (bf and self.bfamp) else 0.
         qE, qN = self.star_offsets(x, y, J, sed[0], dE, dN, ix, iy, half)

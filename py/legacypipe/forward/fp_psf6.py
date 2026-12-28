@@ -634,7 +634,7 @@ def set_outer(stars):
         if c_ is None or c_[0] != ck:
             ox = (PX - s['fx']).ravel(); oy = (PY - s['fy']).ravel(); J = s['J']; E = J[0, 0] * ox + J[0, 1] * oy; N = J[1, 0] * ox + J[1, 1] * oy; w = outer_window(np.hypot(E, N)); k = np.flatnonzero(w > 0)
             tt = fp_outer.field_tel(s['xi'], s['eta'], q0); fac = O.field_factor(np.hypot(*tt), s['ccd']) if O.fldr is None and O.colr is None else O.factor(np.hypot(E[k], N[k]), np.hypot(*tt), s['ccd'], s.get('bprp'))      # as fprender.outer_static
-            m0 = w[k] * PIX ** 2 * O.density(E[k], N[k], up_pa(s['ra'], s['dec'], (G['rb'], G['db']), q0), fw, be, ox[k], oy[k], s['ccd'], tt, fac)
+            m0 = w[k] * PIX ** 2 * O.density(E[k], N[k], up_pa(s['ra'], s['dec'], (G['rb'], G['db']), q0), fw, be, ox[k], oy[k], s['ccd'], tt, fac, True, (s['wk'], s['lk']) if O.sil is not None else None, s.get('bprp'))
             c_ = s['_mo0'] = (ck, k, m0, w[k], E[k] ** 2 + N[k] ** 2, fac)
         _, k, v, wk_, r2_, fac = c_
         if CTX.get('oedge'): x_ = 16. / r2_; v = v + wk_ * CTX['oedge'] * (x_ * x_ * x_ * np.sqrt(x_))
