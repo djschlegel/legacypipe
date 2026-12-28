@@ -1,6 +1,6 @@
 """The PSF beyond its core that is fixed to the telescope and the detectors: scattered light, diffraction spikes, light spread inside the sensors.
 
-One file per filter ($FORWARD_CALIB_DIR/<camera>/static/psfouter-v3/outer-<band>.fits), nothing in it depends on the exposure.  The PSF fitter copies these HDUs into the
+One file per filter ($FORWARD_CALIB_DIR/<camera>/static/psfouter-v4/outer-<band>.fits), nothing in it depends on the exposure.  The PSF fitter copies these HDUs into the
 PSF file of every exposure (embed), because the wing, the gray part and the cloud light fitted there are what is left over this table and are valid with it only; the
 PSF file is then complete, and the file of the filter is read by the fitter alone (class Outer reads either):
   HALO     R [arcsec], S [1/arcsec^2]: light scattered evenly around the star, on top of the wing of the atmosphere; between rows S R^2.7 is linear in
@@ -309,8 +309,12 @@ def exposure_light_of(outer, psf_fn, band, h):
     return exposure_terms(fn, int(m.group(1)) if m else 0, band, *((float(g), float(h.get('CLDAMP', 0.)), float(h.get('CLDSIZE', 1.))) if g is not None else ()))
 def outer_file(instr, band):
     from legacypipe.forward import fppaths
-    # LSSTCam: the tables of psfouter-v3 (2026-12-27, from raw frames, to 700 arcsec, with halo-exposures.fits beside them) where they are; PSF files made with the older ones name their own file
-    new = fppaths.static(instr, 'psfouter-v3', 'outer-%s.fits' % band); return new if os.path.exists(new) else fppaths.static(instr, 'psfouter', 'outer-%s.fits' % band)
+    # LSSTCam: the newest tables (from raw frames, to 700 arcsec, with halo-exposures.fits beside them; psfouter-v4, 2026-12-28: in y the light spread inside the sensor follows the
+    # spectrum of the star and the direction of the beam; the other filters as in psfouter-v3) where they are; PSF files hold the light they were made with or name their own file
+    for d in ('psfouter-v4', 'psfouter-v3', 'psfouter'):
+        fn = fppaths.static(instr, d, 'outer-%s.fits' % band)
+        if os.path.exists(fn): break
+    return fn
 def boresight_up(ha_deg, dec_deg, lat_deg):
     """Position angle [deg] of the zenith at the boresight."""
     h, d, p = np.deg2rad([ha_deg, dec_deg, lat_deg]); return float(np.rad2deg(np.arctan2(np.sin(h), np.tan(p) * np.cos(d) - np.sin(d) * np.cos(h))))
