@@ -16,6 +16,8 @@ The top-level directories come only from environment variables; the layout below
 optional
   FORWARD_GAIA_VER         number of the Gaia release in FORWARD_GAIA_DIR (default 4)
   FORWARD_DATA_WRITE_DIR   FORWARD_DATA_DIR through a mount that allows writing (ingest of new images); default FORWARD_DATA_DIR
+  FORWARD_RUBIN_DP2_DIR    a complete copy of the Rubin DP2 repository, read where our own zips do not have a visit (at NERSC the copy of
+                           DESC, .../lsst/shared/rubin/rucio/dp2/LSSTCam/runs/DRP/DP2): one FITS file per CCD, the same files as in our zips
   FORWARD_CALIB_ALIASES    other names of FORWARD_CALIB_DIR (other mounts), colon-separated: recognized when a path is
                            stored relative to the calibration root
 
@@ -128,3 +130,19 @@ def rubin_members(zipfn):
     """[(member, detector name, offset, size)] of one visit zip, from the index of its night directory."""
     b = os.path.basename(zipfn)
     return [(x['member'], x.get('detector_name', ''), int(x['offset']), int(x['size'])) for x in read_index(os.path.dirname(zipfn)) if x['zipfile'] == b]
+def rubin_images(visit, release='dp2', product='visit_image'):
+    """{detector name: (file, offset, size)} of the CCD images of a visit: members of our zip if we have the visit, else the files of
+    the DP2 repository under $FORWARD_RUBIN_DP2_DIR (one per CCD, offset 0).  Read with open(file), seek(offset)."""
+    v = int(visit)
+    try: z = rubin_visit_zip(v, release, product)
+    except RuntimeError:
+        d = os.environ.get('FORWARD_RUBIN_DP2_DIR', '').strip()
+        if not d or release != 'dp2': raise
+        out = {}
+        for q in sorted(glob.glob(os.path.join(d, '*', '*', product + '_rewrite', '*', product, str(v)[:8], '?', '*', '%d' % v))):
+            with os.scandir(q) as it:
+                for e in it:
+                    if e.name.endswith('.fits'): n = e.name.split('_%d_' % v)[1].split('_LSSTCam')[0]; out[n] = (e.path, 0, e.stat().st_size)
+        if not out: raise RuntimeError('visit %d is neither in our zips nor under %s' % (v, d))
+        return out
+    return {n: (z, off, size) for _, n, off, size in rubin_members(z)}

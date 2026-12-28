@@ -53,6 +53,11 @@ HALO_RMAX = 60.       # files with the header key RMAX (light measured in raw fr
 HALO_RFULL = 60.      # [arcsec] within this radius the halo is computed in every pixel, farther out every HALO_STEP pixels
 HALO_STEP = 4
 
+def tycho_gaia(vt, bt):
+    '''Gaia G and BP-RP from the magnitudes VT and BT of Tycho-2 (color 0.8 where BT is missing)'''
+    c = np.where(np.isfinite(bt) & (bt > 0), np.clip(bt - vt, -0.3, 2.), 0.8)
+    return vt - 0.02 - 0.27 * c + 0.034 * c**2 - 0.059 * c**3, 1.16 * c - 0.05 * c**2 - 0.01
+
 def forward_halo_model(refs, tim):
     '''
     The light of Gaia stars beyond their PSF stamps on one image: the PSF model of the exposure itself (atmosphere wing, scattered light,
@@ -77,20 +82,28 @@ def forward_halo_model(refs, tim):
         vt, bt = np.asarray(refs.mag_vt, float), np.asarray(refs.mag_bt, float)
         K = np.flatnonzero((G == 0) & np.asarray(refs.istycho, bool) & np.isfinite(vt) & (vt > 0) & (vt < 9.))
         if len(K):
-            c = np.where(np.isfinite(bt[K]) & (bt[K] > 0), np.clip(bt[K] - vt[K], -0.3, 2.), 0.8)
-            bprp[K] = 1.16 * c - 0.05 * c**2 - 0.01
-            flux[K] = cal.outstat.gaia_flux(vt[K] - 0.02 - 0.27 * c + 0.034 * c**2 - 0.059 * c**3, bprp[K])
+            g, bprp[K] = tycho_gaia(vt[K], bt[K])
+            flux[K] = cal.outstat.gaia_flux(g, bprp[K])
             I = np.append(I, K)
     H, W = tim.shape
     halo = np.zeros((H, W), np.float32)
+    # with a sky file (forward/fp_sky.py) the light of clouds, and the halos far from the stars except their spikes, are in the sky already
+    from legacypipe.forward.fpcalib import get_fp_sky
+    sky = get_fp_sky(tim.imobj.expnum)
+    sky = sky if sky is not None and sky.has(ccd) else None
+    exp, spk = cal.outstat.exp, cal.outstat.spk
+    if sky is not None and exp is not None:
+        cal.outstat.exp = (exp[0], exp[1], 0.) + tuple(exp[3:])
     rgrid = np.arange(HALO_R0, max(HALO_RMAX, cal.outstat.rmax) + 0.5, 0.5)
+    # a sky fitted with the halos taken out needs them complete
+    nsig = HALO_NSIG if sky is None else 0.25 * HALO_NSIG
     # along a spike: the slowest decline
     a = np.deg2rad(cal.outstat.ang[0])
     prof = cal.outstat.density(rgrid * np.cos(a), rgrid * np.sin(a), 0., cal.prm[0], cal.prm[1], field=(0., 0.)) * cal.pix**2
     n = 0
     for i in I:
         x, y = cal.radec2pix(ccd, ra[i], dec[i])
-        above = np.flatnonzero(flux[i] * prof > HALO_NSIG * tim.sig1)
+        above = np.flatnonzero(flux[i] * prof > nsig * tim.sig1)
         if len(above) == 0:
             continue
         rmax = rgrid[above[-1]] + 1.
@@ -110,7 +123,15 @@ def forward_halo_model(refs, tim):
             iy, ix = np.nonzero(w > 0)
             v = np.zeros(w.shape, np.float32)
             if len(iy):
-                v[iy, ix] = flux[i] * w[iy, ix] * cal.wings(ccd, xc, yc, dx[0, ix], dy[iy, 0], bprp=bprp[i])
+                l = cal.wings(ccd, xc, yc, dx[0, ix], dy[iy, 0], bprp=bprp[i])
+                if sky is not None:
+                    f = sky.far_weight(rr[iy, ix])
+                    k = f > 0
+                    if np.any(k):
+                        cal.outstat.spk = (0., 0.)
+                        l[k] -= f[k] * cal.wings(ccd, xc, yc, dx[0, ix[k]], dy[iy[k], 0], bprp=bprp[i])
+                        cal.outstat.spk = spk
+                v[iy, ix] = flux[i] * w[iy, ix] * l
             return v
         near = int(HALO_RFULL / cal.pix)
         if pr <= 1.5 * near:
@@ -132,6 +153,7 @@ def forward_halo_model(refs, tim):
                 F[y0 - ylo:y1 - ylo, x0 - xlo:x1 - xlo] = light(np.arange(x0, x1), np.arange(y0, y1))
             halo[ylo:yhi, xlo:xhi] += F
         n += 1
+    cal.outstat.exp, cal.outstat.spk = exp, spk
     info('Halos of %i Gaia stars (G < %.0f) subtracted from expnum %i %s' % (n, HALO_GMAX, tim.imobj.expnum, ccd))
     return halo
 

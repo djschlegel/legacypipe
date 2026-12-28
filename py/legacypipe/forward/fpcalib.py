@@ -706,6 +706,19 @@ class ImCal(object):
         Wx = self._weights(int(r['NX']), b, x0, w, P.shape[1])
         return Wy.dot(P).dot(Wx.T)
 
+_skies = {}
+def get_fp_sky(expnum):
+    '''The sky file of an LSSTCam exposure (fp_sky.Sky; sky/<night>/sky-<expnum>.fits of a run directory), or None: Rubin's own sky subtraction is kept then.'''
+    dirs = run_dirs()
+    if not dirs:
+        return None
+    key = (tuple(dirs), int(expnum))
+    if key not in _skies:
+        from legacypipe.forward.fp_sky import Sky
+        d, p = _find_in_runs('sky', expnum)
+        _skies[key] = Sky(p) if p else None
+    return _skies[key]
+
 def get_imcal(expnum):
     '''The ImCal of an exposure (imcal/<night>/imcal-<expnum>.fits of a run directory, see run_dirs), or None.'''
     dirs = run_dirs()

@@ -1,0 +1,217 @@
+"""The sky of an LSSTCam exposure, fitted over the whole focal plane together with the light of bright stars.
+
+    python -m legacypipe.forward.fp_sky --psf-run RUN [--run RUN] [--nproc N] VISIT ...      ->  $FORWARD_CALIB_DIR/lsstcam/<run>/sky/<night>/sky-<visit>.fits
+
+Units: electrons per pixel after gain, linearity and flat field (the images as Rubin delivers them, without their flux scale).  Rubin subtracted a polynomial of order 6 from
+every CCD; it is stored with the image and is added back first, so that the light of halos that went into it returns.  What is then fitted, in bins of 128 x 128 pixels:
+
+    sky = LEVEL x [ PATTERN(set of flats) x polynomial of order 8 over the focal plane + 4 templates ] + light scattered by clouds + smooth rest
+
+  halos of stars   not fitted here: taken out first, with the PSF file of the exposure (wing, static halo, gray part), for Gaia stars G < 15 up to 2.2 deg from the
+                   field center, and Tycho-2 stars that Gaia does not have
+  PATTERN, TEMPLATE  from static/sky/sky-templates-<band>.fits.  They belong to the flats that the images were divided by: the set is found by the name of the flat in the header of the
+                   image, and an unknown flat is an error
+  clouds           light of all those stars times c (1 + (r / x0)^2)^-1.24, x0 and c fitted (0 where the fit does not get better).  It is so wide that it cannot be told from
+                   sky near one star.  It replaces the cloud light of the PSF file (CLDAMP): with a sky file, that is not to be subtracted
+  smooth rest      what the templates leave, averaged with a Gaussian of 8 mm (2.7 arcmin) sigma over the focal plane (4 mm where the sky has finer streaks), CCD borders ignored, outliers and the surroundings of stars left out
+
+The file has everything a reader needs:
+  DELTA   [nJy per pixel] what to add to the pixels of the visit image as delivered, to have our sky subtracted in place of Rubin's, and the halos of all stars beyond 90 to 150 arcsec from
+          the star, without their spikes (far_weight); nodes every 1/64 of the CCD, first and last pixel included
+  SKY     [electron per pixel] our sky with the light of clouds, at the centers of the bins; CLOUD: the part made by clouds
+  REST    [electron per pixel] the smooth rest, part of SKY
+  RESID   [electron per pixel] medians of the bins less halos and SKY; NaN where nothing was measured
+  CCDS    CCDNAME; X0, Y0 [mm] focal-plane position of bin (0, 0); NJYPERE flux scale (median); RESMED, RESRMS [electron]; FGOOD share of bins used
+  COEF    the fitted numbers
+Only numpy, scipy, astropy and fitsio."""
+import os, sys, io, json, argparse, numpy as np
+from legacypipe.forward import fppaths
+BIN, NB, FINE, NODES = 128, 31, 8, 65
+GMAX, RMAX_STARS = 15., 2.25              # stars whose halos are taken out; [deg] distance from the field center
+PW = 1.24                                 # slope of the light scattered by clouds
+X0S = np.array([70., 100, 140, 190, 250, 320, 410, 520, 660, 850, 1100])      # [arcsec] scales tried
+FAR = (90., 150.)                         # [arcsec] beyond these radii the light of halos is in the sky file (it is smooth there, and stars far outside a brick are included)
+X0MAX = 800.                              # [arcsec] a wider halo cannot be told from sky, and the smooth rest describes it
+SMOOTH, FINER, PRIOR = 8., 4., 6.                    # [mm] sigma of the smooth rest, and that for skies with finer structure (thin streaks of cloud); bins that pull it to zero
+HALOMAX = 0.04                            # bins where the halos are more than this share of the sky are not used in the fit
+def templates_file(band): return fppaths.static('lsstcam', 'sky', 'sky-templates-%s.fits' % band)
+
+# ---- the image as delivered, and back to the full sky
+class Part(io.RawIOBase):
+    """A member of a stored zip (or a whole file) as a file of its own, read where needed only."""
+    def __init__(self, fn, off, size): self.f = open(fn, 'rb'); self.o, self.n, self.p = off, size, 0
+    def readable(self): return True
+    def seekable(self): return True
+    def seek(self, k, w=0): self.p = (0, self.p, self.n)[w] + k; return self.p
+    def tell(self): return self.p
+    def readinto(self, b): self.f.seek(self.o + self.p); q = self.f.read(min(len(b), max(self.n - self.p, 0))); b[:len(q)] = q; self.p += len(q); return len(q)
+    def close(self): self.f.close(); super().close()
+def field(o, y, x):
+    """A bounded field of the JSON tree of a visit image on the grid of pixel coordinates y, x (0-indexed)."""
+    t = o.get('field_type')
+    if t == 'CHEBYSHEV':
+        b = o['bounds']; u = lambda v, q: 2. * (v + .5 - b[q]['start']) / (b[q]['stop'] - b[q]['start']) - 1.; return np.polynomial.chebyshev.chebgrid2d(u(y, 'y'), u(x, 'x'), np.array(o['coefficients']['data'], float))
+    if 'operands' in o: P = [field(q, y, x) for q in o['operands']]; return np.sum(P, 0) if t == 'SUM' else np.prod(P, 0)
+    raise ValueError('field type %s' % t)
+class Delivered(object):
+    """IMAGE [nJy], MASK (True: flagged for any reason, detected sources included), scale(y, x) [nJy per electron], poly(y, x) [electron]: the sky that Rubin subtracted; flat: name of its flat."""
+    def __init__(self, entry, pixels=True):
+        from astropy.io import fits
+        F = fits.open(io.BufferedReader(Part(*entry), 1 << 20), lazy_load_hdus=True); h0 = F[0].header
+        if pixels: self.img = np.ascontiguousarray(np.asarray(F['IMAGE'].data, np.float32)); m = np.asarray(F['MASK'].data); self.bad = m.any(-1) if m.ndim == 3 else m != 0
+        h1 = F['IMAGE'].header; self.cal = {k.replace('LSST CALIB RUN ', ''): str(h[k]) for h in (h0, h1) for k in h if 'CALIB RUN' in k}; self.flat = self.cal.get('FLAT', '')
+        J = json.loads(bytes(F['JSON'].data['JSON'][0]).decode()); self.shape = tuple(J['image']['data']['value']['shape']); self.scale = lambda y, x: field(J['photometric_scaling'], y, x); self.poly = lambda y, x: np.sum([field(q, y, x) for q in J['backgrounds']['fields']['subtracted']['operands']], 0); F.close()
+def medians(I, bad, b, need=.5):
+    """Medians of the good pixels in b x b bins; NaN with less than `need` of them."""
+    h, w = I.shape[0] // b, I.shape[1] // b; A = np.where(bad | ~np.isfinite(I), np.inf, I)[:h * b, :w * b].reshape(h, b, w, b).transpose(0, 2, 1, 3).reshape(h, w, b * b); A.sort(-1); n = np.isfinite(A).sum(-1); g = lambda k: np.take_along_axis(A, np.clip(k, 0, b * b - 1)[..., None], -1)[..., 0]; return np.where(n >= max(need * b * b, 1), .5 * (g((n - 1) // 2) + g(n // 2)), np.nan)
+
+# ---- stars
+def _tan(ra, de, r0, d0):
+    a = np.deg2rad(np.asarray(ra) - r0); d = np.deg2rad(de); e = np.deg2rad(d0); q = np.sin(e) * np.sin(d) + np.cos(e) * np.cos(d) * np.cos(a); s = np.rad2deg(3600.); return s * np.cos(d) * np.sin(a) / q, s * (np.cos(e) * np.sin(d) - np.sin(e) * np.cos(d) * np.cos(a)) / q
+def stars(cal, mjd):
+    """RA, Dec at the epoch, G, BP-RP, flux [nJy] within 3.5 arcsec, position [arcsec] from the boresight: Gaia, and Tycho-2 where Gaia has no star."""
+    import healpy as hp; from legacypipe.forward import fp_distort; from legacypipe.halos import tycho_gaia
+    r0, d0 = cal.outbore; keep = fp_distort.gaia_astrom_ok; fp_distort.gaia_astrom_ok = lambda a, *k: np.ones(len(a), bool)      # light, not astrometry: every star counts
+    try: g = [fp_distort.gaia_read_pix(int(p), ['SOURCE_ID', 'RA', 'DEC', 'PMRA', 'PMDEC', 'PARALLAX', 'REF_EPOCH', 'PHOT_G_MEAN_MAG', 'BP_RP'], GMAX) for p in hp.query_disc(32, hp.ang2vec(r0, d0, lonlat=True), np.deg2rad(RMAX_STARS), inclusive=True, nest=True)]
+    finally: fp_distort.gaia_astrom_ok = keep
+    c = lambda k: np.concatenate([np.array(t[k], float) for t in g]); z = lambda k: np.nan_to_num(c(k)); ra, de = fp_distort.gaia_epoch(c('RA'), c('DEC'), z('PMRA'), z('PMDEC'), z('PARALLAX'), c('REF_EPOCH'), mjd); G, col = c('PHOT_G_MEAN_MAG'), c('BP_RP'); d = os.environ.get('TYCHO2_KD_DIR', ''); n = 0
+    if d and os.path.exists(d + '/tycho2.kd.fits'):
+        import fitsio
+        T = fitsio.FITS(d + '/tycho2.kd.fits')[1]; T = T[T.where('MAG_VT > 0 && MAG_VT < 9 && DEC > %f && DEC < %f' % (d0 - RMAX_STARS, d0 + RMAX_STARS))]; T = T[np.hypot(((T['RA'] - r0 + 180) % 360 - 180) * np.cos(np.deg2rad(d0)), T['DEC'] - d0) < RMAX_STARS]
+        b = G < 10.; near = np.array([np.any(np.hypot((ra[b] - t['RA']) * np.cos(np.deg2rad(t['DEC'])), de[b] - t['DEC']) * 3600 < 8.) for t in T], bool); T = T[~near]; n = len(T)
+        if n: g_, c_ = tycho_gaia(T['MAG_VT'].astype(float), T['MAG_BT'].astype(float)); ra, de, G, col = np.append(ra, T['RA']), np.append(de, T['DEC']), np.append(G, g_), np.append(col, c_)
+    k = G < GMAX; ra, de, G, col = ra[k], de[k], G[k], col[k]; f = 3631. * cal.outstat.gaia_flux(G, col); f[~np.isfinite(f)] = 0.; x, y = _tan(ra, de, r0, d0); return dict(ra=ra, dec=de, G=G, col=col, flux=f, x=x, y=y, ntycho=n)
+def reach(G): return np.where(G < 5, 2700., np.where(G < 6.5, 1500., np.where(G < 8, 900., np.where(G < 11, 400., 150.))))
+def far_weight(r):
+    """Share of the light of a halo at r [arcsec] that the sky file takes out; the rest, and the spikes at every distance, are left to the reader (halos.forward_halo_model)."""
+    t = np.clip((np.asarray(r, float) - FAR[0]) / (FAR[1] - FAR[0]), 0., 1.); return t * t * (3. - 2. * t)
+def halo_map(cal, n, S, shape, gy, gx, rin=5., far=False):
+    """Light of the halos on one CCD [nJy per pixel] at pixels gy, gx (increasing), without the light of clouds, and the distance to the stars in units of a radius that grows with brightness.
+    far: only the part that far_weight gives to the sky file, without spikes."""
+    h, w = shape; H = np.zeros((len(gy), len(gx))); near = np.full(H.shape, 1e9, np.float32); ex = cal.outstat.exp; cal.outstat.exp = None if ex is None else (ex[0], ex[1], 0.) + tuple(ex[3:]); spk = cal.outstat.spk
+    if far: cal.outstat.spk = (0., 0.); rin = FAR[0]
+    try:
+        _, _, r0, d0, _ = cal.pixel_geometry(n, w / 2., h / 2.); cx, cy = _tan(r0, d0, *cal.outbore); lim = reach(S['G'])
+        for i in np.flatnonzero(np.hypot(S['x'] - cx, S['y'] - cy) < lim + 600.):
+            x, y = cal.radec2pix(n, S['ra'][i], S['dec'][i]); l = lim[i] / cal.pix
+            if not np.isfinite(x + y): continue
+            j, k = slice(*np.searchsorted(gx, [x - l, x + l])), slice(*np.searchsorted(gy, [y - l, y + l])); dx, dy = np.meshgrid(gx[j] - x, gy[k] - y); r = np.hypot(dx, dy) * cal.pix
+            if S['G'][i] < 13.5 and r.size: near[k, j] = np.minimum(near[k, j], r / (12. * 10 ** (.08 * (12. - min(S['G'][i], 12.)))))
+            q = (r < lim[i]) & (r > rin)
+            if q.any(): v = cal.wings(n, min(max(x, 0.), w - 1.), min(max(y, 0.), h - 1.), dx[q], dy[q], bprp=S['col'][i]); H[k, j][q] += S['flux'][i] * np.where(np.isfinite(v), v, 0.) * np.clip((lim[i] - r[q]) / (.2 * lim[i]), 0., 1.) * (far_weight(r[q]) if far else 1.)
+    finally: cal.outstat.exp = ex; cal.outstat.spk = spk
+    return H, near
+class CloudLight(object):
+    """Light of the stars spread by (1 + (r / x0)^2)^-PW [flux unit of the stars per arcsec^2 at strength 1], by Fourier transforms on a grid of 12 arcsec."""
+    def __init__(self, x, y, f, cell=12., half=11000.):
+        self.c, self.h = cell, half; n = self.n = int(2 * half / cell); A = np.zeros((n, n)); u, v = (np.asarray(x) + half) / cell - .5, (np.asarray(y) + half) / cell - .5; i, j = np.floor(u).astype(int), np.floor(v).astype(int); ok = (i >= 0) & (j >= 0) & (i < n - 1) & (j < n - 1); i, j, a, b, f = i[ok], j[ok], (u - i)[ok], (v - j)[ok], np.asarray(f)[ok]
+        for di, dj, q in ((0, 0, (1 - a) * (1 - b)), (1, 0, a * (1 - b)), (0, 1, (1 - a) * b), (1, 1, a * b)): np.add.at(A, (j + dj, i + di), f * q)
+        self.F = np.fft.rfft2(A, (2 * n, 2 * n)); t = np.minimum(np.arange(2 * n), 2 * n - np.arange(2 * n)) * cell; self.r2 = t[:, None] ** 2 + t[None] ** 2
+    def __call__(self, x0, X, Y):
+        from scipy.ndimage import map_coordinates
+        K = np.where(self.r2 < 9000. ** 2, (1. + self.r2 / x0 ** 2) ** -PW, 0.); M = np.fft.irfft2(self.F * np.fft.rfft2(K), (2 * self.n, 2 * self.n))[:self.n, :self.n]; return map_coordinates(M, [(np.asarray(Y) + self.h) / self.c - .5, (np.asarray(X) + self.h) / self.c - .5], order=3)
+
+# ---- one exposure
+def _ccd(n):
+    cal, im, S = _G; D = Delivered(im[n]); h, w = D.shape; gy, gx = [(np.arange(k // FINE) + .5) * FINE - .5 for k in (h, w)]; H, near = halo_map(cal, n, S, (h, w), gy, gx); sc = D.scale(gy, gx); R = (medians(D.img, D.bad, FINE) - H) / sc; R[near < .6] = np.nan; m = NB * BIN // FINE; k = BIN // FINE
+    def blocks(A, fill): B = np.full((m, m), fill, float); q = A[:m, :m]; B[:q.shape[0], :q.shape[1]] = q; return B.reshape(NB, k, NB, k).transpose(0, 2, 1, 3).reshape(NB, NB, -1)
+    T = blocks(R + D.poly(gy, gx), np.nan); fr = np.isfinite(T).mean(-1); C = np.nanmedian(T, -1); C[fr < .1] = np.nan; b = (np.arange(NB) + .5) * BIN - .5
+    geo = np.array([[cal.pixel_geometry(n, x, y)[2:4] for x in b[::5]] for y in b[::5]]); X, Y = _tan(geo[..., 0], geo[..., 1], *cal.outbore); from scipy.interpolate import RectBivariateSpline as RS; up = lambda A: RS(b[::5], b[::5], A, kx=3, ky=3)(b, b)
+    ny, nx = np.linspace(0, h - 1, NODES), np.linspace(0, w - 1, NODES); return dict(n=n, C=C, fr=fr, near=np.median(blocks(near, 1e9), -1), H=np.median(blocks(H / sc, 0.), -1), X=up(X), Y=up(Y), sc=float(np.median(sc)), scn=D.scale(ny, nx), polyn=D.poly(ny, nx), far=halo_map(cal, n, S, (h, w), ny, nx, far=True)[0], shape=(h, w), flat=D.flat, cal=D.cal)
+def _safe(n):
+    try: return _ccd(n)
+    except Exception as e: return dict(n=n, error=repr(e)[:200])
+def robust(M, y, it=8, cut=4.):
+    w = np.isfinite(y); nrm = np.sqrt((M ** 2).mean(1)); M = M / nrm[:, None]
+    for _ in range(it): A = M[:, w]; H = A @ A.T; p = np.linalg.solve(H + 1e-10 * np.trace(H) / len(H) * np.eye(len(H)), A @ y[w]); e = y - p @ M; s = 1.4826 * np.nanmedian(np.abs(e[w])); w = np.abs(e) < cut * s
+    return p / nrm, e, s
+def polynomial(X, Y, d): return np.array([X ** i * Y ** j for i in range(d + 1) for j in range(d + 1 - i)]).reshape(-1, X.size)
+class Templates(object):
+    def __init__(self, fn, flat=None, names=None):
+        from astropy.io import fits
+        with fits.open(fn) as F:
+            self.h = F[0].header; self.name = [str(x).strip() for x in F['CCDS'].data['CCDNAME']]; T = F['SETS'].data; s = [i for i, r in enumerate(T) if flat is None or flat in str(r['FLAT'])]
+            if len(s) != 1: raise RuntimeError('%s has no pattern for the flat %s: make templates for it' % (fn, flat))
+            self.set = int(T['SET'][s[0]]); P = F['PATTERN'].data[s[0]].astype(float); T_ = F['TEMPLATE'].data.astype(float); x0, y0 = F['CCDS'].data['X0'], F['CCDS'].data['Y0']
+        d = np.arange(NB) * BIN * .01; self.x0, self.y0 = x0, y0; self.Xmm = (x0[:, None, None] + d[None, None, :]) * np.ones((1, NB, 1)); self.Ymm = (y0[:, None, None] + d[None, :, None]) * np.ones((1, 1, NB)); self.P, self.T = _fill(P), np.array([_fill(t) for t in T_]); self.order = int(self.h['ORDER'])
+    def basis(self): n = self.P.size; u = float(self.h['XYUNIT']); return np.concatenate([polynomial(self.Xmm / u, self.Ymm / u, self.order) * self.P.ravel(), self.T.reshape(len(self.T), n)])
+def _fill(A):
+    """Bins without a value get that of the nearest bin of the same CCD."""
+    from scipy.ndimage import distance_transform_edt
+    A = A.copy()
+    for a in A:
+        b = ~np.isfinite(a)
+        if b.any() and not b.all(): i = distance_transform_edt(b, return_distances=False, return_indices=True); a[:] = a[tuple(i)]
+    return np.nan_to_num(A, nan=1.)
+def smooth(E, X, Y, sig=SMOOTH, prior=PRIOR, cell=1.28):
+    """Gaussian average of the finite values of E at focal-plane positions X, Y [mm], drawn to zero where there are few; outliers left out."""
+    from scipy.ndimage import gaussian_filter, map_coordinates
+    s = 1.4826 * np.nanmedian(np.abs(E)); k = np.abs(E) < 4. * s; i, j = [np.rint((q + 340.) / cell).astype(int) for q in (X, Y)]; n = int(680 / cell); W, V = np.zeros((n, n)), np.zeros((n, n)); np.add.at(W, (j[k], i[k]), 1.); np.add.at(V, (j[k], i[k]), E[k]); a = 2. * np.pi * (sig / cell) ** 2; W, V = [gaussian_filter(q, sig / cell) * a for q in (W, V)]; return map_coordinates(V / (W + prior), [(Y + 340.) / cell, (X + 340.) / cell], order=1)
+def smoothing(E, X, Y):
+    """Width of the smooth rest: the finer one only where it predicts blocks of 4 x 4 bins that were left out clearly better (by a quarter in scatter)."""
+    b = np.repeat(np.repeat(np.random.default_rng(1).random((len(E), 8, 8)) < .2, 4, 1), 4, 2)[:, :NB, :NB]; T = np.where(b, np.nan, E); a, c = [np.nanmedian(np.abs((E - smooth(T, X, Y, s))[b])) for s in (SMOOTH, FINER)]; return FINER if c < .75 * a else SMOOTH
+def fit(visit, psf_run, nproc=8, templates=None, rest=True, only=None):
+    """All numbers of one exposure (dict); see main() for the file."""
+    global _G
+    from multiprocessing import get_context; from legacypipe.forward import fprender
+    pf = fppaths.find_product(fppaths.run_dir('lsstcam', psf_run), 'psf', visit); af = fppaths.find_product(fppaths.run_dir('lsstcam', psf_run), 'astrom', visit)
+    if pf is None or af is None: raise RuntimeError('no PSF or astrometry file of visit %d in run %s' % (visit, psf_run))
+    cal = fprender.Calib(pf, af); im = fppaths.rubin_images(visit); S = stars(cal, _mjd(im)); _G = (cal, im, S); names = [n for n in sorted(im) if n in cal.ic and (only is None or n in only)]
+    with get_context('fork').Pool(nproc) as p: R = p.map(_safe, names, chunksize=1)
+    err = [r for r in R if 'error' in r]; R = {r['n']: r for r in R if 'error' not in r}; flats = set(r['flat'] for r in R.values())
+    if len(flats) != 1: raise RuntimeError('visit %d: %d different flats' % (visit, len(flats)))
+    T = Templates(templates.replace('{band}', cal.band) if templates else templates_file(cal.band), flats.pop()); new = [n for n in R if n not in T.name]; nan = np.full((NB, NB), np.nan); get = lambda k, d=nan: np.array([R[n][k] if n in R else d for n in T.name]); C, near, H, fr = get('C'), get('near'), get('H'), get('fr'); X, Y = get('X'), get('Y'); sc = get('sc', np.nan); lev = np.nanmedian(C)
+    use = np.isfinite(C) & (fr >= .3) & (near >= 1.) & (H < HALOMAX * lev); y = np.where(use, C / lev, np.nan).ravel(); B = T.basis(); p, e, s0 = robust(B, y); ok = np.abs(e) < 8. * s0; cl = CloudLight(S['x'], S['y'], S['flux'] * cal.pix ** 2); seen = np.isfinite(X) & np.isfinite(sc)[:, None, None]
+    def cloud(x0): q = np.zeros(C.shape); q[seen] = cl(x0, X[seen], Y[seen]) / np.broadcast_to(sc[:, None, None], C.shape)[seen] / lev; return q
+    def score(x0): q = cloud(x0); c, d, _ = robust(np.concatenate([B, q.ravel()[None]]), np.where(ok, y, np.nan)); return np.nanmean(np.minimum(np.abs(d[ok]) / s0, 4.) ** 2), c, d, q
+    base = np.nanmean(np.minimum(np.abs(e[ok]) / s0, 4.) ** 2); Q = [score(x) for x in X0S]; c2 = np.array([q[0] for q in Q]); j = int(np.argmin(c2)); x0 = X0S[j]
+    if 0 < j < len(X0S) - 1: l = np.log(X0S[j - 1:j + 2]); a = np.polyfit(l - l[1], c2[j - 1:j + 2], 2); x0 = float(np.exp(l[1] + np.clip(-a[1] / 2. / a[0], l[0] - l[1], l[2] - l[1]))) if a[0] > 0 else x0
+    best = score(x0); amp = float(best[1][-1]); area = np.pi * x0 ** 2 / (PW - 1.) * (1. - (1. + (300. / x0) ** 2) ** (1. - PW)); cld = dict(amp=0., x0=0., light=0., chi2=float(best[0] / base), scales=c2 / base); cmap = np.zeros(C.shape); pc = p
+    if amp > 0 and best[0] < .97 * base and amp * area > .003 and x0 < X0MAX: cld.update(amp=amp, x0=float(x0), light=amp * area); cmap = amp * best[3]; pc = best[1][:-1]; e = best[2]
+    M = (pc @ B).reshape(C.shape); E = np.where(use, (C / lev - M - cmap), np.nan); sig = smoothing(E, T.Xmm, T.Ymm); G = smooth(E, T.Xmm, T.Ymm, sig) if rest else 0. * M; sky = M + G + cmap; E = E - G if rest else E
+    return dict(visit=visit, band=cal.band, names=T.name, R=R, T=T, level=lev, coef=pc, cloud=cld, sigma=sig if rest else 0., sky=lev * sky, cmap=lev * cmap, rest=lev * G, resid=lev * np.where(np.isfinite(C) & (near >= .6), C / lev - sky, np.nan), used=use, halo=H, near=near, sc=sc, errors=err, unknown=new, nstar=len(S['G']), ntycho=S['ntycho'], bins=E, shapes=get('shape', (0, 0)), psf=pf, S=S, X=X, Y=Y)
+def _mjd(im):
+    from astropy.io import fits
+    F = fits.open(io.BufferedReader(Part(*im[sorted(im)[0]]), 1 << 20), lazy_load_hdus=True); h = F[1].header; h0 = F[0].header
+    for q in (h, h0):
+        for k in ('MJD-AVG', 'MJD-MID', 'MJD'):
+            if k in q: return float(q[k])
+        for k in ('DATE-AVG', 'DATE-OBS'):
+            if k in q: from astropy.time import Time; return float(Time(str(q[k])).mjd)
+    raise RuntimeError('no date in the image header')
+def write(A, fn):
+    from astropy.io import fits; from astropy.table import Table; from scipy.interpolate import RectBivariateSpline as RS
+    b = (np.arange(NB) + .5) * BIN - .5; DL = np.zeros((len(A['names']), NODES, NODES), np.float32)
+    for i, n in enumerate(A['names']):
+        if n in A['R']: r = A['R'][n]; h, w = r['shape']; DL[i] = r['scn'] * (r['polyn'] - _at(RS(b, b, A['sky'][i], kx=3, ky=3), np.linspace(0, h - 1, NODES), np.linspace(0, w - 1, NODES), b)) - r['far']
+    P = fits.PrimaryHDU(); h = P.header; c = A['cloud']
+    for k, v, t in (('INSTRUME', 'LSSTCam', ''), ('EXPNUM', A['visit'], 'visit'), ('BAND', A['band'], ''), ('LEVEL', float(A['level']), '[electron/pixel] median sky'), ('SCATTER', float(148.26 * np.nanmedian(np.abs(A['bins']))), '[percent of the sky] left over, bins of 128 pixels'), ('CLDAMP', c['light'], 'light scattered by cloud within 300 arcsec / light of the star; 0: no halo of clouds found'), ('CLDX0', c['x0'], '[arcsec] its profile is (1 + (r / CLDX0)^2)^-CLDN'), ('CLDN', PW, 'its power'), ('CLDPEAK', c['amp'], '[1/arcsec2] its value at r = 0'), ('CLDCHI2', c['chi2'], 'chi2 with / without light of clouds'), ('FLATSET', A['T'].set, 'pattern used: row of SETS of the templates file'), ('NSTAR', A['nstar'], 'stars whose halos were taken out (G < 15)'), ('NTYCHO', A['ntycho'], 'of these from Tycho-2'), ('SMOOTH', A['sigma'], '[mm] sigma of the smooth rest'), ('FARR0', FAR[0], '[arcsec] DELTA takes out halos from here on (0) ...'), ('FARR1', FAR[1], '[arcsec] ... to here (all), without spikes'), ('NERROR', len(A['errors']), 'CCDs that could not be read'), ('PSFFILE', fppaths.relpath(A['psf']), 'its halos were taken out')): h[k] = (v, t)
+    H = [P]
+    for nm, D, u, t in (('DELTA', DL, 'nJy', 'add to the pixels as delivered: Rubin sky out, our sky and the far light of halos subtracted; 65 x 65 nodes evenly spaced from the first to the last pixel'), ('SKY', A['sky'], 'electron', 'our sky, light of clouds included, at pixel 63.5 + 128 i'), ('CLOUD', A['cmap'], 'electron', 'the part of SKY that clouds scatter'), ('REST', A['rest'], 'electron', 'the part of SKY that the templates do not describe, smoothed'), ('RESID', A['resid'], 'electron', 'bins less halos and SKY')): q = fits.ImageHDU(np.asarray(D, np.float32), name=nm); q.header['BUNIT'] = (u, 'per pixel'); q.header['COMMENT'] = 'axes: x, y, CCD (table CCDS).  ' + t; H.append(q)
+    med = np.nanmedian(A['resid'].reshape(len(DL), -1), 1); rms = 1.4826 * np.nanmedian(np.abs(A['resid'].reshape(len(DL), -1) - med[:, None]), 1)
+    t = Table(dict(CCDNAME=A['names'], X0=np.asarray(A['T'].x0, float), Y0=np.asarray(A['T'].y0, float), NJYPERE=A['sc'], RESMED=med.astype(np.float32), RESRMS=rms.astype(np.float32), FGOOD=A['used'].mean((1, 2)).astype(np.float32), WIDTH=np.array(A['shapes'])[:, 1].astype(np.int32), HEIGHT=np.array(A['shapes'])[:, 0].astype(np.int32)), units=dict(X0='mm', Y0='mm', NJYPERE='nJy/electron', RESMED='electron', RESRMS='electron')); q = fits.table_to_hdu(t); q.name = 'CCDS'; H.append(q)
+    d = A['T'].order; nm = ['X%dY%d' % (i, j) for i in range(d + 1) for j in range(d + 1 - i)]; nm += ['TEMPLATE%d' % (k + 1) for k in range(len(A['coef']) - len(nm))]; q = fits.table_to_hdu(Table(dict(NAME=nm, VALUE=A['coef']))); q.name = 'COEF'; q.header['COMMENT'] = 'in units of LEVEL; X, Y are focal-plane mm / 330'; H.append(q); fits.HDUList(H).writeto(fn, overwrite=True)
+def _at(S, y, x, b):
+    """Spline S with nodes b evaluated at y, x; outside the nodes it goes on linearly."""
+    yc, xc = np.clip(y, b[0], b[-1]), np.clip(x, b[0], b[-1]); return S(yc, xc) + S(yc, xc, dx=1) * (y - yc)[:, None] + S(yc, xc, dy=1) * (x - xc)[None]
+class Sky(object):
+    """The sky file of an exposure, for readers."""
+    def __init__(self, fn):
+        from astropy.io import fits
+        with fits.open(fn) as F: self.h = dict(F[0].header); self.delta = F['DELTA'].data.astype(float); t = F['CCDS'].data; self.ic = {str(n).strip(): i for i, n in enumerate(t['CCDNAME'])}; self.size = [(int(a), int(b)) for a, b in zip(t['HEIGHT'], t['WIDTH'])]
+    def far_weight(self, r): return far_weight(r)
+    def has(self, ccd): i = self.ic.get(ccd.strip()); return i is not None and self.size[i][0] > 0
+    def delta_image(self, ccd, x0=0, x1=None, y0=0, y1=None):
+        """[nJy per pixel] to add to pixels x0..x1-1, y0..y1-1 of the visit image as delivered."""
+        from scipy.interpolate import RectBivariateSpline as RS
+        i = self.ic[ccd.strip()]; h, w = self.size[i]; x1, y1 = w if x1 is None else x1, h if y1 is None else y1; return RS(np.linspace(0, h - 1, NODES), np.linspace(0, w - 1, NODES), self.delta[i], kx=3, ky=3)(np.arange(y0, y1), np.arange(x0, x1)).astype(np.float32)
+def sky_file(run, visit): return fppaths.find_product(fppaths.run_dir('lsstcam', run), 'sky', visit)
+def main():
+    from legacypipe.forward import provenance
+    p = argparse.ArgumentParser(description='sky of LSSTCam exposures'); p.add_argument('visits', type=int, nargs='+'); p.add_argument('--psf-run', required=True, help='run directory of the PSF and astrometry files'); p.add_argument('--run', help='run directory of the output (default: that of the PSF files)'); p.add_argument('--templates', help='templates file, {band} for the filter; default static/sky'); p.add_argument('--nproc', type=int, default=8); p.add_argument('--no-rest', action='store_true', help='templates only, without the smooth rest'); a = p.parse_args(); provenance.begin(a); import time
+    for v in a.visits:
+        provenance.item(); t0 = time.time()
+        try:
+            A = fit(v, a.psf_run, a.nproc, a.templates, not a.no_rest); fn = fppaths.product('lsstcam', a.run or a.psf_run, 'sky', v, fppaths.night_of('lsstcam', v), mkdir=True); t = fn + '.part'; write(A, t); provenance.stamp(t, fn); os.chmod(t, 0o640); os.replace(t, fn); c = A['cloud']; print('%d %s sky %.0f e; left over %.3f%% of the sky; clouds: %s; smoothed over %g mm; CCDs without data %d; %.0f s' % (v, A['band'], A['level'], 148.26 * np.nanmedian(np.abs(A['bins'])), 'light within 300" %.4f, scale %.0f"' % (c['light'], c['x0']) if c['light'] else 'none', A['sigma'], len(A['errors']), time.time() - t0), flush=True)
+        except Exception as e: import traceback; print('%d failed: %s' % (v, traceback.format_exc()[-600:]), flush=True)
+if __name__ == '__main__': main()

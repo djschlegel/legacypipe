@@ -18,6 +18,10 @@ directory $FORWARD_CALIB_DIR/lsstcam/<run> ($LEGACYPIPE_FORWARD_RUN=lsstcam=<run
   astrom/<night>/astrom-<visit>.fits  astrometry: the WCS of every CCD from our static model
                                       and the corrections of the visit
 
+  sky/<night>/sky-<visit>.fits        optional: our sky of the whole focal plane, light of clouds and the light of
+                                      halos far from their stars, in place of the sky that Rubin subtracted
+                                      (legacypipe.forward.fp_sky)
+
 Nothing of Rubin's own WCS, PSF model or aperture corrections is used.  The images are
 sky-subtracted and in nJy; the VARIANCE plane includes the Poisson noise of the
 sources, which is taken out again here (VARIANCE - image / electrons per nJy).
@@ -160,6 +164,13 @@ class LsstCamImage(LegacySurveyImage):
         r = super().read_image(header=header, **kwargs)
         img = r[0] if header else r
         img = img.astype(np.float32)
+        # our own sky in place of Rubin's, where the run directory has a sky file of the visit
+        from legacypipe.forward.fpcalib import get_fp_sky
+        sky = get_fp_sky(self.expnum)
+        if sky is not None and sky.has(self.ccdname):
+            slc = kwargs.get('slc')
+            y0, x0 = (0, 0) if slc is None else (slc[0].start or 0, slc[1].start or 0)
+            img += sky.delta_image(self.ccdname, x0, x0 + img.shape[1], y0, y0 + img.shape[0])
         img[np.logical_not(np.isfinite(img))] = 0.
         return (img, r[1]) if header else img
 
