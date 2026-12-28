@@ -3,22 +3,26 @@
 One image per CCD, HDU name = CCD name (R13_S10), 32-bit integers, losslessly compressed (FITS tile compression, GZIP; funpack makes plain images of them).  A CCD without
 an HDU, and an exposure without a file, has no bit set.  Only what we find goes in here, not the flags of Rubin's own MASK plane.
 
-Bits (value 2^bit; also in the primary header, keywords BIT0, BIT1, ...):
-    0  STRAY_LIGHT   streak of stray light (stray_light.py)
+Bits (value 2^bit; also in the primary header, keywords BIT16, BIT17, ...):
+    16  STRAY_LIGHT       bar of stray light (stray_light.py)
+    17  SATELLITE_TRACK   track of a satellite or meteor (satellite_tracks.py)
+Bits 0 to 14 are those of Rubin's MASK plane (BAD ... UNMASKED_NAN) and are never used here, so that the two masks can be combined with a bitwise OR.
 A new kind of mask takes the next free bit: add it to BITS (and to ZERO_WEIGHT if its pixels are not to be used) and write it with update(), which leaves the other bits as they are.
 
 Pixels.  The active area only, without prescan and overscan, in the order of Rubin's visit images: 4096 x 4004 (x, y; e2v) or 4072 x 4000 (ITL), the same pixels as IMAGE and MASK there.
 A raw frame is 16 amplifiers.  Take the pixels of DATASEC of each and put them at the place given by its DETSEC (sections written backwards are reversed); the raw frame is then upside down:
     raw pixel at (X, Y), counted from 1 as in DETSEC   <->   mask pixel (x, y) = (X - 1, H - Y), counted from 0,   H = number of rows
 (checked on 299 raw frames of 75 CCDs of both kinds).  raw_amplifier() does this.
-FORWARD_PIXEL_MASK=0 in the environment: these masks are not used."""
+FORWARD_PIXEL_MASK=0 in the environment: these masks are not used.  FORWARD_MASK_DIR: read and write them below this directory instead of $FORWARD_DATA_DIR (tests)."""
 import os, re, datetime, numpy as np
 from legacypipe.forward import fppaths
-BITS = {0: ('STRAY_LIGHT', 'streak of stray light')}
-ZERO_WEIGHT = ('STRAY_LIGHT',)          # pixels with these bits get zero weight in bricks
+BITS = {16: ('STRAY_LIGHT', 'bar of stray light'), 17: ('SATELLITE_TRACK', 'track of a satellite or meteor')}
+ZERO_WEIGHT = ('STRAY_LIGHT', 'SATELLITE_TRACK')          # pixels with these bits get zero weight in bricks
 def bit(name): return next(b for b, (n, _) in BITS.items() if n == name)
 def value(names): return sum(1 << bit(n) for n in names)
-def mask_file(visit, write=False): return '%s/lsstcam/mask/%d/mask-%d.fits' % (fppaths.data_dir(write=write), int(visit) // 100000, int(visit))
+def mask_file(visit, write=False):
+    d = os.environ.get('FORWARD_MASK_DIR', '').strip() or fppaths.data_dir(write=write)
+    return '%s/lsstcam/mask/%d/mask-%d.fits' % (d, int(visit) // 100000, int(visit))
 def read(visit, ccdname, write=False):
     """The bit mask of a CCD (int32, rows x columns), None if no bit is set"""
     fn = mask_file(visit, write)
