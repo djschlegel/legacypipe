@@ -48,6 +48,8 @@ CCD_CUTS = dict(
     # DR10 late depth-cut
     depth_cut_2 = 0x40000,
     plver = 0x80000,
+    # error of the PSF model per pixel (psf_moderr) too large for the band (forward/fp_survey_ccds.py --max-moderr)
+    psf_model_error = 0x100000,
 )
 
 # These are per-source fitting behaviors and results.

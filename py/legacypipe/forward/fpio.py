@@ -149,7 +149,7 @@ def write_stars(fn, T, header):
                           'Reduced chi^2 of a set of stars = sum(chi2_*) / sum(dof). Positions of Gaia stars are fixed '
                           '(position fixed) or refitted (position refitted); positions of non-Gaia stars are always fitted.'])
 
-def write_psf_model(fn, psfs, terms, gstep, ghalf, header, ccd_terms, noise, smooth=None, bfamp=None, wing=None, astpoly=None, mommap=None, ccds=None, ccdstatic=None):
+def write_psf_model(fn, psfs, terms, gstep, ghalf, header, ccd_terms, noise, smooth=None, bfamp=None, wing=None, astpoly=None, mommap=None, ccds=None, ccdstatic=None, shape=None):
     """psfs: dict stage -> (NT, NG, NG) grid values; terms: list of (i, j) exponents of (xi/1.1)^i (eta/1.1)^j."""
     NT, NG, _ = next(v for v in psfs.values() if v is not None).shape
     with fitsio.FITS(fn, 'rw', clobber=True) as F:
@@ -275,6 +275,9 @@ def write_psf_model(fn, psfs, terms, gstep, ghalf, header, ccd_terms, noise, smo
                               '(1 + cos(pi (r - RCORE + TAPERW) / TAPERW)) / 2 to RCORE, 0 beyond. The width term also adds '
                               '-BETAW SIGATMW^2 T [(CovE - CW_CE0) d/dE + (CovN - CW_CN0) d/dN] (Pxx/2 + Pyy/2), CovE, CovN the '
                               'photon-weighted covariance of -2 ln(lambda/LREF) with the East, North displacement of the bins.'])
+        if shape is not None:
+            sb_, si_, ss_, nh_ = shape; ng_ = int(np.sqrt(sb_.shape[1])); F.write(sb_.reshape(-1, ng_, ng_).astype(np.float32), extname='SHAPE_BASIS', header=_hdr(dict(CONTENTS='patterns of the PSF shape on the grid of the small-scale map, tapered, per rms coefficient')))
+            F.write(si_.astype(np.float32), extname='SHAPE_MAP', header=_hdr(dict(CONTENTS='coefficients of SHAPE_BASIS over the field, added to the small-scale map', CTYPE1=('XI', 'gnomonic offset from the boresight, East'), CUNIT1='arcmin', CRPIX1=nh_ + 1, CRVAL1=0.0, CDELT1=float(ss_), CTYPE2=('ETA', 'gnomonic offset from the boresight, North'), CUNIT2='arcmin', CRPIX2=nh_ + 1, CRVAL2=0.0, CDELT2=float(ss_))))
         if noise is not None:
             m, v, n, eper, c = noise
             F.write([m, v, n], names=['MODEL', 'EXCESS_VAR', 'NPIX'], units=['nanomaggy', 'nanomaggy2', ''],

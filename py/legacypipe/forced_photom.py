@@ -964,6 +964,17 @@ def run_forced_phot(cat, tim, ceres=True, derivs=False, agn=False,
         src.getBrightness().freezeAllBut(tim.band)
     #print('Limited the size of', nsize, 'large galaxy models')
 
+    if do_forced:
+        # Error of the PSF model (a fraction of the light in the pixel) added to the noise: a first fit of the fluxes gives the light.
+        from legacypipe.forward.fpcalib import model_error, add_model_error
+        ferr = model_error(tim.imobj.expnum) if hasattr(getattr(tim, 'imobj', None), 'expnum') else 0.
+        if ferr > 0:
+            tr = Tractor([tim], cat, optimizer=opti)
+            tr.freezeParam('images')
+            tr.optimize_forced_photometry(variance=False, fitstats=False, shared_params=False, priors=False, wantims=False)
+            add_model_error(tim, tr.getModelImage(0), ferr)
+            debug('Error of the PSF model added to the noise: %.4f of the light' % ferr)
+
     if derivs:
         realsrcs = []
         derivsrcs = []

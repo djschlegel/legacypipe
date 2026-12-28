@@ -4,7 +4,11 @@ legacypipe finds the CCDs that touch a brick in a table survey-ccds-*.fits.gz of
 images we calibrate ourselves (LSSTCam), this writes that table from imcal/<night>/imcal-<expnum>.fits of the run: one row per
 CCD of every exposure that has all the products asked for (default: imcal, psf, astrom).
 
-usage: python -m legacypipe.forward.fp_survey_ccds CAMERA RUN OUT.fits.gz [--need imcal,psf,astrom] [--expnum N[,N...]]
+usage: python -m legacypipe.forward.fp_survey_ccds CAMERA RUN OUT.fits.gz [--need imcal,psf,astrom] [--expnum N[,N...]] [--max-moderr u:0.05,g:0.03]
+
+LSSTCam: the column psf_moderr is the error of the PSF model of the exposure per pixel, as a fraction of the light in the pixel
+(fpcalib.model_error).  --max-moderr sets the bit psf_model_error of ccd_cuts for all CCDs of the exposures above the limit of their band;
+legacypipe leaves out CCDs whose ccd_cuts is not 0.  Without it no exposure is cut.
 
 Columns (legacypipe's names; units in the FITS header): the image file and HDU, camera, expnum, ccdname, filter, exptime [s],
 mjd_obs (UTC, start of the exposure), airmass, fwhm [pixel], width, height [pixel], ra_bore, dec_bore, ra, dec [deg] (CCD
@@ -58,6 +62,7 @@ def ours(d, fn):
     run = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(fn)))) if not RUNDIR else RUNDIR; e = int(d['expnum'][0])
     cal = fprender.Calib(fppaths.find_product(run, 'psf', e), fppaths.find_product(run, 'astrom', e), calib_dir=run)
     keep = np.array([str(c).strip() in cal.ic for c in d['ccdname']]); d = dict((k, v[keep]) for k, v in d.items())
+    d['psf_moderr'] = np.full(len(d['ccdname']), cal.ferr, 'f4')
     for i, c in enumerate(d['ccdname']):
         W, H = int(d['width'][i]), int(d['height'][i]); h, _, _ = sip_from_poly(lambda x, y: calib_pix2sky(cal, c, x, y), W, H, order=3)
         for k in ('crpix1', 'crpix2', 'crval1', 'crval2', 'cd1_1', 'cd1_2', 'cd2_1', 'cd2_2'): d[k][i] = h[k.upper()]
@@ -75,7 +80,7 @@ UNITS = dict(exptime='s', mjd_obs='d', fwhm='pixel', width='pixel', height='pixe
 def main():
     import fitsio
     from legacypipe.forward import fppaths, provenance
-    ap = argparse.ArgumentParser(); ap.add_argument('camera'); ap.add_argument('run'); ap.add_argument('out'); ap.add_argument('--need', default='imcal,psf,astrom'); ap.add_argument('--expnum', default=''); ap.add_argument('--nproc', type=int, default=8)
+    ap = argparse.ArgumentParser(); ap.add_argument('camera'); ap.add_argument('run'); ap.add_argument('out'); ap.add_argument('--need', default='imcal,psf,astrom'); ap.add_argument('--expnum', default=''); ap.add_argument('--max-moderr', default=''); ap.add_argument('--nproc', type=int, default=8)
     a = ap.parse_args(); provenance.begin(a); rundir = os.path.join(os.environ['FORWARD_CALIB_DIR'], a.camera, a.run); need = [k for k in a.need.split(',') if k]
     global RUNDIR; RUNDIR = rundir
     if not 'imcal' in need: need = ['imcal'] + need
@@ -93,6 +98,12 @@ def main():
         for j, e in enumerate(ex):
             b = bad_images.bad_ccds('lsstcam', e)
             if b: k = ~np.isin(np.array([str(c).strip() for c in D[j]['ccdname']]), list(b)); D[j] = dict((c, v[k]) for c, v in D[j].items()); print('%d: detectors left out: %s' % (e, ', '.join(sorted(b))))
+    if a.max_moderr:
+        from legacypipe.bits import CCD_CUTS
+        lim = dict((x.split(':')[0], float(x.split(':')[1])) for x in a.max_moderr.split(','))
+        for e, d in zip(ex, D):
+            if len(d['filter']) and d['psf_moderr'][0] > lim.get(str(d['filter'][0]), np.inf):
+                d['ccd_cuts'] = d['ccd_cuts'] | CCD_CUTS['psf_model_error']; print('cut: %d (%s), error of the PSF model %.4f' % (e, d['filter'][0], d['psf_moderr'][0]))
     cols = list(D[0].keys()); arr = [np.concatenate([d[c] for d in D]) for c in cols]
     arr = [x.astype('S%d' % max(len(s) for s in x)) if x.dtype.kind == 'U' else x for x in arr]
     tmp = a.out[:-3] if a.out.endswith('.gz') else a.out

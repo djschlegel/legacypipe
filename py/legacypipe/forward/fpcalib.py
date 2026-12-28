@@ -134,6 +134,30 @@ def source_color(src):
     pos = src.getPosition() if hasattr(src, 'getPosition') else None
     return getattr(pos, 'color', None)
 
+MODERR_ENV = 'LEGACYPIPE_FORWARD_MODEL_ERROR'
+
+def model_error(expnum):
+    '''Error of the PSF model of an exposure per pixel, as a fraction of the model light in the pixel (header FERR of its PSF file: measured on
+    stars that the PSF fit did not use; C_MOD / 0.77 in files older than FERR).  0 without a PSF file or with $LEGACYPIPE_FORWARD_MODEL_ERROR = 0.'''
+    v = os.environ.get(MODERR_ENV, MODERR_DEFAULT).strip().lower()
+    if v in ('0', 'off', 'no', 'false') or not (os.environ.get(RUN_ENV) or os.environ.get(ENV)):
+        return 0.
+    cal = get_fp_calib(expnum)
+    return 0. if cal is None else cal.ferr
+
+# the error of the PSF model enters the noise of the images in the fits of the sources (oneblob, forced_photom) unless switched off
+MODERR_DEFAULT = '1'
+
+def add_model_error(tim, mod, f=None):
+    '''f times the light of the model image `mod` in each pixel, added in quadrature to the noise of the tractor image `tim`.  Returns f.'''
+    import numpy as np
+    if f is None:
+        f = model_error(tim.meta.expnum)
+    if f > 0:
+        ie = tim.getInvError()
+        tim.setInvError((ie / np.sqrt(1. + (ie * f * np.maximum(mod, 0.))**2)).astype(ie.dtype))
+    return f
+
 def bf_enabled():
     return os.environ.get(BF_ENV, '').strip().lower() not in ('0', 'off', 'no', 'false')
 

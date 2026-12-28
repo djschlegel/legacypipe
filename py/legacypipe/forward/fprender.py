@@ -87,7 +87,7 @@ class Calib(object):
         # calib_dir: a calibration directory whose static/ and starlib/ hold the shared files (by the base names the
         # astrometry file gives); used when starlib_fn / static_fn are not given and the files exist there
         h = self.h = fitsio.read_header(psf_fn)
-        self.band = str(h['BAND']).strip(); self.lref = float(h['LREF']); self.pix = float(h['PIXSCALE']) if 'PIXSCALE' in h else 0.262
+        self.band = str(h['BAND']).strip(); self.ferr = float(h['FERR']) if 'FERR' in h else float(h.get('C_MOD', 0.)) / 0.77; self.lref = float(h['LREF']); self.pix = float(h['PIXSCALE']) if 'PIXSCALE' in h else 0.262
         # ---- PSF: analytic profile and tabulated small-scale maps
         self.wing = None                                                    # wing table (HDU WING), read below
         self.prm = tuple(float(h[k]) for k in ('ANA_FWHM', 'ANA_BETA', 'ANA_FW', 'ANA_AW', 'ANA_BW', 'ANA_NORM', 'ANA_CE', 'ANA_CN'))
@@ -130,7 +130,9 @@ class Calib(object):
             P = fitsio.read(psf_fn, ext='WINGPCA'); ph = fitsio.read_header(psf_fn, ext='WINGPCA'); self.pca = (str(ph['BASISFN']).strip(), np.array([P['C0'], P['CXI'], P['CETA']], float).T, int(ph.get('KHALF', 9))); self.mappa = float(np.deg2rad(ph.get('MAPPA', 0.)))        # the maps are read below
             self.wing = None; self.wingq = None; self.outer = None
         self.outstat = None; self._outfn = str(h.get('OUTERF', 'none')).strip() if h.get('OUTER', False) else None          # fixed outer light (fp_outer.py): file, resolved below
-        self.mom = None
+        self.mom = None; self.shp = None
+        if 'SHAPE_MAP' in ext:                      # further patterns of the shape of the PSF (fp_shape.py), the taper included
+            sh = fitsio.read_header(psf_fn, ext='SHAPE_MAP'); self.shp = (fitsio.read(psf_fn, ext='SHAPE_MAP').astype(float), float(sh['CDELT1']), float(sh['CRPIX1']) - 1.); self.shb = fitsio.read(psf_fn, ext='SHAPE_BASIS').astype(float); self.shb = self.shb.reshape(len(self.shb), -1)
         if 'MOMENT_MAP' in ext and h.get('MOMMAP', False):
             mh = fitsio.read_header(psf_fn, ext='MOMENT_MAP')
             self.mom = (fitsio.read(psf_fn, ext='MOMENT_MAP').astype(float), float(mh['CDELT1']), float(mh['CRPIX1']) - 1.)
@@ -452,7 +454,9 @@ class Calib(object):
     def grid_at(self, xi, eta, m3, lop):
         """Small-scale map at a star (tapered), on the map grid."""
         ft = (xi / 1.1) ** self.ti * (eta / 1.1) ** self.tj
-        return ft @ self.G + self.taper * (m3 @ self.sbasis + lop @ self.tbasis)
+        g = ft @ self.G + self.taper * (m3 @ self.sbasis + lop @ self.tbasis)
+        if self.shp is None: return g
+        img, stp, c0 = self.shp; co = [[eta * 60. / stp + c0], [xi * 60. / stp + c0]]; return g + np.array([map_coordinates(p, co, order=1, mode='nearest')[0] for p in img]) @ self.shb
     def unit_model(self, x, y, J, wk, dE, dN, grid, ix, iy, half, grad=False, quad=None, outer=None, base_taper=False):
         """Unit-flux star on the (2 half + 1)^2 stamp centered on pixel (ix, iy): analytic profile plus map, summed over the bins.
         grad: also the analytic derivatives with respect to the star position x and y [per pixel], at fixed PSF (the change

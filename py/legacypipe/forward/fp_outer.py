@@ -30,7 +30,7 @@ PSF file is then complete, and the file of the filter is read by the fitter alon
            wavelength, so on the spectrum of the star: at a place that is reached by a path of s um through the silicon it goes as K(lambda, s) = T / (1 - T) alpha exp(-s alpha), T = exp(-THICK alpha),
            alpha(lambda) [1/um] the absorption (columns LAMBDA [nm], ALPHA, for the temperature TEMP); 1 - T because the photon weights of a spectrum count detected photons.  Nothing is assumed about how much light the far side sends back:
            the amount and its distribution over the sensor are POLAR - HALO_OTHER, as measured, for a star of the spectrum in columns REFLAM, REFW (photon weights of 12 bins; BP-RP 0.8).
-           For another spectrum that part is multiplied by G = <K> / <K>_ref; COLORR then holds only for the light of the mirrors, HALO_OTHER
+           For another spectrum that part is multiplied by G = <K> / <K>_ref; COLORR (that of z) then holds only for the light of the mirrors, HALO_OTHER, but for B stars (below BP-RP 0.15, fully at -0.05) for all light
   PATH_<TYPE>  effective path s [um] on R x PHI (as POLAR), fitted to the colors of bright stars: 1 to 1.7 times the distance from the star on ITL sensors, along the rows to 80 arcsec
            (4 mm); on e2v sensors less than the distance beyond 25 arcsec, so that there most of this light went outside of the silicon
   BEAM     RHO [deg], SINE: mean direction sine of the rays that reach the focal plane at the distance RHO from the field center (ray trace); they travel towards the center: s = -SINE x
@@ -226,7 +226,7 @@ class Outer(object):
             m = self.halo_other(r)
             if own and ty in self.polar and dx is not None:
                 b = 1. if self.beam is None or field is None else self.beam_ratio(dx, dy, r, ty, self.beam_sine(field, q, dE, dN, dx, dy)); v = v + np.maximum(v - m, 0.) * (b * self.silicon(dx, dy, r, ty, sed, bprp) - 1.)
-            if self.colr is not None and bprp is not None and np.isfinite(bprp): v = v + m * (self._table(self.colr, ccd, bprp, r) - 1.)
+            if self.colr is not None and bprp is not None and np.isfinite(bprp): h = min(max((.15 - bprp) / .2, 0.), 1.); v = v + (h * v + (1. - h) * m) * (self._table(self.colr, ccd, bprp, r) - 1.)         # B stars have more light far out in z, and by the same factor in y
         v = fac * v + self.spikes(xt, yt, fwhm, beta, field)
         if self.exp is not None: v = v + self.exposure_light(r)
         return v if self.tel is None else v + fac * self.tel_at(xt, yt, r)

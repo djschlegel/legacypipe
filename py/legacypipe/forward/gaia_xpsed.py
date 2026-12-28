@@ -20,7 +20,7 @@ Files
      WAVELENGTH  image, nm
      header of BINS: SIG0 [mas per tan z], USE (F: spectrum not used in this filter), MODE (DIRECT or TEMPLATES)
      with MODE = TEMPLATES also: BINMAP image (NWAVE x nbin; the spectrum in the bins, smoothed and calibrated = BINMAP . FLUX), TEMPLATES image (nbin x templates, the
-                 rows of the star library of the same band), SLOPE image (nbin; (1/lambda - mean) / rms); FLOOR, SIGSLOPE, CHIMAX in the header of BINMAP
+                 rows of the star library of the same band, or of XPLIB where present: the same dwarfs and giants; a color alone does not tell them apart, a spectrum does), SLOPE image (nbin; (1/lambda - mean) / rms); FLOOR, SIGSLOPE, CHIMAX in the header of BINMAP
 usage (desiconda and ~/code/piff-venv for `prep`):
   python -m legacypipe.forward.gaia_xpsed prep --cone RA DEC RADIUS [--gmax 18.5]          pixels that touch the circle; existing files are kept
   python -m legacypipe.forward.gaia_xpsed calib CAMERA RUN BAND OUT.fits                   CAMERA lsstcam or decam; stars and their colors from the star files of RUN
@@ -41,7 +41,9 @@ class XpBins(object):
         if self.mode == 'TEMPLATES':
             from legacypipe.forward import fpio
             hb = fitsio.read_header(fn, ext='BINMAP'); self.A = fitsio.read(fn, ext='BINMAP').astype(float); self.t = fitsio.read(fn, ext='TEMPLATES').astype(float); self.lx = fitsio.read(fn, ext='SLOPE').astype(float)
-            self.floor, self.sigslope, self.chimax = float(hb['FLOOR']), float(hb['SIGSLOPE']), float(hb['CHIMAX']); d, b = os.path.split(fn); self.lib = fpio.read_starlib(os.path.join(d, b.replace('xpbins', 'starlib')))
+            self.floor, self.sigslope, self.chimax = float(hb['FLOOR']), float(hb['SIGSLOPE']), float(hb['CHIMAX']); d, b = os.path.split(fn); names = [e.get_extname() for e in fitsio.FITS(fn)]
+            if 'XPLIB' in names: q = fitsio.read(fn, ext='XPLIB'); self.lib = dict(W=q['WEIGHT'].astype(float), L=q['LAMBDA'].astype(float), teff=q['TEFF'], logg=q['LOGG'])
+            else: self.lib = fpio.read_starlib(os.path.join(d, b.replace('xpbins', 'starlib')))
     def template_weights(self, flux, err):
         """(P, chi2 of the best template per degree of freedom): weights of the library templates from their fit to the whole spectrum"""
         P, c = template_fit(self.A, self.t, self.lx, self.floor, self.sigslope, np.asarray(flux, float)[None], np.asarray(err, float)[None]); return P[0], float(c[0])
@@ -67,7 +69,7 @@ def template_fit(A, t, lx, floor, sigslope, F, E):
     chi = (iv * d * d).sum(1)[:, None] - a * dt - b * ds; best = chi.min(1); P = np.exp(-.5 * (chi - best[:, None])); return P / P.sum(1)[:, None], best / (d.shape[1] - 2)
 
 def bins_file(starlib_fn):
-    d, b = os.path.split(starlib_fn); fn = os.path.join(d, b.replace('starlib', 'xpbins')); return fn if os.path.exists(fn) else None
+    d, b = os.path.split(starlib_fn); d = os.environ.get('FORWARD_XPBINS_DIR') or d; fn = os.path.join(d, b.replace('starlib', 'xpbins')); return fn if os.path.exists(fn) else None
 
 class XpTable(object):
     """Spectra of the Gaia sources in a box of the sky: get(source_id) -> (flux, error) or None"""

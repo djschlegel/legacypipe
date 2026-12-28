@@ -55,7 +55,8 @@ p.add_argument('--achro', action='store_true', help='also fit the achromatic var
 p.add_argument('--only-chrom', action='store_true')
 p.add_argument('--beta', type=float, default=None,
                help='seeing width versus wavelength, FWHM ~ lambda^-beta: per-star Gaussian broadening of the red-end PSF')
-p.add_argument('--moderr', type=float, default=None, help='fractional model error per pixel (default: MODERR for the filter)')
+p.add_argument('--moderr', type=float, default=None, help='fractional model error per pixel (default: MODERR for the filter to start with, then measured on the stars held out: psf_error())')
+p.add_argument('--no-shape-map', dest='shape_map', action='store_false', help='LSSTCam: no map of the shape of the PSF in more patterns than the moment map has (fp_shape.py)')
 p.add_argument('--ccd-lin', action='store_true', help='per-CCD size and shape terms that vary linearly across each CCD (9 per CCD)')
 p.add_argument('--ccd-lin-prior', type=float, default=0.01,
                help='Gaussian prior width on each end-to-end gradient of the per-CCD terms (dimensionless)')
@@ -574,6 +575,55 @@ def star_model(s, var, Pt, fx=None, fy=None, J=None, grad=False):
     G = render(fx, fy, J, wts, dE, dN, peff(s, pgrid(s, Pt)), grad=grad)
     return (A[0] + G[0], A[1] + G[1], A[2] + G[2]) if grad else A + G
 
+def psf_error(stars, tag, pos='', lo=0., hi=1e9, gmax=99.):
+    """Error of the PSF model of this exposure per pixel, as a fraction f of the light of the star in the pixel, from the Gaia stars held out of the fit:
+    variance = formal variance + (f x light)^2, f such that the sum over pixels of light x (residual^2 / variance / (1 - leverage) - 1) is zero.  So sky
+    pixels and faint stars hardly count, and galaxies not at all.  pos 'free': the position of every star refitted.  lo, hi: only pixels at these distances
+    [pixel] from the star.  Stars with 3 x the median chi2 of their magnitude (neighbors) are left out.  Returns (f, stars used, flux-weighted
+    share of the pixels beyond 3 sigma with f)."""
+    from scipy.optimize import brentq
+    ev = [s for s in stars if s['half'] == 1 and s['f'] > 0 and s.get('nmask', 0) == 0 and not s.get('bad', False) and s['gmag_gaia'] < min(gmax, 19.) and ('mod_' + tag) in s and np.all(np.isfinite(s['mod_' + tag]))]
+    if len(ev) < 50: return np.nan, len(ev), np.nan
+    k_ = np.hypot(PX, PY).ravel() <= 15.; M, V, E, L, R, G = [], [], [], [], [], []
+    for s in ev:
+        md = s['mod%s_%s' % (pos, tag)].astype(float); sk = s['skyfit_' + tag] if not pos else s['skyfree_' + tag]; m = (md - sk)[k_]; w = s['w'][k_]; ok = w > 0; v = np.where(ok, 1. / np.where(ok, w, 1.), np.inf); wf = np.where(ok, 1. / (v + (.02 * m) ** 2), 0.)
+        a_, b_, c_ = np.sum(wf * m * m), np.sum(wf * m), np.sum(wf); dt = max(a_ * c_ - b_ * b_, 1e-300); M.append(m); V.append(v); E.append(np.where(ok, (s['d'] - md)[k_], 0.)); L.append(np.clip(wf * (c_ * m * m - 2 * b_ * m + a_) / dt, 0., .8)); R.append(np.hypot(PX - s['fx'], PY - s['fy']).ravel()[k_]); G.append(s['gmag_gaia'])
+    M, V, E, L, R, G = map(np.array, (M, V, E, L, R, G)); c2 = np.mean(np.where(np.isfinite(V), E ** 2 / (V + (.02 * M) ** 2), 0.), 1); b = np.floor(G * 2); good = np.ones(len(G), bool)
+    for x in np.unique(b): good[b == x] = c2[b == x] < 3. * np.median(c2[b == x])
+    q = np.isfinite(V) & good[:, None] & (M > 0) & (R >= lo) & (R < hi); m, v, e, l = M[q], V[q], E[q] ** 2, 1. - L[q]
+    if q.sum() < 300: return np.nan, int(good.sum()), np.nan
+    fun = lambda f: np.sum(m * (e / (v + (f * m) ** 2) / l - 1.)); f = 0. if fun(0.) <= 0 else float(brentq(fun, 0., 3., xtol=1e-5)); return f, int(good.sum()), float(np.sum(m[e / (v + (f * m) ** 2) / l > 9.]) / np.sum(m))
+
+def _shape_normal(idx):
+    """Normal equations of the coefficients of the shape patterns for stars; flux and sky of the star eliminated."""
+    fs, Pt = CTX['shfit']; B = CTX['shraw']; J = len(B); out = []
+    for i in idx:
+        s = fs[i]; mu = star_model(s, 'chrom', Pt); w = fit_weights(s, mu); A_ = operator(s['fx'], s['fy'], s['J'], *_kernel(s, 'chrom')); D = np.hstack([(A_ @ B.T) * s['f'], (mu * s['f'])[:, None], np.ones((len(mu), 1)) * np.sqrt(np.median(1. / s['w'][s['w'] > 0]))]); r = s['d'] - s['sky'] - s['f'] * mu
+        if not np.all(np.isfinite(mu)): out.append((np.full((J, J), np.nan), np.full(J, np.nan))); continue
+        G = (D * w[:, None]).T @ D; h = (D * w[:, None]).T @ r; Ai = np.linalg.inv(G[J:, J:] + 1e-9 * np.diag(np.diag(G[J:, J:]))); out.append((G[:J, :J] - G[:J, J:] @ Ai @ G[J:, :J], h[:J] - G[:J, J:] @ Ai @ h[J:]))
+    return out
+
+def _shape_at(arg):
+    k, nb = arg; S, q, own = CTX['shp']; i = np.array_split(np.arange(len(q)), nb)[k]; return S.at(q[i], own=own[i], block=500) if len(i) else np.zeros((0, len(S.L.T)))
+
+def fit_shape(stars, fitset, Pt):
+    """Map of the shape of the PSF in the patterns of fp_shape.py, from what the finished fit leaves at the fitting stars; a fitting star gets the prediction made without itself."""
+    from multiprocessing import get_context
+    from legacypipe.forward import fp_shape
+    ts = time.time(); sg = max(QFWHM, .5) / 2.355; gE = np.tile(gax, NG); gN = np.repeat(gax, NG); tf = lambda r: np.where(r <= RCORE - a.taper, 1., np.where(r >= RCORE, 0., .5 * (1. + np.cos(np.pi * (r - RCORE + a.taper) / a.taper))))
+    K = fp_shape.constraint(sg, tf, 1.2 * RCORE); CTX['shraw'] = K @ fp_shape.hermite(gE, gN, sg); fs = [s for s in fitset if s['f'] > 0 and not s.get('clipped', False) and not s.get('bad', False)]; CTX['shfit'] = (fs, Pt)
+    chunks = [c for c in np.array_split(np.arange(len(fs)), 4 * a.nproc) if len(c)]
+    with get_context('fork').Pool(a.nproc, initializer=_pool_threads, initargs=(a.nproc,)) as P: res = P.map(_shape_normal, chunks)
+    M = np.array([m_ for r_ in res for m_, _ in r_]); v = np.array([v_ for r_ in res for _, v_ in r_]); xy = np.array([[s['xi'], s['eta']] for s in fs]) * 60.; S = fp_shape.Shape(xy, M, v); row = {id(s): k for k, s in enumerate(fs)}
+    CTX['shbasis'] = S.L.T @ CTX['shraw']; half = 110 if INSTR == 'lsst' else 69; ax = np.arange(-half, half + 1.); X, Y = np.meshgrid(ax, ax); near = S.tree.query(np.c_[X.ravel(), Y.ravel()])[0] < 15.; img = np.zeros((X.size, len(S.L.T)))
+    qs = np.c_[X.ravel(), Y.ravel()][near]; CTX['shp'] = (S, np.concatenate([qs, xy]), np.r_[np.full(len(qs), -1), np.arange(len(fs))]); nb = 4 * a.nproc
+    with get_context('fork').Pool(a.nproc, initializer=_pool_threads, initargs=(a.nproc,)) as P: c = np.concatenate(P.map(_shape_at, [(k, nb) for k in range(nb)], chunksize=1))
+    img[near] = c[:len(qs)]; c = c[len(qs):]; img = img.T.reshape(-1, *X.shape); CTX['shape_image'] = (img, 1., half)
+    for k, s in enumerate(fs): s['csh'] = c[k]
+    oth = [s for s in stars if id(s) not in row]; co = np.array([[s['eta'] * 60. + half, s['xi'] * 60. + half] for s in oth]).T; val = np.array([map_coordinates(p, co, order=1, mode='nearest') for p in img]).T
+    for s, u in zip(oth, val): s['csh'] = u
+    print('map of the PSF shape in %d patterns from %d stars; rms of the coefficients over the stars (1: that of the stars themselves): %s (%.0f s)' % (len(S.L.T), len(fs), ' '.join('%.2f' % x for x in val.std(0)[:8]), time.time() - ts), flush=True)
+
 def pgrid(s, Pt):
     """Small-scale PSF map at the star: the focal-plane polynomial, plus the star's per-CCD map if one is set (--ccd-map)."""
     g_ = s['ft'] @ Pt
@@ -585,6 +635,11 @@ def sgrid(s):
     """Fixed additions to the small-scale PSF map at the star, each a set of moments times derivatives of the PSF (bases
     set per fit stage by set_static_basis): the static per-CCD term (--ccd-static; s['cs'] times the exposure amplitude),
     the smooth moment map of the exposure (s['cm']), and the PSF width versus wavelength (s['cb'] times beta)."""
+    g_ = _sgrid3(s)
+    if 'csh' in s: h_ = s['csh'] @ CTX['shbasis']; g_ = h_ if g_ is None else g_ + h_
+    return g_
+
+def _sgrid3(s):
     if CTX.get('sbasis') is None: return None
     m3 = None
     if 'cs' in s and CTX.get('sstat', 0.): m3 = CTX['sstat'] * s['cs']
@@ -1409,7 +1464,7 @@ def load_stars(expnum):
                 if not os.path.exists(a.static_map): print('no detector maps for %s (%s): none applied' % (band, a.static_map), flush=True); a.static_map = None
     from legacypipe.forward import fpio
     L = fpio.read_starlib(starlib_file(band))
-    CTX['moderr'] = a.moderr if a.moderr is not None else MODERR[band]
+    CTX['moderr'] = a.moderr if a.moderr is not None else MODERR[band]; CTX['moderr0'] = CTX['moderr']
     _kd = cKDTree(np.vstack([L['gr'], L['rz']]).T); _ir = _kd.query(list(REFCOL), k=5)[1]
     _W = L['W'][_ir]; _L = L['L'][_ir]
     CTX['refsed'] = (_W.mean(axis=0), (_W * _L).sum(axis=0) / np.maximum(_W.sum(axis=0), 1e-30))      # reference-color star
@@ -2900,9 +2955,16 @@ if __name__ == '__main__':
         # ---- (3) per-exposure astrometric map from the Gaia fitting stars' refitted offsets, applied to Gaia stars; refit
         adopt_centers(stars, 'affine')
         apply_turbulence_map(stars, tag='affine')
+        if a.moderr is None and INSTR == 'lsst':
+            f_, nf_, _ = psf_error(stars, 'affine', 'free')         # positions refitted: they are better in the stage that follows
+            if np.isfinite(f_): CTX['moderr'] = float(np.clip(f_, .008, .06))
+            print('error of the PSF model per pixel (%d held-out stars): %.4f of the light, used in the weights from here on: %.4f' % (nf_, f_, CTX['moderr']), flush=True)
         psfs['affmap'] = fit_variant(stars, 'chrom', fit_all, tag='affmap', Pt0=psfs['affine'], niter=a.niter_warm, mom=MM_)
         if RC_: psfs['affmap'] = recenter(stars, psfs['affmap'], 'affmap')
         final_pass(stars, psfs['affmap'], 'affmap')
+        if a.shape_map and INSTR == 'lsst':
+            e0_ = psf_error(stars, 'affmap'); fit_shape(stars, fit_all, psfs['affmap']); final_pass(stars, psfs['affmap'], 'affmap'); e1_ = psf_error(stars, 'affmap')
+            print('error of the PSF model per pixel on held-out stars without and with the map of the shape: %.4f %.4f' % (e0_[0], e1_[0]), flush=True); CTX['ferr0'] = e0_[0]
     ftag = 'chrom' if a.only_chrom else 'affmap'
     ccdmaps = {}
     if a.ccd_map and not a.only_chrom:
@@ -2978,6 +3040,8 @@ if __name__ == '__main__':
     okp = np.concatenate([s['w'] > 0 for s in ev]) & (msrc > 0)
     msrc, exc = msrc[okp], exc[okp]
     c_mod = float(np.sqrt(max(np.sum(exc * msrc ** 2) / np.sum(msrc ** 4), 0.)))
+    ferr = psf_error(stars, ftag); fw_ = max(QFWHM, .5) / PIX; CTX['ferr'] = dict(FERR=ferr[0], FERRPOS=psf_error(stars, ftag, 'free')[0], FERRNO=CTX.get('ferr0', np.nan), FERR04=psf_error(stars, ftag, '', 0., .4 * fw_)[0], FERR08=psf_error(stars, ftag, '', .4 * fw_, .8 * fw_)[0], FERR15=psf_error(stars, ftag, '', .8 * fw_, 1.5 * fw_)[0], FERRN=ferr[1], FERR3S=ferr[2])
+    print('error of the PSF model per pixel, held-out stars: ' + ', '.join('%s %.4f' % k_ for k_ in CTX['ferr'].items()), flush=True)
     edges = np.percentile(msrc, np.linspace(0, 100, 41))
     mb, vb, nb = [], [], []
     for lo, hi in zip(edges[:-1], edges[1:]):
@@ -3095,7 +3159,8 @@ if __name__ == '__main__':
                DEG=(a.deg, 'polynomial degree of the field variation'), LAM=(a.lam, 'smoothness penalty weight'),
                LAMHI=(a.lam if a.lam_hi is None else a.lam_hi, 'smoothness penalty weight, non-constant spatial terms'),
                MODERR=(CTX['moderr'], 'fractional PSF-model error per pixel in the weights'),
-               C_MOD=(c_mod, 'fractional model error measured on held-out stars'),
+               C_MOD=(c_mod, 'as FERR, weighted by light^4 (older measure)'),
+               **{k_: (float(v_) if np.isfinite(v_) else -1., t_) for (k_, v_), t_ in zip(CTX['ferr'].items(), ('error of the PSF model per pixel / light in it', 'the same, position of each star refitted', 'the same without HDU SHAPE_MAP', 'FERR within 0.4 FWHM', 'FERR at 0.4 to 0.8 FWHM', 'FERR at 0.8 to 1.5 FWHM', 'held-out stars used for FERR', 'share of the light beyond 3 sigma'))},
                NCCD=(len(set(s['ccd'] for s in stars)), 'CCDs with stars'),
                TANZ=(float(np.median([s['tanz'] for s in stars])), 'median tan(zenith distance) of the stars'),
                CENTER=(False, 'zero-first-moment rule applied'), OPTICS=(bool(a.optics), 'batoid optics folded in'),
@@ -3148,7 +3213,7 @@ if __name__ == '__main__':
     fpio.write_psf_model(outfile('psf'),
                          {k_: (None if v_ is None else (v_ * TAPER).reshape(NT, NG, NG)) for k_, v_ in psfs.items() if k_ in ('chrom', 'affmap')},
                          terms, GSA, RGA, hdr, CTX.get('affine_params', {}), (mb, vb, nb, b_shot, c_mod),
-                         smooth=CTX.get('affine_smooth'),
+                         smooth=CTX.get('affine_smooth'), shape=(CTX['shbasis'] * TAPER, *CTX['shape_image']) if CTX.get('shape_image') is not None else None,
                          astpoly=(CTX['astpoly'] + np.outer(np.eye(NT)[0], CTX['astro_zp'])) if a.center_mode != 'penalty' else None,
                          mommap=(CTX['mom_image'] if CTX.get('mom_image') is not None else moment_map_image(step=0.5, half=(2 * fp_lsst.FP_HALF_ARCMIN if INSTR == 'lsst' else 138))) if a.mom_map else None,
                          ccds=([g_ for g_ in sorted(CTX['geo'])], [CTX['geo'][g_] for g_ in sorted(CTX['geo'])]),

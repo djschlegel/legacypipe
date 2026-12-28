@@ -591,6 +591,9 @@ class OneBlob(object):
                 plt.savefig('blob-%s-initsub.png' % (self.name))
                 plt.figure(1)
 
+        if not is_iterative:
+            self.add_model_error(tr)
+
         self.debug('Finished initial fitting: %s' % (Time()-tlast))
         tlast = Time()
 
@@ -780,6 +783,18 @@ class OneBlob(object):
         self.info('Finished, total: %s' % (Time()-trun))
         self.status('Finished', force=True)
         return B
+
+    def add_model_error(self, tr):
+        '''The PSF of an exposure is known to a few percent, not better (forward/fpcalib.model_error): f times the light of the models in a
+        pixel, added in quadrature to its noise.  Done once, with the models of the first fit, so that all later comparisons of
+        chi-squared between models of a source, and the search for further sources in the residuals, use the same noise.'''
+        from legacypipe.forward.fpcalib import model_error, add_model_error
+        ferr = [model_error(tim.meta.expnum) for tim in self.tims]
+        if not np.any(np.array(ferr) > 0):
+            return
+        for tim, f, mod in zip(self.tims, ferr, tr.getModelImages()):
+            add_model_error(tim, mod, f)
+        self.debug('Error of the PSF models added to the noise: %s' % ', '.join(['%s %.3f' % (tim.name, f) for tim, f in zip(self.tims, ferr)]))
 
     def compute_segmentation_map(self, cat):
         from functools import reduce
