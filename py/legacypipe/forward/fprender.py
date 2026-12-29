@@ -335,8 +335,16 @@ class Calib(object):
         sm = _grid_interp(self.smooth[self.ic[ccd]], x, y, self.step, self.node0)                 # [mas] East, North
         dp = np.linalg.solve(J, sm / 1000.)
         return dict(x=float(x + dp[0]), y=float(y + dp[1]), xi=float(xi), eta=float(eta), J=J, smooth=sm, static=(sx, sy), xp=float(x), yp=float(y), xw=float(xw), yw=float(yw))
+    RCONT = 0.175                                                                           # [deg]: a little more than half the diagonal of a CCD
     def radec2pix(self, ccd, ra, dec):
-        p = self.locate(ccd, ra, dec); return p['x'], p['y']
+        """Pixel position (0-indexed) of one star.  The polynomial of a CCD holds on the CCD only; two CCDs away it can turn back and
+        place a star where there is none.  Farther than RCONT from the center of the CCD the position continues in a straight line."""
+        w = self.wcs[self.ic[ccd]]; xi, eta = gnomonic(ra, dec, self.rb, self.db); x0, y0 = float(w['XI0']), float(w['ETA0']); t = float(np.hypot(xi - x0, eta - y0)) / self.RCONT
+        if not t > 1.:
+            p = self.locate(ccd, ra, dec); return p['x'], p['y']
+        def at(xi, eta):
+            x, y = self.xieta2pix0(ccd, xi, eta); return np.array([float(x), float(y)])
+        c = at(x0, y0); return tuple(float(v) for v in c + (at(x0 + (xi - x0) / t, y0 + (eta - y0) / t) - c) * t)
 
     # ------------------------------------------------------------------ PSF
     def ana(self, r2, deriv=False):
