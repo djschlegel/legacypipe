@@ -19,7 +19,7 @@ Modules (run the scripts as  python -m legacypipe.forward.<name>):
                        Tractor PSF, WCS correction and image calibration); the camera classes are legacypipe.decam, legacypipe.lsstcam
   image calibration    fp_imcal_lsst, fp_imcal_decam (imcal files), rubin_wcsmap (Rubin's full WCS as a map; for
                        checks only since 2026-12-22, no fit reads it),
-                       dp2_visit_apcorr (Rubin catalog apertures for the flux convention)
+                       fp_wingadd (wing of an LSSTCam exposure from its bright stars; after the PSF fit, before imcal)
   data quality         visit_check (tests of LSSTCam visits when they are downloaded), bad_images (lists of what is not used),
                        stray_light (search for streaks of stray light in LSSTCam visits), pixel_masks (our bit masks)
   static inputs        make_starlib, make_starlib_lsst (star SED libraries), bf_combine (brighter-fatter amplitudes),
