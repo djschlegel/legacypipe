@@ -69,6 +69,7 @@ def write(psf_fn, R, D, E, k, nstar):
     with fits.open(psf_fn) as F:
         N = [h for h in F if h.name != 'WING_ADD']; h = fits.table_to_hdu(Table(dict(R=R, D=D, ERR=E), units=dict(R='arcsec', D='1/arcsec2', ERR='1/arcsec2'))); h.name = 'WING_ADD'
         h.header['WADDNORM'] = (k, 'factor on the whole PSF, D included'); h.header['WADDSTAR'] = (nstar, 'bright stars used'); h.header['CONTENTS'] = 'light added to the wing of this exposure, from its bright stars'
+        import subprocess, time; g = subprocess.run(['git', '-C', os.path.dirname(os.path.abspath(__file__)), 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True).stdout.strip(); h.header['DATE'] = (time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime()), 'UTC, when this HDU was made'); h.header['CODEVER'] = (g, 'commit of legacypipe')
         i = [x.name for x in N].index('PROVENANCE') if 'PROVENANCE' in [x.name for x in N] else len(N); N.insert(i, h); fits.HDUList(N).writeto(tmp, overwrite=True)
     shutil.copymode(psf_fn, tmp); os.replace(tmp, psf_fn)
 def main():
