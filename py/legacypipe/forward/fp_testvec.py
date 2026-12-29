@@ -9,6 +9,7 @@ from legacypipe.forward.fprender import _grid_interp, n1_std
 from astropy.table import Table
 cd, e, ccd = sys.argv[1], sys.argv[2], sys.argv[3]; X, Y, gr, rz, flux = [float(v) for v in sys.argv[4:9]]; out = sys.argv[9]
 pf, af = fppaths.find_product(cd, 'psf', int(e)), fppaths.find_product(cd, 'astrom', int(e))      # CALIBDIR: a run directory, $FORWARD_CALIB_DIR/<camera>/<run>
+from legacypipe.forward.sed import psf_lam
 c = fprender.Calib(pf, astrom_fn=af, calib_dir=cd)
 xi0, eta0, ra, dec, J0 = c.pixel_geometry(ccd, X, Y)            # a sky position whose WCS pixel is (X, Y)
 p = c.locate(ccd, ra, dec); sed = c.sed(gr, rz)
@@ -41,7 +42,7 @@ for n_, v in zip(('SXX', 'SYY', 'SXY'), mst): add('STAT_' + n_, v, 'arcsec2', 'C
 from scipy.ndimage import map_coordinates
 img, stp, c0 = c.mom; co = [[p['eta'] * 60. / stp + c0], [p['xi'] * 60. / stp + c0]]
 for n_, pl in zip(('SXX', 'SYY', 'SXY'), img): add('MAP_' + n_, map_coordinates(pl, co, order=1, mode='constant')[0], 'arcsec2', 'C2: MOMENT_MAP at (XI, ETA)')
-w = sed[0] / sed[0].sum(); q = -2. * np.log(sed[1] / c.lref); Q = w @ q
+w = sed[0] / sed[0].sum(); q = -2. * np.log(psf_lam(sed[1], c.lref) / c.lref); Q = w @ q
 add('QW', Q, '', 'C2: photon-weighted mean of -2 ln(lambda/LREF)')
 add('COVE', w @ ((q - Q) * (dE - w @ dE)), 'arcsec', 'C2: weighted covariance of q with the East displacement')
 add('COVN', w @ ((q - Q) * (dN - w @ dN)), 'arcsec', 'C2: weighted covariance of q with the North displacement')

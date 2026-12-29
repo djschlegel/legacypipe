@@ -234,6 +234,7 @@ p.add_argument('--ref-psf', default='none', choices=['none', 'rubin'],
 p.add_argument('--image-dir', default=None, help='lsst: a directory of loose per-CCD visit_image files (default: the per-visit zips under $FORWARD_DATA_DIR)')
 a = p.parse_args()
 from legacypipe.forward import provenance
+from legacypipe.forward.sed import psf_lam
 if __name__ == '__main__': provenance.begin(a)
 if a.ccd_astro != 'off' and a.astro_map != 'gp': sys.exit('--ccd-astro needs --astro-map gp')
 if a.ccd_astro != 'off' and a.gp_kernel == 'ellipse': a.gp_kernel = 'iso'          # the terms per CCD exist for the older kernels only
@@ -345,7 +346,7 @@ if a.stamp_radius is None: a.stamp_radius = int(np.ceil((a.r_core + 1.43) / PIX0
 print('small-scale PSF map: radius %.2f arcsec, node spacing %.3f arcsec, grid half-width %.3f arcsec; stamps %i x %i pixels (%s)' %
       (a.r_core, a.grid_step, a.grid_half, 2 * a.stamp_radius + 1, 2 * a.stamp_radius + 1, MAPRULE + ' rule' if MAPRULE == 'seeing' else 'fixed or set by hand'), flush=True)
 if a.quick_fwhm_only: sys.exit(0)
-R = a.stamp_radius; n = 2 * R + 1; K = 12
+R = a.stamp_radius; n = 2 * R + 1
 if a.wing_index_fixed and a.wing_index_free: sys.exit('--wing-index-fixed and --wing-index-free exclude each other')
 a.wing_index_fixed = a.wing_index_fixed or (R < 31 and not a.wing_index_free)
 # Rule: two terms that the data cannot tell apart are not free in the same fit (design doc, Degenerate terms).
@@ -828,8 +829,8 @@ def set_width_kernels(stars, band):
     CTX['sig_atm'] = float(np.sqrt(max(sig ** 2 - PIX ** 2 / 12., 1e-4)))
     from scipy.signal import convolve2d
     for s in stars:
-        s['sk2'] = (s['lk'] / LRED[band]) ** (-2. * a.beta)
-        Kw = width_kernel(s['wk'], s['lk'], band)
+        s['sk2'] = (psf_lam(s['lk'], LREF[band]) / LRED[band]) ** (-2. * a.beta)
+        Kw = width_kernel(s['wk'], psf_lam(s['lk'], LREF[band]), band)
         if s.get('Kopt0') is None: s['Kopt'] = Kw
         else:
             K_ = convolve2d(s['Kopt0'], Kw, mode='same'); s['Kopt'] = K_ / K_.sum()
@@ -1382,13 +1383,13 @@ def make_star(wcs, gx1, gy1, ra, dec, col, ha_b, sc, rb, db, band, psfex, x0, y0
         if a.optics and a.optics_lat == 'law':
             # optical PSF shape from the ray trace, lateral color from the fitted law (the ray trace gives about twice
             # the lateral color the stars show)
-            L1, L3, L5 = CTX['lat']; latr = (L1 + L3 * rf ** 2 + L5 * rf ** 4) * rf * (lk - LREF[band])
+            L1, L3, L5 = CTX['lat']; latr = (L1 + L3 * rf ** 2 + L5 * rf ** 4) * rf * (psf_lam(lk, LREF[band]) - LREF[band])
         else:
             latr = latr * a.lat_scale
         ux, uy = (xi / rf, eta / rf) if rf > 0 else (1., 0.)
         dE = (dr * np.sin(pa) + latr * ux) / 1000.; dN = (dr * np.cos(pa) + latr * uy) / 1000.
     else:
-        L1, L3, L5 = CTX['lat']; rho2 = xi ** 2 + eta ** 2; lat = (L1 + L3 * rho2 + L5 * rho2 ** 2) * (lk - LREF[band]); Kopt = None
+        L1, L3, L5 = CTX['lat']; rho2 = xi ** 2 + eta ** 2; lat = (L1 + L3 * rho2 + L5 * rho2 ** 2) * (psf_lam(lk, LREF[band]) - LREF[band]); Kopt = None
         dE = (dr * np.sin(pa) + lat * xi) / 1000.; dN = (dr * np.cos(pa) + lat * eta) / 1000.
     # Re-reference: subtract the net displacement of a reference-color star at this field position, so that the
     # PSF (core and wings alike) is centered where the light of a typical star lands, which is what the WCS
@@ -1398,13 +1399,13 @@ def make_star(wcs, gx1, gy1, ra, dec, col, ha_b, sc, rb, db, band, psfex, x0, y0
     drr = tanz * sc * (n1_std(lr) - n1_std(LREF[band])) * RAD2MAS
     if a.optics or a.lat_raytrace:
         if a.optics and a.optics_lat == 'law':
-            L1, L3, L5 = CTX['lat']; lar = (L1 + L3 * rf ** 2 + L5 * rf ** 4) * rf * (lr - LREF[band])
+            L1, L3, L5 = CTX['lat']; lar = (L1 + L3 * rf ** 2 + L5 * rf ** 4) * rf * (psf_lam(lr, LREF[band]) - LREF[band])
         else:
             lar = lateral_raytrace(rf, lr) * a.lat_scale
         ux, uy = (xi / rf, eta / rf) if rf > 0 else (1., 0.)
         rE = np.sum(wr * (drr * np.sin(pa) + lar * ux)) / wr.sum(); rN = np.sum(wr * (drr * np.cos(pa) + lar * uy)) / wr.sum()
     else:
-        L1, L3, L5 = CTX['lat']; rho2 = xi ** 2 + eta ** 2; lar = (L1 + L3 * rho2 + L5 * rho2 ** 2) * (lr - LREF[band])
+        L1, L3, L5 = CTX['lat']; rho2 = xi ** 2 + eta ** 2; lar = (L1 + L3 * rho2 + L5 * rho2 ** 2) * (psf_lam(lr, LREF[band]) - LREF[band])
         rE = np.sum(wr * (drr * np.sin(pa) + lar * xi)) / wr.sum(); rN = np.sum(wr * (drr * np.cos(pa) + lar * eta)) / wr.sum()
     dE = dE - rE / 1000.; dN = dN - rN / 1000.
     if psfex is None: alt_ = {'psfex_sum': np.nan}; mref = None        # no reference PSF to compare with
@@ -1792,7 +1793,7 @@ def set_chrom_width(stars, fit_gaia, band):
     Per star: s['cb'] = sig_atm^2 x (Q - median, -(Cov_E - median), -(Cov_N - median)) [arcsec^2, arcsec^3, arcsec^3]."""
     sig2 = max((CTX['ana'][0] / 2.3548) ** 2 - PIX ** 2 / 12., 1e-4); CTX['sig_atm'] = float(np.sqrt(sig2))
     for s in stars:
-        w = np.asarray(s['wk'], float); w = w / w.sum(); q = -2. * np.log(np.asarray(s['lk'], float) / LREF[band])
+        w = np.asarray(s['wk'], float); w = w / w.sum(); q = -2. * np.log(psf_lam(s['lk'], LREF[band]) / LREF[band])
         Q = w @ q; dE = np.asarray(s['dE'], float); dN = np.asarray(s['dN'], float)
         s['_bq'] = np.array([Q, w @ ((q - Q) * (dE - w @ dE)), w @ ((q - Q) * (dN - w @ dN))])
     med = np.median([s['_bq'] for s in fit_gaia], axis=0); CTX['cw_med'] = np.array(med, float)

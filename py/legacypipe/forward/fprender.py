@@ -25,6 +25,7 @@ from scipy.spatial import cKDTree
 from scipy.ndimage import map_coordinates
 from scipy.signal import fftconvolve
 
+from legacypipe.forward.sed import psf_lam
 RAD2MAS = 180. / np.pi * 3600e3
 BPRP_ZP = 0.357          # observed Gaia BP-RP (Vega) minus library synthetic BP-RP (AB), as in the fitter
 
@@ -329,7 +330,7 @@ class Calib(object):
         """Two numbers that give the centroid of a star of this SED relative to the reference star: (A [mas], B [nm]).
         Its shift is A times the refraction vector (HDU REFRACT) plus B (LATL1 + LATL3 rho^2 + LATL5 rho^4) (xi, eta) [mas]."""
         def ab(s):
-            w = s[0] / s[0].sum(); return float(w @ (self.sc * (n1_std(s[1]) - n1_std(self.lref)) * RAD2MAS)), float(w @ (s[1] - self.lref))
+            w = s[0] / s[0].sum(); return float(w @ (self.sc * (n1_std(s[1]) - n1_std(self.lref)) * RAD2MAS)), float(w @ (psf_lam(s[1], self.lref) - self.lref))
         a, b = ab(self.refsed if sed is None else sed); a0, b0 = ab(self.refsed)
         return a - a0, b - b0
     def locate(self, ccd, ra, dec):
@@ -450,7 +451,7 @@ class Calib(object):
         """Displacement [arcsec] (East, North) of each wavelength bin of the star from the position of the reference star."""
         tE, tN = _grid_interp(self.refract[self.ic[ccd]], x, y, self.step, self.node0); L1, L3, L5 = self.lat; rho2 = xi ** 2 + eta ** 2
         def disp(lk):
-            dr = self.sc * (n1_std(lk) - n1_std(self.lref)) * RAD2MAS; lat = (L1 + L3 * rho2 + L5 * rho2 ** 2) * (lk - self.lref)
+            dr = self.sc * (n1_std(lk) - n1_std(self.lref)) * RAD2MAS; lat = (L1 + L3 * rho2 + L5 * rho2 ** 2) * (psf_lam(lk, self.lref) - self.lref)
             return dr * tE + lat * xi, dr * tN + lat * eta
         wk, lk = sed; wr, lr = self.refsed; dE, dN = disp(lk); rE, rN = disp(lr)
         return (dE - np.sum(wr * rE) / wr.sum()) / 1000., (dN - np.sum(wr * rN) / wr.sum()) / 1000.
@@ -464,7 +465,7 @@ class Calib(object):
             m3 = m3 + np.array([map_coordinates(p, co, order=1, mode='constant')[0] for p in img])
         lop = np.zeros(2)
         if self.betaw:
-            wk, lk = sed; w = wk / wk.sum(); q = -2. * np.log(lk / self.lref); Q = w @ q
+            wk, lk = sed; w = wk / wk.sum(); q = -2. * np.log(psf_lam(lk, self.lref) / self.lref); Q = w @ q
             b = np.array([Q, w @ ((q - Q) * (dE - w @ dE)), w @ ((q - Q) * (dN - w @ dN))]) - self.cw0
             m3 = m3 + self.betaw * self.sig2 * b[0] * np.array([1., 1., 0.]); lop = -self.betaw * self.sig2 * b[1:]
         return m3, lop

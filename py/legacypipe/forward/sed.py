@@ -49,6 +49,11 @@ MAS = np.degrees(1.) * 3.6e6
 def n_air(l):
     s = 1e3 / np.asarray(l, float); return (8342.13 + 2406030. / (130. - s * s) + 15997. / (38.9 - s * s)) * 1e-8
 
+def psf_lam(l, lref):
+    """Wavelength [nm] at which the width of the PSF and the lateral color are taken: l inside the band, lref for light far outside it (the red leak of u), where those
+    laws, fitted within the band, do not hold.  Refraction always takes l itself."""
+    l = np.asarray(l, float); return np.where(np.abs(l / lref - 1.) < .35, l, lref)
+
 def nearest_templates(lib, kd, refcol, gr=np.nan, rz=np.nan, gz=np.nan, bprp=np.nan):
     """Rows of the star library for a source with these colors (NaN: unknown), nearest first: NNEAR templates nearest in (g-r, r-z), or in the first
     known of g-r, r-z, g-z, Gaia BP-RP, or in the reference color."""
