@@ -13,11 +13,12 @@ Maps: plane i belongs to row i of CCDS; each map HDU has BINNING = B pixels; bin
 min(B j + (B-1)/2, n-1); bilinear interpolation between bin centers, constant beyond the outer centers.
 A CCD of NX x NY pixels uses the first ceil(NX / B) x ceil(NY / B) bins of its plane (planes are padded to the largest CCD).
 Flux convention (as for DECam in legacypipe): a star's flux within 3.5 arcsec radius is its calibrated flux.  Rubin's nJy scale
-makes the flux within 12 pixels (2.4 arcsec) the calibrated flux, so nanomaggy = nJy / (3631 CAPER), CAPER = flux(3.5")/flux(2.4")
-of bright stars of the visit, from Rubin's catalog apertures (dp2_visit_apcorr.py).
+makes the flux within 12 pixels (2.4 arcsec radius) the calibrated flux, so nanomaggy = nJy / (3631 CAPER), CAPER = flux(3.5")/flux(2.4"),
+both radii, of a star in our own PSF model of the visit (psf file of the run), which is measured to 3.5 arcsec and beyond on its bright
+stars.  Nothing is read from Rubin's catalog (until 2026-12-28 CAPER came from its aperture fluxes; the two agree to 1 mmag, 2 in y).
 Noise: the VARIANCE plane holds sky + read noise + source Poisson noise; without the sources: VARIANCE - image / (electrons
 per image unit) [image unit^2].
-usage: python -m legacypipe.forward.fp_imcal_lsst APSRCDIR VISIT [VISIT ...] [--run dp2-v1] [--check]"""
+usage: python -m legacypipe.forward.fp_imcal_lsst VISIT [VISIT ...] --run RUN [--check]      (after the PSF and astrometry files of the run)"""
 import sys, os, io, json, numpy as np
 from legacypipe.forward import fppaths, rubin_svi
 from astropy.io import fits
@@ -27,7 +28,7 @@ from scipy.interpolate import RectBivariateSpline
 from legacypipe.forward import provenance; provenance.begin()
 args = [a for a in sys.argv[1:] if not a.startswith('--')]; run = sys.argv[sys.argv.index('--run') + 1] if '--run' in sys.argv else 'dp2-v1'
 if '--run' in sys.argv: args.remove(run)
-apdir, visits = args[0], [int(v) for v in args[1:]]; check = '--check' in sys.argv; os.umask(0o027)
+visits = [int(v) for v in args]; check = '--check' in sys.argv; os.umask(0o027)
 BS, BE = 64, 128; REJECT = rubin_svi.REJECT_PLANES          # mask planes with zero weight
 def cheb(o, X, Y):
     """Chebyshev field at pixel (X, Y): coefficient [i][j] multiplies T_i(y') T_j(x'), the box of the CCD scaled to [-1, 1]."""
@@ -51,27 +52,27 @@ def tail(f, off):
     a0 = min(int(r['HDRADDR']) for r in ix if str(r['EXTNAME']).startswith('BACKGROUNDS') or str(r['EXTNAME']) == 'JSON'); f.seek(off + a0)
     H = fits.open(io.BytesIO(prim + f.read(int(h0['INDXADDR']) - a0))); return h0, H, rubin_svi.read_meta(f, off)[2], h1
 def bins(n, b): return np.minimum(b * np.arange(int(np.ceil(n / b))) + (b - 1) / 2., n - 1.)
-def med(a): return float(np.median(a)) if len(a) else np.nan
+def caper(run, v, every=6):
+    """flux(3.5 arcsec) / flux(2.4 arcsec), both radii, of a star of the reference color in our PSF model, at the centers of every sixth CCD: median, and by CCD name."""
+    from legacypipe.forward.fprender import Calib
+    rd = fppaths.run_dir('lsstcam', run); cal = Calib(fppaths.find_product(rd, 'psf', v), fppaths.find_product(rd, 'astrom', v), calib_dir=rd); q = {}; n = 8; y, x = np.mgrid[-20:21, -20:21]; o = (np.arange(n) + .5) / n - .5
+    inside = lambda R: np.mean([np.hypot(x + a, y + b) < R for a in o for b in o], 0); w1, w0 = inside(3.5 / .2), inside(2.4 / .2)
+    for c in list(cal.ic)[::every]: p = cal.psf_image(c, 2000., 2000., half=20, recenter=True); q[str(c).strip()] = float((p * w1).sum() / (p * w0).sum())
+    return float(np.median(list(q.values()))), q
 for v in visits:
     provenance.item()
     z = fppaths.rubin_visit_zip(v); night = fppaths.night_of('lsst', v); mem = fppaths.rubin_members(z); nc = len(mem); rel = z[z.index('/lsstcam/') + 1:]
-    A = Table.read('%s/apsrc-%d.ecsv' % (apdir, v)); g = lambda c: np.ma.filled(np.ma.asarray(A[c], float), np.nan)
-    a12, a17, a25, ain, ext, ax, ay, adet = g('ap12Flux'), g('ap17Flux'), g('ap25Flux'), g('apFlux_12_0_instFlux'), g('extendedness'), g('x'), g('y'), np.asarray(A['detector'])
-    star = (ext == 0) & np.isfinite(a12 * a17 * a25) & (a12 > 0); r17 = a17 / a12; r25 = a25 / a17; star &= (np.abs(r17 - med(r17[star])) < 0.03) & (np.abs(r25 - med(r25[star])) < 0.03)
-    cap = lambda m: med(r17[m]) * (1. + 0.09 * (med(r25[m]) - 1.))       # 17 -> 17.5 pixels: 9% of the growth from 17 to 25 pixels (wing falling as r^-3.1)
-    CAPER = cap(star); csig = 1.4826 * med(np.abs(r17[star] - med(r17[star])))
-    rows, amps, emap, smap, chk = [], [], [], [], []; D0 = None
+    CAPER, capccd = caper(run, v); csig = float(np.std(list(capccd.values())))
+    rows, amps, emap, smap = [], [], [], []; D0 = None
     with open(z, 'rb') as f:
         for name, det, off, size in mem:
             h0, H, D, h1 = tail(f, int(off)); D0 = D0 or D; cdm = [float(h1['PC%d_%d' % (i, j)]) * float(h1.get('CDELT%d' % i, 1.)) for i in (1, 2) for j in (1, 2)]; nx, ny = D['image']['data']['value']['shape'][1], D['image']['data']['value']['shape'][0]; ss = D['summary_stats']; dnum = int(D['obs_info']['detector_num'])
             X, Y = np.meshgrid(bins(nx, BS), bins(ny, BS)); S = field(D['photometric_scaling'], X, Y, H); XE, YE = np.meshgrid(bins(nx, BE), bins(ny, BE)); S0 = float(field(D['photometric_scaling'], np.array((nx - 1) / 2.), np.array((ny - 1) / 2.), H))
             bg = D['backgrounds']; sky_e = field(bg['fields'][bg['subtracted']], X, Y, H); emap.append(S0 / field(D['photometric_scaling'], XE, YE, H)); smap.append(sky_e * S)
-            m = star & (adet == dnum) & np.isfinite(ain) & (ain > 0)
-            if m.sum() >= 5: chk.append(med(a12[m] / ain[m] / field(D['photometric_scaling'], ax[m], ay[m], H)))
-            g_ = lambda k: float(ss[k]) if ss.get(k) is not None else np.nan; sky, mv = g_('skyBg'), g_('meanVar'); am = D['detector']['amplifiers']; mc = adet == dnum
+            g_ = lambda k: float(ss[k]) if ss.get(k) is not None else np.nan; sky, mv = g_('skyBg'), g_('meanVar'); am = D['detector']['amplifiers']
             rows.append((str(det), dnum, nx, ny, str(D['detector']['attributes'].get('physical_type', '')), rel, str(name), int(off), int(size), 1. / (3631. * CAPER), 1. / S0, sky, sky * S0, g_('skyNoise') * S0, mv,
                          float(np.sqrt(max(mv - sky, 0.))), float(min(a['nominal_calibrations']['saturation'] for a in am)) * S0, 2.3548 * g_('psfSigma') * g_('pixelScale'), g_('pixelScale'), g_('ra'), g_('dec'), g_('zeroPoint'),
-                         int(ss.get('nPsfStar') or 0), cap(star & mc) if (star & mc).sum() >= 5 else np.nan, int((star & mc).sum()), float(h1['CRPIX1']), float(h1['CRPIX2']), float(h1['CRVAL1']), float(h1['CRVAL2'])) + tuple(cdm))
+                         int(ss.get('nPsfStar') or 0), capccd.get(str(det).strip(), np.nan), 0, float(h1['CRPIX1']), float(h1['CRPIX2']), float(h1['CRVAL1']), float(h1['CRVAL2'])) + tuple(cdm))
             for a in am:
                 c = a['nominal_calibrations']; b = a['bbox']; amps.append((str(det), str(a['name']), b['x']['start'], b['x']['stop'], b['y']['start'], b['y']['stop'], str(a['readout_corner']), float(c['gain']), float(c['read_noise']), float(c['saturation'])))
     C = Table(rows=rows, names=['CCDNAME', 'DETECTOR', 'NX', 'NY', 'PHYSTYPE', 'IMGPATH', 'MEMBER', 'OFFSET', 'SIZE', 'FLUXSCALE', 'ELECPERUNIT', 'SKY_E', 'SKYLEVEL', 'SKYRMS', 'MEANVAR_E', 'RDNOISE', 'SATURATE', 'FWHM', 'PIXSCALE', 'RA', 'DEC', 'ZPT_E', 'NPSFSTAR', 'CAPER_CCD', 'NCAPER', 'CRPIX1', 'CRPIX2', 'CRVAL1', 'CRVAL2', 'CD1_1', 'CD1_2', 'CD2_1', 'CD2_2'])
@@ -92,10 +93,10 @@ for v in visits:
                         ('IMGUNIT', 'nJy', 'unit of the pixels'), ('IMGROOT', 'FORWARD_DATA_DIR', 'environment variable IMGPATH etc. are relative to'), ('WTKIND', 'variance', 'the weight plane holds: variance or invvar'), ('MASKKIND', 'bits', 'mask plane: bits (MASKBITS.BIT = bit number) or codes'), ('TIMESYS', 'TAI', 'time scale of MJD-BEG and MJD-MID'), ('MJD-BEG', mb, '[d] start of the exposure'), ('MJD-MID', 0.5 * (mb + me), '[d] middle of the exposure'), ('EXPTIME', float(o['exposure_time']), '[s]'),
                         ('AIRMASS', float(o['boresight_airmass']), 'at the boresight'), ('ROTANGLE', float(o['boresight_rotation_angle']), '[deg] camera rotation on the sky'), ('AZ', float(o['altaz_begin'][0]), '[deg] at the start'),
                         ('ALT', float(o['altaz_begin'][1]), '[deg] at the start'), ('RA_BORE', float(o['tracking_radec'][0]), '[deg]'), ('DEC_BORE', float(o['tracking_radec'][1]), '[deg]'), ('PRESSURE', float(o['pressure']), '[hPa]'),
-                        ('TEMP', float(o['temperature']), '[K]'), ('HUMIDITY', float(o['relative_humidity']), '[percent]'), ('NCCD', nc, 'CCDs with a visit image'), ('CAPER', CAPER, 'flux(3.5 arcsec) / flux(2.4 arcsec) of bright stars'),
-                        ('CAPERSIG', csig, 'star-to-star scatter of the 17/12 pixel ratio'), ('NCAPER', int(star.sum()), 'stars used for CAPER'), ('FLUXCONV', 'aperture 3.5 arcsec radius', 'a star has its calibrated flux within this'),
+                        ('TEMP', float(o['temperature']), '[K]'), ('HUMIDITY', float(o['relative_humidity']), '[percent]'), ('NCCD', nc, 'CCDs with a visit image'), ('CAPER', CAPER, 'flux(3.5 arcsec) / flux(2.4 arcsec), radii, of our PSF'),
+                        ('CAPERSIG', csig, 'rms of CAPER over the CCDs sampled'), ('NCAPER', len(capccd), 'CCDs where CAPER was taken from the PSF model'), ('FLUXCONV', 'aperture 3.5 arcsec radius', 'a star has its calibrated flux within this'),
                         ('ZPREF', 'Rubin DP2 nJy scale', 'source of the absolute calibration'), ('VARSRC', True, 'VARIANCE plane includes source Poisson noise'), ('SKYSUB', str(bg['subtracted']), 'background model subtracted from the pixels'),
-                        ('SCALCHK', med(np.array(chk)) if chk else np.nan, 'catalog nJy/electron over our scaling field, median'), ('RUBINRUN', str(D0['butler_info']['dataset']['run'])[-68:], 'end of the Butler run name')): h[k] = (val, com)
+                        ('RUBINRUN', str(D0['butler_info']['dataset']['run'])[-68:], 'end of the Butler run name')): h[k] = (val, com)
     h['COMMENT'] = 'Image calibration of one exposure (fp_imcal_lsst.py).  HDUs are found by name; plane i of a map is row i of CCDS.'
     def cube(name, a, unit, com, b):
         ny_, nx_ = max(np.shape(x)[0] for x in a), max(np.shape(x)[1] for x in a); a = [np.pad(x, ((0, ny_ - np.shape(x)[0]), (0, nx_ - np.shape(x)[1])), mode='edge') for x in a]   # CCDs of different sizes: padded to the largest
@@ -108,9 +109,8 @@ for v in visits:
           tab(M, 'MASKBITS', 'Bits of the MASK plane; REJECT: Tractor gives the pixel zero weight.'), tab(P, 'PROCESSING', 'APPLIED: T already applied to the pixels, F not applied, U not established.'),
           tab(F, 'FILES', 'PATH is relative to the directory named by the environment variable ROOT.')]
     out = fppaths.product('lsst', run, 'imcal', v, night, mkdir=True); fits.HDUList(hl).writeto(out, overwrite=True); provenance.stamp(out); os.chmod(out, 0o640)
-    print('%d %s: %d CCDs, CAPER %.4f (%d stars, scatter %.4f), catalog/our scaling %.5f, seeing %.2f", sky %.0f e-, %.1f MB -> %s' % (v, D0['band'], nc, CAPER, star.sum(), csig, h['SCALCHK'], np.nanmedian(C['FWHM']), np.nanmedian(C['SKY_E']), os.path.getsize(out) / 1e6, out.split('calib/')[1]), flush=True)
+    print('%d %s: %d CCDs, CAPER %.4f (our PSF on %d CCDs, rms %.4f), seeing %.2f", sky %.0f e-, %.1f MB -> %s' % (v, D0['band'], nc, CAPER, len(capccd), csig, np.nanmedian(C['FWHM']), np.nanmedian(C['SKY_E']), os.path.getsize(out) / 1e6, out.split('calib/')[1]), flush=True)
     if check:
-        r = np.array(chk); print('  per-CCD catalog/our scaling: min %.5f max %.5f rms %.5f over %d CCDs' % (r.min(), r.max(), r.std(), len(r)))
         e = np.concatenate([x.ravel() for x in emap]); print('  ELECMAP range %.4f-%.4f; SKYMAP median %.1f nJy, within-CCD rms (median over CCDs) %.2f nJy; per-CCD CAPER rms %.4f' % (e.min(), e.max(), np.median(np.concatenate([x.ravel() for x in smap])), np.median([x.std() for x in smap]), np.nanstd(C['CAPER_CCD'])))
         from scipy.interpolate import RegularGridInterpolator
         with open(z, 'rb') as f:

@@ -19,6 +19,7 @@ The model of a star:
              J (pixel - star), J = d(East, North)/d(x, y) of the CCD at the star.
   brighter-fatter   charge moved between pixels, from the model itself, its flux and the sky level.
 """
+import os
 import numpy as np, fitsio
 from scipy.spatial import cKDTree
 from scipy.ndimage import map_coordinates
@@ -91,7 +92,11 @@ class Calib(object):
         # ---- PSF: analytic profile and tabulated small-scale maps
         self.wing = None                                                    # wing table (HDU WING), read below
         self.prm = tuple(float(h[k]) for k in ('ANA_FWHM', 'ANA_BETA', 'ANA_FW', 'ANA_AW', 'ANA_BW', 'ANA_NORM', 'ANA_CE', 'ANA_CN'))
-        G = fitsio.read(psf_fn, ext='PSF_' + stage).astype(float); gh = fitsio.read_header(psf_fn, ext='PSF_' + stage)
+        ext = [str(x.get_extname()) for x in fitsio.FITS(psf_fn)[1:]]
+        self.wadd = None; self.wnorm = 1.
+        if 'WING_ADD' in ext and not os.environ.get('LEGACYPIPE_NO_WING_ADD'):           # wing of the exposure from its bright stars (fp_wingadd.py); wnorm: factor on the whole PSF
+            t = fitsio.read(psf_fn, ext='WING_ADD'); self.wadd = (t['R'].astype(float), t['D'].astype(float) * self.pix ** 2); self.wnorm = float(fitsio.read_header(psf_fn, ext='WING_ADD')['WADDNORM']); self.prm = self.prm[:5] + (self.prm[5] * self.wnorm,) + self.prm[6:]
+        G = self.wnorm * fitsio.read(psf_fn, ext='PSF_' + stage).astype(float); gh = fitsio.read_header(psf_fn, ext='PSF_' + stage)
         self.ng = G.shape[-1]; self.gs = float(gh['CDELT1']); self.rga = (self.ng // 2) * self.gs
         self.G = G.reshape(G.shape[0], -1)                                  # (terms, NG*NG), already tapered
         T = fitsio.read(psf_fn, ext='TERMS'); self.ti = T['I'].astype(int); self.tj = T['J'].astype(int)
@@ -104,7 +109,6 @@ class Calib(object):
         Py, Px = np.gradient(P, self.gs); Pyy, _ = np.gradient(Py, self.gs); Pxy, Pxx = np.gradient(Px, self.gs)
         self.sbasis = np.array([Pxx.ravel() / 2., Pyy.ravel() / 2., Pxy.ravel()])
         Ly, Lx = np.gradient(Pxx / 2. + Pyy / 2., self.gs); self.tbasis = np.array([Lx.ravel(), Ly.ravel()])
-        ext = [str(x.get_extname()) for x in fitsio.FITS(psf_fn)[1:]]
         if 'WING' in ext and h.get('WINGTAB', False):
             # radial table added to the analytic profile; not part of the second-derivative bases above, which stay as the fitter had them
             self.wing = (fitsio.read(psf_fn, ext='WING')['DPROF'].astype(float), float(fitsio.read_header(psf_fn, ext='WING')['RSTEP']))
@@ -132,7 +136,7 @@ class Calib(object):
         self.outstat = None; self._outfn = str(h.get('OUTERF', 'none')).strip() if h.get('OUTER', False) else None          # fixed outer light (fp_outer.py): file, resolved below
         self.mom = None; self.shp = None
         if 'SHAPE_MAP' in ext:                      # further patterns of the shape of the PSF (fp_shape.py), the taper included
-            sh = fitsio.read_header(psf_fn, ext='SHAPE_MAP'); self.shp = (fitsio.read(psf_fn, ext='SHAPE_MAP').astype(float), float(sh['CDELT1']), float(sh['CRPIX1']) - 1.); self.shb = fitsio.read(psf_fn, ext='SHAPE_BASIS').astype(float); self.shb = self.shb.reshape(len(self.shb), -1)
+            sh = fitsio.read_header(psf_fn, ext='SHAPE_MAP'); self.shp = (self.wnorm * fitsio.read(psf_fn, ext='SHAPE_MAP').astype(float), float(sh['CDELT1']), float(sh['CRPIX1']) - 1.); self.shb = fitsio.read(psf_fn, ext='SHAPE_BASIS').astype(float); self.shb = self.shb.reshape(len(self.shb), -1)
         if 'MOMENT_MAP' in ext and h.get('MOMMAP', False):
             mh = fitsio.read_header(psf_fn, ext='MOMENT_MAP')
             self.mom = (fitsio.read(psf_fn, ext='MOMENT_MAP').astype(float), float(mh['CDELT1']), float(mh['CRPIX1']) - 1.)
@@ -166,7 +170,6 @@ class Calib(object):
             self.lat = (float(ah['LATL1']), float(ah['LATL3']), float(ah['LATL5'])); self.statamp = float(ah['STATAMP'])
             files = {str(r['ROLE']).strip(): str(r['PATH']).strip() for r in fitsio.read(astrom_fn, ext='FILES')}
             self.bprp_zp = float(ah['BPRP_ZP']) if 'BPRP_ZP' in ah else BPRP_ZP
-        import os
         def _resolve(path):
             # a path stored in the astrometry file: absolute, or relative to the calibration root ($FORWARD_CALIB_DIR, or the
             # root that holds the astrometry file itself: ROOT/<camera>/<run>/astrom/<night>/astrom-<expnum>.fits)
@@ -291,6 +294,7 @@ class Calib(object):
         v = self.outstat.density(qE, qN, up_pa(ra, dec, self.outbore, self.outq0), self.prm[0], self.prm[1], px, py, ccd, tt, fac, own, sed, bprp) * self.pix ** 2
         r2 = np.asarray(qE) ** 2 + np.asarray(qN) ** 2
         if self.outedge: v = v + self.outedge * (np.maximum(r2, 4.) / 16.) ** -3.5                         # edge of the core
+        if self.wadd is not None: v = self.wnorm * (v + np.interp(np.sqrt(r2), *self.wadd, right=0.))
         if (var or fac != 1.) and window: v = v + (fac - 1.) * self.ana(r2)          # the wing of the exposure too
         if not window: return v
         t = np.clip((np.hypot(qE, qN) - (self.rcore - self.taperw)) / self.taperw, 0., 1.); return v * 0.5 * (1. - np.cos(np.pi * t))
