@@ -166,9 +166,9 @@ p.add_argument('--dump-normal', default=None,
                help='benchmark input for fp_accel.py: after the first accumulate-and-solve of the first stage, write the inputs of that '
                     'step (per-star operators, weights, residuals, field terms, regularization) and its solution and timings to this '
                     '.npz file, then stop.  A temporary test file, not a product')
-p.add_argument('--gp-kernel', default='iso', choices=['iso', 'iso2', '2d'],
-               help='kernel of --astro-map gp: iso (default; A exp(-(r/L)^g) fitted to the radial correlation function of the offsets, '
-                    'which stays well determined in sparse fields), iso2 (test: A1 exp(-(r/L1)^g) + A2 exp(-(r/L2)^2), a short and a long '
+p.add_argument('--gp-kernel', default='ellipse', choices=['ellipse', 'iso', 'iso2', '2d'],
+               help='kernel of --astro-map gp: ellipse (default since 2026-12-28; fp_turb.py: A exp(-(rho/L)^g) with elliptical distance rho, E and N separately, and the noise of the stars by '
+                    'maximum likelihood), iso (the default before; A exp(-(r/L)^g) fitted to the radial correlation function of the offsets: too smooth below 3 arcmin), iso2 (test: A1 exp(-(r/L1)^g) + A2 exp(-(r/L2)^2), a short and a long '
                     'component, which follows the offsets better where stars are dense) or 2d (the binned two-dimensional correlation function itself; its '
                     'zero lag is biased high where pairs are few)')
 p.add_argument('--astro-sigma', type=float, default=None, help='[arcmin] kernel width of --astro-map mean (default: from the density of '
@@ -236,6 +236,7 @@ a = p.parse_args()
 from legacypipe.forward import provenance
 if __name__ == '__main__': provenance.begin(a)
 if a.ccd_astro != 'off' and a.astro_map != 'gp': sys.exit('--ccd-astro needs --astro-map gp')
+if a.ccd_astro != 'off' and a.gp_kernel == 'ellipse': a.gp_kernel = 'iso'          # the terms per CCD exist for the older kernels only
 INSTR = a.instrument; PIX0 = 0.262
 if a.gmax is None: a.gmax = 20.7 if INSTR == 'lsst' else 20.0      # fainter than 20.7 most Gaia sources have no proper motion or a poor one
 if a.map_gmax is None and INSTR == 'lsst': a.map_gmax = a.gmax
@@ -1057,6 +1058,7 @@ def astro_map_at(xi, eta, ccd=None):
     mean map: kernel-weighted mean of all map stars)."""
     m = CTX.get('amap'); xi = np.asarray(xi, float).ravel(); eta = np.asarray(eta, float).ravel(); out = np.zeros((len(xi), 2))
     if m is None: return out
+    if m[0] == 'ellipse': return m[1](np.c_[xi, eta] * 60.)
     if m[0] == 'gp':
         xy, sol = m[1], m[2]
         P = np.array([xi ** i * eta ** j for i in range(4) for j in range(4 - i)]).T
@@ -2542,6 +2544,16 @@ def apply_gp_map(stars, tag, nfold=5):
             w_ = v_[j_ == i_]
             if len(w_) >= 8: m_[i_] = np.median(w_)
         return m_[j_]
+    if a.gp_kernel == 'ellipse':
+        from legacypipe.forward import fp_turb
+        at, pt, par, nn = fp_turb.make_map(xy * 60., off, -2.5 * np.log10(np.maximum([s['f'] for s in A], 1e-3))); pred = np.zeros((len(G), 2)); pred[~rest] = pt[ina[~rest]]          # stars of the map: from all others
+        if rest.any(): pred[rest] = at(xg[rest] * 60.)
+        for s in stars:
+            if s['half'] >= 2: s['map_mas'] = np.zeros(2)
+        for s, mm in zip(G, pred): s['map_mas'] = mm; dpix = np.linalg.solve(s['J0'], mm / 1000.); s['fx'] = s['fx0'] + dpix[0]; s['fy'] = s['fy0'] + dpix[1]
+        CTX['gp_cards'] = fp_turb.cards(par); c_ = {k_: v_ for k_, v_, _ in CTX['gp_cards']}; CTX['gp_info'] = (c_['GPAMPE'], c_['GPAMPN'], c_['GPLENE'], c_['GPLENN']); CTX['amap'] = ('ellipse', at); CTX['amap_ids'] = {id(s) for s in A}; CTX['ccdast'] = {}
+        print('astrometric map by Gaussian process from %i stars (used: %i E, %i N). E: %s. N: %s. rms correction %.1f mas (E) %.1f mas (N)' % (n_, nn[0], nn[1], *[fp_turb.describe(t_) if np.isfinite(t_[0]) else 'too few stars, cubic only' for t_ in par], *np.std(pred, axis=0)), flush=True)
+        return
     pred = np.zeros((len(G), 2)); info = []; kpar = []; kpar2 = []; gpsol = []
     CA = a.ccd_astro == 'affine'; CTX['ccdast'] = {}
     if CA:
@@ -3246,6 +3258,7 @@ if __name__ == '__main__':
                 BPRP_ZP=(BPRP_ZP, '[mag] added to the library BP-RP (AB) to match Gaia BP-RP'),
                 PIXSCALE=(PIX, '[arcsec] nominal pixel'), DATE=(datetime.date.today().isoformat(), 'written'), CODE=('fp_psf6.py', 'fitter, legacypipe.forward'))
     ahdr['CCDAST'] = (a.ccd_astro, 'per-CCD offset and linear terms in SMOOTH: off, affine')
+    for k_, v_, t_ in CTX.get('gp_cards', []): ahdr[k_] = (v_, t_)
     if INSTR == 'lsst' or a.wcs == 'own':
         from legacypipe.forward import fp_wcs
         sol_ = CTX.get('solution') or fp_wcs.find_solution(INSTR, a.expnum, a.calib_run); solh_ = fp_wcs.solution_hdus(sol_)
