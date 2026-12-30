@@ -11,6 +11,8 @@ def debug(*args):
     from legacypipe.utils import log_debug
     log_debug(logger, args)
 
+LSST_EXTINCTIONS = dict(u=4.145, g=3.237, r=2.273, i=1.684, z=1.323, y=1.088)
+
 def clean_column_name(col):
     # suprime "I-A-L427", etc
     return col.replace('-', '_')
@@ -44,7 +46,7 @@ def _expand_flux_columns(T, bands, allbands, keys):
 
 def format_catalog(T, bands, allbands, release,
                    N_wise_epochs=None,
-                   motions=True, gaia_tagalong=False):
+                   motions=True, gaia_tagalong=False, dust_system='DES'):
     from astrometry.libkd.spherematch import match_radec
 
     has_wise =    'flux_w1'    in T.columns()
@@ -85,9 +87,10 @@ def format_catalog(T, bands, allbands, release,
     for b in allbands:
         if b in ['u','g','r','i','z','Y','y']:
             dust_bands.append(b)
-    filts = ['%s %s' % ('LSST' if f == 'y' else 'DES', f) for f in dust_bands]
-    # Tractor has no coefficient for the y band of LSST: A / E(B-V) of SFD98 from Schlafly & Finkbeiner 2011, table 6, R_V = 3.1
-    SFDMap.extinctions.setdefault('LSST y', 1.088)
+    filts = ['%s %s' % ('LSST' if f == 'y' else dust_system, f) for f in dust_bands]
+    # The LSST bands are not in Tractor's table: A / E(B-V) of SFD98 from Schlafly & Finkbeiner 2011, table 6, R_V = 3.1
+    for f,a in LSST_EXTINCTIONS.items():
+        SFDMap.extinctions.setdefault('LSST %s' % f, a)
     wisebands = ['WISE W1', 'WISE W2', 'WISE W3', 'WISE W4']
     galexbands = ['FUV', 'NUV']
     ebv,ext = sfd.extinction(filts + wisebands + galexbands, T.ra, T.dec, get_ebv=True)

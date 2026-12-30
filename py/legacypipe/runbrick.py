@@ -4352,8 +4352,16 @@ def stage_writecat(
     else:
         info('unWISE time-resolved version: %s - saving %i elements' % (dirname, N_wise_epochs))
 
+    # Galactic extinction (mw_transmission_*): coefficients of the LSST filters if all images are from LSSTCam
+    ccds = kwargs.get('ccds')
+    dust_system = 'DES'
+    if ccds is not None and np.all([str(c).strip() == 'lsstcam' for c in ccds.camera]):
+        dust_system = 'LSST'
+    primhdr.add_record(dict(name='DUSTSYS', value=dust_system,
+                            comment='filters of the mw_transmission coefficients'))
     columns,units = format_catalog(T, bands, allbands, release,
-                                   N_wise_epochs=N_wise_epochs, motions=gaia_stars, gaia_tagalong=True)
+                                   N_wise_epochs=N_wise_epochs, motions=gaia_stars, gaia_tagalong=True,
+                                   dust_system=dust_system)
 
     if forced_bands is not None:
         from legacypipe.survey import clean_band_name
