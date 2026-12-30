@@ -1,7 +1,7 @@
 """Error of the PSF model per pixel (header FERR of the PSF file) measured from finished calibration files, for files changed after the fit (LSSTCam).
 
-The same measure as psf_error() of fp_psf6.py: Gaia stars that the PSF fit did not use (G < 19, no masked neighbor), at the positions that the astrometry file gives, flux fitted, sky
-from the image; the error f (fraction of the light of the star in a pixel) makes the sum over the pixels of light x (residual^2 / (formal variance + (f light)^2) / (1 - leverage) - 1) zero.
+The same measure as psf_error() of fp_psf6.py: Gaia stars that the PSF fit did not use (G < 19, no masked neighbor), at the positions that the astrometry file gives, with their Gaia BP/RP
+spectra as SEDs (as in the fit and in Tractor), flux fitted, sky from the image; the error f (fraction of the light of the star in a pixel) makes the sum over the pixels of light x (residual^2 / (formal variance + (f light)^2) / (1 - leverage) - 1) zero.
 
 usage: python -m legacypipe.forward.fp_moderr RUN VISIT ... [--nproc N] [--write]
 --write: header FERR, FERR04, FERR08, FERR15, FERRN of the PSF file; the value of the fit stays in FERRFIT."""
@@ -15,7 +15,7 @@ def _ccd(job):
     yy, xx = np.mgrid[-H:H + 1, -H:H + 1]; k_ = np.hypot(xx, yy) <= 15.
     for s in t:
         n = lambda k: s[k] if s[k] != 0 else np.nan; f = float(s['flux_sky'])
-        try: m = cal.render(c.ccdname, s['ra'], s['dec'], f, n('gr'), n('rz'), n('gz'), s['bprp'], half=H)
+        try: m = cal.render(c.ccdname, s['ra'], s['dec'], f, n('gr'), n('rz'), n('gz'), s['bprp'], half=H, xp=_G['xp'].get(s['sid']) if _G['xp'] else None)
         except Exception: continue
         ix, iy = m['ix'], m['iy']
         if ix - H < 0 or iy - H < 0 or ix + H >= L['W'] or iy + H >= L['H']: continue
@@ -25,8 +25,8 @@ def _ccd(job):
         out.append((u, v, np.where(ok, d - u, 0.), np.clip(q * (e * u * u - 2 * b * u + a) / dt, 0., .8), r, float(s['gmag_gaia'])))
     return out
 def measure(cal, stars, visit, run, nproc=8, nstar=1500):
-    from legacypipe.forward import fp_lsst; from multiprocessing import get_context
-    T = stars[(stars['half'] == 1) & (stars['nmask'] == 0) & (stars['bad'] == 0) & (stars['gmag_gaia'] < 19.) & (stars['flux_sky'] > 0)]; T = T[np.argsort(T['sid'] % 9973)[:nstar]]; nm = np.char.strip(T['ccd'].astype(str)); _G['cal'] = cal; J = [(c, T[nm == c.ccdname]) for c in fp_lsst.visit_ccds(int(visit), run=run) if (nm == c.ccdname).any()]
+    from legacypipe.forward import fp_lsst; from legacypipe.forward.gaia_xpsed import XpTable; from multiprocessing import get_context
+    T = stars[(stars['half'] == 1) & (stars['nmask'] == 0) & (stars['bad'] == 0) & (stars['gmag_gaia'] < 19.) & (stars['flux_sky'] > 0)]; T = T[np.argsort(T['sid'] % 9973)[:nstar]]; nm = np.char.strip(T['ccd'].astype(str)); _G['cal'] = cal; _G['xp'] = None if cal.xpbins is None or not cal.xpbins.use else XpTable(T['ra'], T['dec']); J = [(c, T[nm == c.ccdname]) for c in fp_lsst.visit_ccds(int(visit), run=run) if (nm == c.ccdname).any()]
     with get_context('fork').Pool(nproc) as P: R = [x for y in P.imap_unordered(_ccd, J, chunksize=1) for x in y]
     M, V, E, L, R_, G = map(np.array, zip(*R)); c2 = np.mean(np.where(np.isfinite(V), E ** 2 / (V + (.02 * M) ** 2), 0.), 1); b = np.floor(G * 2); good = np.ones(len(G), bool)
     for x in np.unique(b): good[b == x] = c2[b == x] < 3. * np.median(c2[b == x])

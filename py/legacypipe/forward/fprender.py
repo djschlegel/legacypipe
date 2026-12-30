@@ -571,9 +571,9 @@ class Calib(object):
         b = self.bf(ccd, unit, flux, sky) if (bf and self.bfamp) else 0.
         qE, qN = self.star_offsets(x, y, J, sed[0], dE, dN, ix, iy, half)
         return dict(image=img + b, unit=unit, bf=b, ix=ix, iy=iy, x=x, y=y, moments=m3, qE=qE, qN=qN)
-    def render(self, ccd, ra, dec, flux, gr=np.nan, rz=np.nan, gz=np.nan, bprp=np.nan, half=15, center=None, sky=0., bf=True, pca_coefs=None):
+    def render(self, ccd, ra, dec, flux, gr=np.nan, rz=np.nan, gz=np.nan, bprp=np.nan, half=15, center=None, sky=0., bf=True, pca_coefs=None, xp=None):
         """Model star [nanomaggy] from its sky position, flux and colors.  flux multiplies the PSF of the file, which is
-        defined on the sky (column flux_sky of the star table)."""
+        defined on the sky (column flux_sky of the star table).  xp: (flux, error) of its Gaia BP/RP spectrum (gaia_xpsed.py)."""
         p = self.locate(ccd, ra, dec)
-        r = self.render_at(ccd, p['x'], p['y'], p['xi'], p['eta'], p['J'], flux, self.sed(gr, rz, gz, bprp), half, center, sky, bf, p['xp'], p['yp'], p['xw'], p['yw'], pca_coefs=pca_coefs)
+        r = self.render_at(ccd, p['x'], p['y'], p['xi'], p['eta'], p['J'], flux, self.sed_xp(self.sed(gr, rz, gz, bprp), xp), half, center, sky, bf, p['xp'], p['yp'], p['xw'], p['yw'], pca_coefs=pca_coefs)
         r.update(xi=p['xi'], eta=p['eta'], J=p['J']); return r
