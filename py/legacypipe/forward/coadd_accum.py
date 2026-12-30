@@ -18,10 +18,12 @@ def _args(spec):
     return o
 i2, f4, u1, f8 = np.int16, np.float32, np.uint8, np.float64; _l, _i, _f = ctypes.c_long, ctypes.c_int, ctypes.c_float
 
-def blur(Yo, Xo, im, wt, dq, coimg, cow, masks, nimgs, minimg, maximg, minwt, maxwt):
-    L = _lib(); a = None if L is None else _args([(Yo, i2), (Xo, i2), (im, f4), (wt, f4), (dq, i2), (coimg, f4), (cow, f4), (masks, i2), (nimgs, i2), (minimg, f4), (maximg, f4), (minwt, f4), (maxwt, f4)])
+def blur(Yo, Xo, im, wt, coimg, cow, nimgs, minimg, maximg, minwt, maxwt, minidx, maxidx, idx):
+    L = _lib(); i4 = np.int32
+    if L is None or not hasattr(L, 'accum_blur_idx'): return False
+    a = _args([(Yo, i2), (Xo, i2), (im, f4), (wt, f4), (coimg, f4), (cow, f4), (nimgs, i2), (minimg, f4), (maximg, f4), (minwt, f4), (maxwt, f4), (minidx, i4), (maxidx, i4)])
     if a is None: return False
-    L.accum_blur(_l(len(Yo)), _i(coimg.shape[1]), *a); return True
+    L.accum_blur_idx(_l(len(Yo)), _i(coimg.shape[1]), *a, _i(idx)); return True
 
 def detection(Yo, Xo, im, iv, sat, det, div, satmap, nmap, satmax):
     L = _lib()

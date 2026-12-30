@@ -294,7 +294,8 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
             debug('Blur sigmas:', addsigs)
             coimg = np.zeros((H,W), np.float32)
             cow   = np.zeros((H,W), np.float32)
-            masks = np.zeros((H,W), np.int16)
+            # number of images near saturation, which are not in the coadd
+            nsat  = np.zeros((H,W), np.int16)
             nimgs = np.zeros((H,W), np.int16)
             minimg = np.empty((H,W), np.float32)
             maximg = np.empty((H,W), np.float32)
@@ -313,14 +314,15 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
             for i_btim,r in results:
                 if r is None:
                     continue
-                Yo,Xo,iacc,wacc,macc = r
-                if False and coadd_accum.blur(Yo,Xo,iacc,wacc,macc, coimg,cow,masks,nimgs, minimg,maximg,minwt,maxwt, minidx,maxidx, i_btim):
+                Yo,Xo,iacc,wacc,sacc = r
+                if sacc is not None:
+                    nsat[Yo[sacc],Xo[sacc]] += 1
+                if coadd_accum.blur(Yo,Xo,iacc,wacc, coimg,cow,nimgs, minimg,maximg,minwt,maxwt, minidx,maxidx, i_btim):
                     # compiled sums
-                    del Yo,Xo,iacc,wacc,macc,r
+                    del Yo,Xo,iacc,wacc,sacc,r
                     continue
                 coimg[Yo,Xo] += iacc * wacc
                 cow  [Yo,Xo] += wacc
-                masks[Yo,Xo] |= macc
                 nimgs[Yo,Xo] += (wacc > 0)
                 K = np.flatnonzero((iacc < minimg[Yo,Xo]) * (wacc > 0))
                 if len(K) > 0:
@@ -332,7 +334,7 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
                     maximg[Yo[K], Xo[K]] = iacc[K]
                     maxwt [Yo[K], Xo[K]] = wacc[K]
                     maxidx[Yo[K], Xo[K]] = i_btim
-                del Yo,Xo,iacc,wacc,macc
+                del Yo,Xo,iacc,wacc,sacc
                 del r
             del results
 
@@ -348,11 +350,14 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
             minidx[nimgs < 5] = -1
             maxidx[nimgs < 5] = -1
 
-            veto = np.logical_or(star_veto,
-                                 np.logical_or(
-                binary_dilation(masks & DQ_BITS['bleed'], iterations=3),
-                binary_dilation(masks & DQ_BITS['satur'], iterations=10)))
-            del masks
+            # Near its own saturated pixels, an image is neither in the coadd
+            # nor tested (near_saturated).  The others are still tested there,
+            # if more of the images they are compared with are usable than
+            # near saturation (compare_one), but not around a star that
+            # saturates in any image (sat_star_veto).
+            veto = star_veto
+            if refobjs:
+                veto = np.logical_or(veto, (nsat > 0) * sat_star_veto(nsat, bx, by, targetwcs.pixel_scale()))
 
             # if plots:
             #     plt.clf()
@@ -360,12 +365,12 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
             #     plt.title('SATUR, BLEED veto (%s band)' % band)
             #     ps.savefig()
 
-            coimg, cow, minidx, maxidx, veto = [shared.share(a) for a in (coimg, cow, minidx, maxidx, veto)]
+            coimg, cow, minidx, maxidx, veto, nsat, nimgs = [shared.share(a) for a in (coimg, cow, minidx, maxidx, veto, nsat, nimgs)]
             R = mp.imap(
-                compare_one, [(i_btim, tim, sig, targetwcs, coimg, cow, minidx, maxidx, veto, make_badcoadds, plots,ps)
+                compare_one, [(i_btim, tim, sig, targetwcs, coimg, cow, minidx, maxidx, veto, nsat, nimgs, make_badcoadds, plots,ps)
                               for i_btim,(tim,sig) in enumerate(zip(btims,addsigs))])
-            keep = (coimg, cow, minidx, maxidx, veto)      # until the workers have read them
-            del coimg, cow, veto, minidx, maxidx
+            keep = (coimg, cow, minidx, maxidx, veto, nsat, nimgs)      # until the workers have read them
+            del coimg, cow, veto, minidx, maxidx, nsat, nimgs
 
             badcoadd_pos = None
             badcoadd_neg = None
@@ -426,12 +431,58 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
 
     return badcoadds_pos,badcoadds_neg
 
+def sat_star_veto(nsat, bx, by, pixscale, center=1., radius=5.):
+    '''Discs of *radius* arcsec around the stars at *bx*, *by* (0-indexed) that
+    are saturated in any exposure (*nsat* > 0 within *center* arcsec).'''
+    H,W = nsat.shape
+    veto = np.zeros((H,W), bool)
+    r1 = center / pixscale
+    r2 = radius / pixscale
+    for x,y in zip(bx,by):
+        if not (x > -r2 and y > -r2 and x < W+r2 and y < H+r2):
+            continue
+        xlo,xhi = [int(np.clip(np.round(x+d), 0, W)) for d in (-r2, r2+1)]
+        ylo,yhi = [int(np.clip(np.round(y+d), 0, H)) for d in (-r2, r2+1)]
+        if xlo == xhi or ylo == yhi:
+            continue
+        d2 = (((np.arange(ylo,yhi) - y)**2)[:,np.newaxis] +
+              ((np.arange(xlo,xhi) - x)**2)[np.newaxis,:])
+        if np.any((nsat[ylo:yhi, xlo:xhi] > 0) * (d2 < r1**2)):
+            veto[ylo:yhi, xlo:xhi] |= (d2 < r2**2)
+    return veto
+
+def near_saturated(tim, sig):
+    '''Pixels of *tim* that may be affected by its saturated pixels once it is
+    blurred by *sig* pixels; two boolean images, or (None, None) if there are
+    no saturated pixels.
+
+    The first is for the comparison coadd: within 10 pixels of a saturated
+    pixel, 3 pixels of a bleed trail, or 4 *sig* (where gaussian_filter ends)
+    if that is more, because masked pixels have been filled in from the coadd.
+
+    The second is for testing the image itself: the same, but still 3 pixels
+    for bleed trails, so that charge spilled beside a trail can be found.'''
+    from legacypipe.bits import DQ_BITS
+    from scipy.ndimage import maximum_filter
+    blur = int(np.ceil(4. * sig))
+    ref = own = None
+    for bit,growref,growown in [('satur', max(10, blur), max(10, blur)),
+                                ('bleed', max( 3, blur), 3)]:
+        bad = ((tim.dq & DQ_BITS[bit]) != 0).astype(np.uint8)
+        if not np.any(bad):
+            continue
+        bref = maximum_filter(bad, size=2*growref+1) > 0
+        bown = bref if growown == growref else (maximum_filter(bad, size=2*growown+1) > 0)
+        ref = bref if ref is None else (ref | bref)
+        own = bown if own is None else (own | bown)
+    return ref,own
+
 def compare_one(X):
     from scipy.ndimage.filters import gaussian_filter
     from scipy.ndimage import binary_dilation
     from astrometry.util.resample import resample_with_wcs,OverlapError
 
-    (i_tim,tim,sig,targetwcs, coimg,cow, minidx,maxidx, veto, make_badcoadds, plots,ps) = X
+    (i_tim,tim,sig,targetwcs, coimg,cow, minidx,maxidx, veto, nsat,nimgs, make_badcoadds, plots,ps) = X
     if plots:
         import pylab as plt
     H,W = targetwcs.shape
@@ -444,6 +495,20 @@ def compare_one(X):
     del img
     blurnorm = 1./(2. * np.sqrt(np.pi) * sig)
     wt = tim.getInvvar()[Yi,Xi] / np.float32(blurnorm**2)
+    # near its own saturated pixels, this image is not in the coadd (blur_resample_one) and is not tested
+    test = (veto[Yo,Xo] == False)
+    sat,own = near_saturated(tim, sig)
+    # how many of the other images are near saturation here, how many are usable
+    nsat = nsat[Yo,Xo]
+    nuse = nimgs[Yo,Xo] - (wt > 0)
+    if sat is not None:
+        sat = sat[Yi,Xi]
+        test[own[Yi,Xi]] = False
+        nsat = nsat - sat
+        nuse += sat * (wt > 0)
+    del own
+    test[(nsat > 0) * (nsat >= nuse)] = False
+    del nsat, nuse
     if Xi.dtype != np.int16:
         Yi = Yi.astype(np.int16)
         Xi = Xi.astype(np.int16)
@@ -452,6 +517,9 @@ def compare_one(X):
     # Subtract this image from the coadd
     # (unless it was already removed as the minimum or maximum)
     ownwt = np.where((minidx[Yo,Xo] == i_tim) | (maxidx[Yo,Xo] == i_tim), 0., wt).astype(np.float32)
+    if sat is not None:
+        ownwt[sat] = 0.
+        del sat
     otherwt = cow[Yo,Xo] - ownwt
     otherimg = (coimg[Yo,Xo] - rimg*ownwt) / np.maximum(otherwt, 1e-16)
     this_sig1 = 1./np.sqrt(np.median(wt[wt>0]))
@@ -513,11 +581,11 @@ def compare_one(X):
     # Significant pixels
     hotpix = ((sndiff > 5.) * (reldiff > 2.) *
               (otherwt > 1e-16) * (wt > 0.) *
-              (veto[Yo,Xo] == False))
+              test)
 
     coldpix = ((sndiff < -5.) * (reldiff < -2.) *
                (otherwt > 1e-16) * (wt > 0.) *
-               (veto[Yo,Xo] == False))
+               test)
 
     del reldiff, otherwt
 
@@ -608,7 +676,12 @@ def blur_resample_one(X):
     del img
     blurnorm = 1./(2. * np.sqrt(np.pi) * sig)
     wt = tim.getInvvar()[Yi,Xi] / np.float32(blurnorm**2)
-    return i_tim, (Yo, Xo, rimg, wt, tim.dq[Yi,Xi])
+    # no weight near saturated pixels of this image
+    sat,_ = near_saturated(tim, sig)
+    if sat is not None:
+        sat = sat[Yi,Xi]
+        wt[sat] = 0.
+    return i_tim, (Yo, Xo, rimg, wt, sat)
 
 def patch_from_coadd(coimgs, targetwcs, bands, tims, mp=None):
     H,W = targetwcs.shape

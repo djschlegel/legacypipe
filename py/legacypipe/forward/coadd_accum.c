@@ -4,13 +4,16 @@
 #include <stddef.h>
 #define PIX long p = (long)Yo[i] * W + Xo[i]
 
-void accum_blur(long n, int W, const int16_t *Yo, const int16_t *Xo, const float *im, const float *wt, const int16_t *dq,
-                float *coimg, float *cow, int16_t *masks, int16_t *nimgs, float *minimg, float *maximg, float *minwt, float *maxwt) {
+/* idx: number of this image; minidx, maxidx: image that gave the minimum and maximum.  Pixels without weight do not count for nimgs, minimum and maximum. */
+void accum_blur_idx(long n, int W, const int16_t *Yo, const int16_t *Xo, const float *im, const float *wt,
+                    float *coimg, float *cow, int16_t *nimgs, float *minimg, float *maximg, float *minwt, float *maxwt, int32_t *minidx, int32_t *maxidx, int idx) {
     for (long i = 0; i < n; i++) {
         PIX; float v = im[i], w = wt[i];
-        coimg[p] += v * w; cow[p] += w; masks[p] |= dq[i]; nimgs[p] += 1;
-        if (v < minimg[p]) { minimg[p] = v; minwt[p] = w; }
-        if (v > maximg[p]) { maximg[p] = v; maxwt[p] = w; }
+        coimg[p] += v * w; cow[p] += w;
+        if (!(w > 0)) continue;
+        nimgs[p] += 1;
+        if (v < minimg[p]) { minimg[p] = v; minwt[p] = w; minidx[p] = idx; }
+        if (v > maximg[p]) { maximg[p] = v; maxwt[p] = w; maxidx[p] = idx; }
     }
 }
 
