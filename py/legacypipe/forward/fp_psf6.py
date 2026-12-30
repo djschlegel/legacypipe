@@ -50,6 +50,9 @@ p.add_argument('--nproc', type=int, default=32)
 p.add_argument('--nacc', type=int, default=8)
 p.add_argument('--niter', type=int, default=6)
 p.add_argument('--niter-warm', type=int, default=2)
+p.add_argument('--map-rounds', type=int, default=2, help='at most this many further rounds of turbulence map and PSF after the first (0: as until 2026-12-29)')
+p.add_argument('--map-tol', type=float, default=1., help='[mas] another round is made if the positions of the stars with the last PSF differ from those that made the map by more than this '
+               'in the part that neighbors share (rms per coordinate)')
 p.add_argument('--no-achro', action='store_true')
 p.add_argument('--achro', action='store_true', help='also fit the achromatic variant (overrides --no-achro), for comparison')
 p.add_argument('--only-chrom', action='store_true')
@@ -673,6 +676,18 @@ def outer_window(r):
     """The fixed outer light comes in where the small-scale PSF map goes out."""
     return np.where(r <= RCORE - a.taper, 0., np.where(r >= RCORE, 1., 0.5 * (1 - np.cos(np.pi * (r - (RCORE - a.taper)) / a.taper))))
 
+def _outer_density(idx):
+    """Per star: pixels, light per unit flux, window, squared distance [arcsec^2] and field factor of the fixed outer light."""
+    from legacypipe.forward import fp_outer
+    from legacypipe.forward.fp_outer_stamps import up_pa
+    stars, O, fw, be, q0, G = CTX['odens']; out = []
+    for i in idx:
+        s = stars[i]; ox = (PX - s['fx']).ravel(); oy = (PY - s['fy']).ravel(); J = s['J']; E = J[0, 0] * ox + J[0, 1] * oy; N = J[1, 0] * ox + J[1, 1] * oy; w = outer_window(np.hypot(E, N)); k = np.flatnonzero(w > 0)
+        tt = fp_outer.field_tel(s['xi'], s['eta'], q0); fac = O.field_factor(np.hypot(*tt), s['ccd']) if O.fldr is None and O.colr is None else O.factor(np.hypot(E[k], N[k]), np.hypot(*tt), s['ccd'], s.get('bprp'))      # as fprender.outer_static
+        m0 = w[k] * PIX ** 2 * O.density(E[k], N[k], up_pa(s['ra'], s['dec'], (G['rb'], G['db']), q0), fw, be, ox[k], oy[k], s['ccd'], tt, fac, True, (s['wk'], s['lk']) if O.sil is not None else None, s.get('bprp'))
+        out.append((k.astype(np.int32), m0.astype(np.float32), w[k].astype(np.float32), (E[k] ** 2 + N[k] ** 2).astype(np.float32), fac.astype(np.float32) if np.ndim(fac) else fac))
+    return out
+
 def set_outer(stars):
     """s['mo']: the fixed outer light (fp_outer.py) of every star on its stamp, per unit flux, with the present core profile across the spikes;
     CTX['oenc']: its integral within the normalization aperture.  Not scaled by anything in the fit."""
@@ -685,18 +700,26 @@ def set_outer(stars):
     def wing_(r2):                      # analytic profile per pixel
         f_, b_, w_, aw_, bw_, n_ = an_[:6]; a2_ = (f_ / 2. / np.sqrt(2. ** (1. / b_) - 1.)) ** 2
         return n_ * PIX ** 2 * ((1. - w_) * (b_ - 1.) / (np.pi * a2_) * (1. + r2 / a2_) ** (-b_) + w_ * (bw_ - 1.) / (np.pi * aw_ ** 2) * (1. + r2 / aw_ ** 2) ** (-bw_))
+    # the slow part (density) depends on the position and the core profile only: kept until one of them changes
+    key_ = lambda s: (s['fx'], s['fy'], fw, be, q0, tuple(np.ravel(s['J'])), getattr(O, 'spk', None), getattr(O, 'exp', None))
+    todo = [i for i, s in enumerate(stars) if s.get('_mo0') is None or s['_mo0'][0] != key_(s)]
+    if todo:
+        CTX['odens'] = (stars, O, fw, be, q0, G); np_ = min(a.nproc, len(todo) // 100)
+        if np_ > 1:
+            from multiprocessing import get_context
+            ch_ = np.array_split(np.array(todo), 8 * np_)
+            with get_context('fork').Pool(np_, initializer=_pool_threads, initargs=(np_,)) as P:
+                for idx, res in zip(ch_, P.imap(_outer_density, ch_)):
+                    for i, r_ in zip(idx, res): stars[i]['_mo0'] = (key_(stars[i]),) + r_
+        else:
+            for i, r_ in zip(todo, _outer_density(todo)): stars[i]['_mo0'] = (key_(stars[i]),) + r_
     for s in stars:
-        # the slow part (density) depends on the position and the core profile only: kept until one of them changes
-        ck = (s['fx'], s['fy'], fw, be, q0, tuple(np.ravel(s['J'])), getattr(O, 'spk', None), getattr(O, 'exp', None)); c_ = s.get('_mo0')
-        if c_ is None or c_[0] != ck:
-            ox = (PX - s['fx']).ravel(); oy = (PY - s['fy']).ravel(); J = s['J']; E = J[0, 0] * ox + J[0, 1] * oy; N = J[1, 0] * ox + J[1, 1] * oy; w = outer_window(np.hypot(E, N)); k = np.flatnonzero(w > 0)
-            tt = fp_outer.field_tel(s['xi'], s['eta'], q0); fac = O.field_factor(np.hypot(*tt), s['ccd']) if O.fldr is None and O.colr is None else O.factor(np.hypot(E[k], N[k]), np.hypot(*tt), s['ccd'], s.get('bprp'))      # as fprender.outer_static
-            m0 = w[k] * PIX ** 2 * O.density(E[k], N[k], up_pa(s['ra'], s['dec'], (G['rb'], G['db']), q0), fw, be, ox[k], oy[k], s['ccd'], tt, fac, True, (s['wk'], s['lk']) if O.sil is not None else None, s.get('bprp'))
-            c_ = s['_mo0'] = (ck, k, m0, w[k], E[k] ** 2 + N[k] ** 2, fac)
-        _, k, v, wk_, r2_, fac = c_
+        _, k, v, wk_, r2_, fac = s['_mo0']
         if CTX.get('oedge'): x_ = 16. / r2_; v = v + wk_ * CTX['oedge'] * (x_ * x_ * x_ * np.sqrt(x_))
         if an_ is not None and np.any(fac != 1.): v = v + wk_ * (fac - 1.) * wing_(r2_)
         m = np.zeros(PX.size, np.float32); m[k] = v; s['mo'] = m
+    if an_ is not None: CTX['fw_outer'] = an_[2]
+    CTX['ed_outer'] = CTX.get('oedge', 0.)
     x = np.arange(-RNORM, RNORM + 1e-6, 0.05); X, Y = np.meshgrid(x, x); r = np.hypot(X, Y); k = (r <= RNORM) & (r > RCORE - a.taper); t = [None] if not O.polar else [next(c for c, v in O.type.items() if v == ty) for ty in O.polar]
     CTX['oenc'] = float(np.mean([np.sum(outer_window(r[k]) * O.density(X[k], Y[k], 0., fw, be, X[k], Y[k], c_)) * 0.05 ** 2 for c_ in t]))
     CTX['oenc'] += CTX.get('oedge', 0.) / PIX ** 2 * float(np.sum(outer_window(r[k]) * (r[k] ** 2 / 16.) ** -3.5) * 0.05 ** 2)
@@ -1731,12 +1754,13 @@ def refit_wings(stars, fs, Pt, var):
             Kw = norm * (bw0 - 1.) / np.pi * aw ** (2. * bw0 - 2.); r_ = np.sqrt(r2_); A_ = np.c_[A_, PIX ** 2 * hp_['gray'](r_) / e_, PIX ** 2 * hp_['cloud'](r_) / e_]; Li = np.linalg.cholesky(np.linalg.inv(hp_['cov'])).T; P_ = np.zeros((4, 5)); P_[0, 2] = 0.05; P_[1:, [0, 3, 4]] = Li * np.array([Kw, 1., 1.])
             A2_ = np.r_[A_, P_]; b2_ = np.r_[(y_ - c_) / e_, 0., Li @ hp_['x']]; x_ = np.linalg.lstsq(A2_, b2_, rcond=None)[0]
             if x_[4] < 0.: k_ = [0, 1, 2, 3]; x_ = np.r_[np.linalg.lstsq(A2_[:, k_], b2_, rcond=None)[0], 0.]
-            new_ = (float(x_[3]), float(x_[4])); ch_ = max(abs(new_[0] - CTX['hterms'][0]), 20. * abs(new_[1] - CTX['hterms'][1])); CTX['hterms'] = new_; CTX['hwing'] = (float(x_[0] * Kw), float(hp_['x'][0])); CTX['outer'].exp = hp_['terms'](*new_)
+            new_ = (float(x_[3]), float(x_[4])); ch_ = max(abs(new_[0] - CTX['hterms'][0]), 20. * abs(new_[1] - CTX['hterms'][1])); CTX['hwing'] = (float(x_[0] * Kw), float(hp_['x'][0])); CTX['hrest'] = ch_
+            if ch_ > 2e-3: CTX['hterms'] = new_; CTX['outer'].exp = hp_['terms'](*new_)          # smaller changes are left out: each makes the light of all stars beyond the core new
             print('    joint fit with the raw frames: wing %.4f (raw frames alone %.4f +- %.4f), gray part %.2f (%.2f), cloud %.4f (%.4f)' % (x_[0] * Kw, hp_['x'][0], np.sqrt(hp_['cov'][0, 0]), 1 + new_[0], 1 + hp_['x'][1], new_[1], hp_['x'][2]), flush=True)
         fw1 = float(np.clip(x_[0], 0.001, 0.95)); rs_ = (y_ - c_) / e_ - A_ @ x_
-        ed0 = CTX.get('oedge', 0.); CTX['oedge'] = float(x_[2] * 1e-6)
+        CTX['oedge'] = float(x_[2] * 1e-6)
         CTX['wing_info'] = (len(y_), float(x_[1] * 1e-8)); CTX['ana'] = (fwhm, beta, fw1, aw, bw0, norm) + tuple(prm[6:]); CTX['rr'] = (stars, var)
-        if abs(fw1 - fw0) > 1e-4 or abs(CTX['oedge'] - ed0) > 1e-9 or (hp_ is not None and ch_ > 1e-3): set_outer(stars)                 # its field term scales the wing
+        if abs(fw1 - CTX.get('fw_outer', -1.)) > 1e-4 or abs(CTX['oedge'] - CTX.get('ed_outer', 0.)) > 1e-9 or (hp_ is not None and ch_ > 2e-3): set_outer(stars)                 # its field term scales the wing
         from multiprocessing import get_context
         chunks = [c_ for c_ in np.array_split(np.arange(len(stars)), 4 * a.nproc) if len(c_)]
         with _Workers(a.nproc) as P:
@@ -1909,6 +1933,7 @@ def fit_variant(stars, var, fitset, tag=None, Pt0=None, niter=None, mom=False):
         CTX['achro_kernel'] = (mw, mE, mN)
     tb = time.time()
     if a.ccd_static or a.mom_map or a.cw_on: set_static_basis(Pt0)
+    if CTX.get('ana') is not None: set_outer(stars)          # at the positions of this stage
     CTX['ops'] = (stars, var, Pt0)
     chunks = [c for c in np.array_split(np.arange(len(stars)), 4 * a.nproc) if len(c)]
     from multiprocessing import get_context
@@ -2108,7 +2133,7 @@ def fit_variant(stars, var, fitset, tag=None, Pt0=None, niter=None, mom=False):
             after = {id(s) for s in fz if s['clipped']}
             print('    clipped %i of %i fitting stars (reduced chi2 > %.1f x median at their magnitude); %i newly clipped, %i restored' %
                   (len(after), len(fz), a.clip, len(after - before), len(before - after)), flush=True)
-            converged = it > 0 and after == before
+            converged = it > 0 and len(after ^ before) <= max(2, 2e-4 * len(fz))
             ctot = float(np.sum([s['rchi'] for s in fz if not s['clipped']]))
             if it > 0 and ctot_prev > 0:
                 print('    summed reduced chi2 of the unclipped fitting stars changed by %+.3f%%' % (100 * (ctot / ctot_prev - 1)), flush=True)
@@ -2696,6 +2721,16 @@ def _smooth_grid(c_):
     g_ = CTX['geo'][c_]; xi_, eta_ = g_['node_xi'].ravel(), g_['node_eta'].ravel()
     return (fp_terms(xi_, eta_, a.deg).T @ CTX['apoly'] + astro_map_at(xi_, eta_, c_)).T.reshape(2, *g_['node_xi'].shape)
 
+def shared_change(stars, gmax=18.):
+    """How far the fitted positions of the bright Gaia stars [mas, rms per coordinate] have moved together with those of their neighbors at 1 to 6 arcmin between the PSF with
+    which the turbulence map was made (dx_affine) and the last one (map + dx_affmap).  What single stars move by themselves is noise and cannot enter a map."""
+    from scipy.spatial import cKDTree
+    A = [s for s in stars if s['half'] < 2 and s['gmag_gaia'] < gmax and not s.get('clipped', False) and np.isfinite([s['dx_affine'], s['dy_affine'], s['dx_affmap'], s['dy_affmap']]).all()]
+    if len(A) < 200: return 0.
+    d = np.array([s['map_mas'] + s['J0'] @ [s['dx_affmap'] - s['dx_affine'], s['dy_affmap'] - s['dy_affine']] * 1000. for s in A]); d = d - np.median(d, axis=0); lim = 5. * 1.4826 * np.median(np.abs(d), axis=0) + 1e-6; d = np.clip(d, -lim, lim)
+    xy = np.array([[s['xi'], s['eta']] for s in A]) * 60.; p_ = cKDTree(xy).query_pairs(6., output_type='ndarray'); p_ = p_[np.hypot(*(xy[p_[:, 0]] - xy[p_[:, 1]]).T) > 1.]
+    return float(np.sqrt(max(np.mean(d[p_[:, 0]] * d[p_[:, 1]]), 0.))) if len(p_) > 100 else 0.
+
 def final_pass(stars, Pt, tag):
     """The model of the final state, as the calibration files describe it.  The stage that just ended built its model images
     before its last re-centering and its last updates of the moment map and of the brighter-fatter term.  Here (1) the
@@ -2974,7 +3009,19 @@ if __name__ == '__main__':
             print('error of the PSF model per pixel (%d held-out stars): %.4f of the light, used in the weights from here on: %.4f' % (nf_, f_, CTX['moderr']), flush=True)
         psfs['affmap'] = fit_variant(stars, 'chrom', fit_all, tag='affmap', Pt0=psfs['affine'], niter=a.niter_warm, mom=MM_)
         if RC_: psfs['affmap'] = recenter(stars, psfs['affmap'], 'affmap')
-        final_pass(stars, psfs['affmap'], 'affmap')
+        # the PSF was made at the positions of the map, and the map with the PSF before it: do the positions change with the new PSF?
+        CTX['mapround'] = (0, 0.)
+        for rd_ in range(a.map_rounds + 1 if a.astro_map == 'gp' else 0):
+            sh_ = shared_change(stars); CTX['mapround'] = (rd_, sh_)
+            print('positions with the last PSF less those that made the map: neighbors (1 to 6 arcmin) share %.2f mas rms per coordinate after round %d%s' % (sh_, rd_ + 1, '' if sh_ > a.map_tol and rd_ < a.map_rounds else '; no further round'), flush=True)
+            if not (sh_ > a.map_tol and rd_ < a.map_rounds): break
+            adopt_centers(stars, 'affmap')
+            for s in stars:
+                if s['half'] < 2: d_ = np.linalg.solve(s['J0'], s['map_mas'] / 1000.); s['dx_affine'], s['dy_affine'] = s['dx_affmap'] + d_[0], s['dy_affmap'] + d_[1]
+            apply_turbulence_map(stars, tag='affine')
+            psfs['affmap'] = fit_variant(stars, 'chrom', fit_all, tag='affmap', Pt0=psfs['affmap'], niter=a.niter_warm, mom=MM_)
+            if RC_: psfs['affmap'] = recenter(stars, psfs['affmap'], 'affmap')
+        set_outer(stars); final_pass(stars, psfs['affmap'], 'affmap')
         if a.shape_map and INSTR == 'lsst':
             e0_ = psf_error(stars, 'affmap'); fit_shape(stars, fit_all, psfs['affmap']); final_pass(stars, psfs['affmap'], 'affmap'); e1_ = psf_error(stars, 'affmap')
             print('error of the PSF model per pixel on held-out stars without and with the map of the shape: %.4f %.4f' % (e0_[0], e1_[0]), flush=True); CTX['ferr0'] = e0_[0]
@@ -3202,6 +3249,7 @@ if __name__ == '__main__':
                AST_ZPN=(float(CTX['astro_zp'][1] + CTX['astpoly'][0, 1]), '[mas] position offset applied at the field center, North'),
                ANA_ZPE=(float(CTX['astro_zp'][0]), '[mas] part of AST_ZPE from the center of the analytic profile'),
                ANA_ZPN=(float(CTX['astro_zp'][1]), '[mas] part of AST_ZPN from the center of the analytic profile'),
+               MAPROUND=(CTX.get('mapround', (0, 0.))[0], 'further rounds of turbulence map and PSF'), MAPSHARE=(CTX.get('mapround', (0, 0.))[1], '[mas] shared position change after the last round'),
                CENMODE=(a.center_mode, 'recenter: PSF first moment moved into positions (HDU TERMS)'),
                MOMMAP=(bool(a.mom_map and CTX.get('mom_store') is not None), 'smooth map of second moments fitted (HDU MOMENT_MAP)'),
                MOMSIG=(float(CTX['mom_store'][3]) if CTX.get('mom_store') is not None else 0., '[arcmin] Gaussian width of the smooth moment map'),
