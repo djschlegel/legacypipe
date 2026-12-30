@@ -257,7 +257,7 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
                 continue
             r2 = (((np.arange(ylo,yhi+1) - y)**2)[:,np.newaxis] +
                   ((np.arange(xlo,xhi+1) - x)**2)[np.newaxis,:])
-            star_veto[ylo:yhi+1, xlo:xhi+1] |= (r2 < pixrad)
+            star_veto[ylo:yhi+1, xlo:xhi+1] |= (r2 < pixrad**2)
 
     # if plots:
     #     import pylab as plt
@@ -301,6 +301,9 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
             # weight of the min/max
             minwt = np.zeros((H,W), np.float32)
             maxwt = np.zeros((H,W), np.float32)
+            # which image is the min/max (-1: none)
+            minidx = np.full((H,W), -1, np.int32)
+            maxidx = np.full((H,W), -1, np.int32)
             minimg[:,:] = +1e30
             maximg[:,:] = -1e30
 
@@ -311,22 +314,24 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
                 if r is None:
                     continue
                 Yo,Xo,iacc,wacc,macc = r
-                if coadd_accum.blur(Yo,Xo,iacc,wacc,macc, coimg,cow,masks,nimgs, minimg,maximg,minwt,maxwt):
+                if False and coadd_accum.blur(Yo,Xo,iacc,wacc,macc, coimg,cow,masks,nimgs, minimg,maximg,minwt,maxwt, minidx,maxidx, i_btim):
                     # compiled sums
                     del Yo,Xo,iacc,wacc,macc,r
                     continue
                 coimg[Yo,Xo] += iacc * wacc
                 cow  [Yo,Xo] += wacc
                 masks[Yo,Xo] |= macc
-                nimgs[Yo,Xo] += 1
-                K = np.flatnonzero(iacc < minimg[Yo,Xo])
+                nimgs[Yo,Xo] += (wacc > 0)
+                K = np.flatnonzero((iacc < minimg[Yo,Xo]) * (wacc > 0))
                 if len(K) > 0:
                     minimg[Yo[K], Xo[K]] = iacc[K]
                     minwt [Yo[K], Xo[K]] = wacc[K]
-                K = np.flatnonzero(iacc > maximg[Yo,Xo])
+                    minidx[Yo[K], Xo[K]] = i_btim
+                K = np.flatnonzero((iacc > maximg[Yo,Xo]) * (wacc > 0))
                 if len(K) > 0:
                     maximg[Yo[K], Xo[K]] = iacc[K]
                     maxwt [Yo[K], Xo[K]] = wacc[K]
+                    maxidx[Yo[K], Xo[K]] = i_btim
                 del Yo,Xo,iacc,wacc,macc
                 del r
             del results
@@ -338,6 +343,10 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
             if len(K):
                 coimg.flat[K] -= (minwt.flat[K] * minimg.flat[K] + maxwt.flat[K] * maximg.flat[K])
                 cow  .flat[K] -= (minwt.flat[K]                  + maxwt.flat[K])
+
+            # where nothing was clipped, every exposure is still in the coadd
+            minidx[nimgs < 5] = -1
+            maxidx[nimgs < 5] = -1
 
             veto = np.logical_or(star_veto,
                                  np.logical_or(
@@ -351,12 +360,12 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
             #     plt.title('SATUR, BLEED veto (%s band)' % band)
             #     ps.savefig()
 
-            coimg, cow, veto = [shared.share(a) for a in (coimg, cow, veto)]
+            coimg, cow, minidx, maxidx, veto = [shared.share(a) for a in (coimg, cow, minidx, maxidx, veto)]
             R = mp.imap(
-                compare_one, [(i_btim, tim, sig, targetwcs, coimg, cow, veto, make_badcoadds, plots,ps)
+                compare_one, [(i_btim, tim, sig, targetwcs, coimg, cow, minidx, maxidx, veto, make_badcoadds, plots,ps)
                               for i_btim,(tim,sig) in enumerate(zip(btims,addsigs))])
-            keep = (coimg, cow, veto)      # until the workers have read them
-            del coimg, cow, veto
+            keep = (coimg, cow, minidx, maxidx, veto)      # until the workers have read them
+            del coimg, cow, veto, minidx, maxidx
 
             badcoadd_pos = None
             badcoadd_neg = None
@@ -422,7 +431,7 @@ def compare_one(X):
     from scipy.ndimage import binary_dilation
     from astrometry.util.resample import resample_with_wcs,OverlapError
 
-    (i_tim,tim,sig,targetwcs, coimg,cow, veto, make_badcoadds, plots,ps) = X
+    (i_tim,tim,sig,targetwcs, coimg,cow, minidx,maxidx, veto, make_badcoadds, plots,ps) = X
     if plots:
         import pylab as plt
     H,W = targetwcs.shape
@@ -441,8 +450,10 @@ def compare_one(X):
     # Compare against reference image...
     maskedpix = np.zeros(tim.shape, np.uint8)
     # Subtract this image from the coadd
-    otherwt = cow[Yo,Xo] - wt
-    otherimg = (coimg[Yo,Xo] - rimg*wt) / np.maximum(otherwt, 1e-16)
+    # (unless it was already removed as the minimum or maximum)
+    ownwt = np.where((minidx[Yo,Xo] == i_tim) | (maxidx[Yo,Xo] == i_tim), 0., wt).astype(np.float32)
+    otherwt = cow[Yo,Xo] - ownwt
+    otherimg = (coimg[Yo,Xo] - rimg*ownwt) / np.maximum(otherwt, 1e-16)
     this_sig1 = 1./np.sqrt(np.median(wt[wt>0]))
 
     ## FIXME -- this image edges??
