@@ -83,9 +83,11 @@ def format_catalog(T, bands, allbands, release,
     # Hack -- subset to the bands that the tractor's SFD code knows about.
     dust_bands = []
     for b in allbands:
-        if b in ['u','g','r','i','z','Y']:
+        if b in ['u','g','r','i','z','Y','y']:
             dust_bands.append(b)
-    filts = ['%s %s' % ('DES', f) for f in dust_bands]
+    filts = ['%s %s' % ('LSST' if f == 'y' else 'DES', f) for f in dust_bands]
+    # Tractor has no coefficient for the y band of LSST: A / E(B-V) of SFD98 from Schlafly & Finkbeiner 2011, table 6, R_V = 3.1
+    SFDMap.extinctions.setdefault('LSST y', 1.088)
     wisebands = ['WISE W1', 'WISE W2', 'WISE W3', 'WISE W4']
     galexbands = ['FUV', 'NUV']
     ebv,ext = sfd.extinction(filts + wisebands + galexbands, T.ra, T.dec, get_ebv=True)
