@@ -63,7 +63,7 @@ def get_reference_sources(survey, targetwcs, bands,
         # dropping the entry from Tycho-2.
         if len(gaia) and len(tycho):
             merge_gaia_tycho(gaia, tycho, plots=plots, ps=ps,
-                             targetwcs=targetwcs)
+                             targetwcs=targetwcs, bands=bands)
         if gaia is not None and len(gaia) > 0:
             info('Found', len(gaia), 'Gaia stars nearby')
             gaia.dup = np.zeros(len(gaia), bool)
@@ -246,7 +246,7 @@ def get_reference_sources(survey, targetwcs, bands,
 
     return refs,sources
 
-def merge_gaia_tycho(gaia, tycho, plots=False, ps=None, targetwcs=None):
+def merge_gaia_tycho(gaia, tycho, plots=False, ps=None, targetwcs=None, bands=None):
     from astrometry.libkd.spherematch import match_radec
     # Before matching, apply proper motions to bring them to
     # the same epoch.  We want to use the more-accurate Gaia
@@ -296,6 +296,63 @@ def merge_gaia_tycho(gaia, tycho, plots=False, ps=None, targetwcs=None):
         tycho.cut(keep)
         gaia.isbright[J] = True
         gaia.istycho[J] = True
+    merge_gaia_tycho_light(gaia, tycho, bands=bands)
+
+def merge_gaia_tycho_light(gaia, tycho, bands=None, radius=5., share=0.25, same=1.5):
+    '''
+    Drops the Tycho-2 stars that merge_gaia_tycho() has left although Gaia
+    has them: stars without a proper motion in Gaia (8 percent of those of
+    G < 13 in Gaia DR4, 1 percent in DR3), which cannot be brought to the
+    epoch of Tycho-2 and are 1 arcsec away from it after 26 years if they
+    move by 40 mas/yr; and close pairs that are one star in Tycho-2.  They
+    would be in the catalog twice, and their light would be subtracted twice.
+
+    Here the Tycho-2 star is brought to the epoch of Gaia, with its own proper
+    motion.  It is dropped if the Gaia stars within *radius* [arcsec] have at
+    least the *share* of its light (the magnitudes of faint Tycho-2 stars are uncertain).
+
+    The brightest of these Gaia stars, if it has no proper motion, gets that
+    between the two positions if it is within *same* [arcsec] of the expected
+    position and has 90 percent of the light; its position is fit nevertheless.
+    '''
+    if len(tycho) == 0 or len(gaia) == 0:
+        return
+    keep = np.ones(len(tycho), bool)
+    gmag = np.array(gaia.mag, float)
+    gmag[np.logical_not(np.isfinite(gmag)) | (gmag == 0)] = 99.
+    for i in range(len(tycho)):
+        dt = gaia.ref_epoch - tycho.ref_epoch[i]
+        cosdec = np.cos(np.deg2rad(tycho.dec[i]))
+        # [arcsec], Gaia - Tycho-2
+        dra  = ((gaia.ra - tycho.ra[i] + 180.) % 360. - 180.) * cosdec * 3600.
+        ddec = (gaia.dec - tycho.dec[i]) * 3600.
+        r = np.hypot(dra  - dt * tycho.pmra [i] / 1000.,
+                     ddec - dt * tycho.pmdec[i] / 1000.)
+        near = np.flatnonzero(r < radius)
+        if len(near) == 0:
+            continue
+        flux = 10.**(-0.4 * (gmag[near] - tycho.mag[i]))
+        if np.sum(flux) < share:
+            continue
+        keep[i] = False
+        j = near[np.argmax(flux)]
+        gaia.isbright[j] = True
+        gaia.istycho[j] = True
+        if (gaia.pmra[j] == 0 and gaia.pmdec[j] == 0 and r[j] < same and
+            np.max(flux) > 0.9 * np.sum(flux)):
+            gaia.pmra [j] = 1000. * dra [j] / dt[j]
+            gaia.pmdec[j] = 1000. * ddec[j] / dt[j]
+            # errors of the two positions [deg] -> [mas / yr]
+            for pm,pos in [('pmra', 'ra'), ('pmdec', 'dec')]:
+                gv,tv = gaia.get(pos + '_ivar')[j], tycho.get(pos + '_ivar')[i]
+                if gv > 0 and tv > 0:
+                    gaia.get(pm + '_ivar')[j] = (dt[j] / 3.6e6)**2 / (1./gv + 1./tv)
+            if bands is not None:
+                from legacypipe.survey import GaiaSource
+                gaia.sources[j] = GaiaSource.from_catalog(gaia[j], bands)
+    if np.any(np.logical_not(keep)):
+        info('Tycho-2 stars that Gaia has without a proper motion, or as a pair: dropped %i' % np.sum(np.logical_not(keep)))
+        tycho.cut(keep)
 
 def read_gaia(wcs, bands):
     '''
