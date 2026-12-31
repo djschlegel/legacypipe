@@ -14,6 +14,10 @@ PSF file is then complete, and the file of the filter is read by the fitter alon
            widened by W0 [arcsec] and by ALPHA x T.  The strength differs from visit to visit, by up to a factor of 3 (much less between neighboring visits):
            L is that of the median visit and is multiplied by SPKAMP (T / 9 arcsec)^SPKSLOPE, T limited to 3.5 .. 35 arcsec there, two numbers measured on
            the bright stars of the visit (spike_strength) and kept in its PSF file
+  ARMS     (since 2026-12-30; where present with ARMPCA it replaces SPIKES) image E (c, arm, P, T) [1/arcsec]: the light per arcsec of the length of each of the four arms is
+           sum_c b_c E_c(arm, P, T) F(Q), P [deg] the component of the field position along the arm, with its sign, Q the one across it (QNODES, QFACT); between the nodes E T^2 is linear in log T and in P.
+           The light of an arm at 5-15 arcsec falls by a factor of 1.5 (visits with weak spikes) to 3 from P = 0 to 1.5 deg, and the four arms change from visit to visit by themselves; five numbers per visit
+           follow this, measured on its bright stars: HDU ARMPCA of its PSF file, column B (fp_arms.py).  ARMPRIOR (static file only): their mean and inverse covariance over the visits
   POLAR_<TYPE>   (only where the sensors spread light: y band) [1/arcsec^2] on R x PHI, PHI = 0 .. 90 deg from the pixel rows (x axis of the detector), the
            same in the four quadrants; it replaces HALO.  TYPE is the sensor type (header SENSORS of CCDTYPE)
   TELPOLAR what is left, the same in every exposure: [1/arcsec^2] on R x angle from x_t towards y_t (every DTHETA deg), added; zero beyond the last row
@@ -70,7 +74,9 @@ class Outer(object):
         F = fitsio.FITS(fn); self.fn = fn; h = F['HALO'].read_header(); self.R, self.S = [F['HALO'].read()[k].astype(float) for k in ('R', 'S')]; ok = np.isfinite(self.S); self.R, self.S = self.R[ok], self.S[ok]; self.slope = float(h['SLOPE'])
         hs = F['SPIKES'].read_header(); self.L = F['SPIKES'].read().astype(float); self.T, self.P = [np.array([float(t) for t in str(hs[k]).split(',')]) for k in ('TNODES', 'PNODES')]; self.ang = [float(hs['ANGLE%d' % (k + 1)]) for k in range(4)]
         self.w0, self.al, self.lslope = float(hs['W0']), float(hs['ALPHA']), float(hs['SLOPE'])
-        ext = [e.get_extname() for e in F]; self.type = {str(r['CCDNAME']).strip(): str(r['TYPE']).strip() for r in F['CCDTYPE'].read()}; self.polar = {}
+        ext = [e.get_extname() for e in F]; self.arms = None; self.armb = F['ARMPCA'].read()['B'].astype(float) if 'ARMPCA' in ext else None
+        if 'ARMS' in ext: ha = F['ARMS'].read_header(); nod = lambda k: np.array([float(t) for t in str(ha[k]).split(',')]); self.arms = dict(E=F['ARMS'].read().astype(float), P=nod('PNODES'), T=nod('TNODES'), QN=nod('QNODES'), QF=nod('QFACT'), ang=[float(ha['ANGLE%d' % (k + 1)]) for k in range(4)], w0=float(ha['W0']), al=float(ha['ALPHA']))
+        self.type = {str(r['CCDNAME']).strip(): str(r['TYPE']).strip() for r in F['CCDTYPE'].read()}; self.polar = {}
         for e in ext:
             if e.startswith('POLAR_'): h_ = F[e].read_header(); m_ = F[e].read().astype(float); ok = np.isfinite(m_).all(1); self.polar[e[6:]] = (m_[ok], np.array([float(t) for t in str(h_['RNODES']).split(',')])[ok], np.array([float(t) for t in str(h_['PNODES']).split(',')]), float(h_['SLOPE']))
         self.conv = bool(h.get('CONV', False)); self._cv = {}
@@ -201,11 +207,23 @@ class Outer(object):
     def spikes(self, xt, yt, fwhm, beta, field=None):
         """field: (tx, ty) [deg], position in the field in the frame of the telescope.  The strength of an arm depends on the component of the field
         position along it (the vanes have depth: off axis they look wider); None: 0.5 deg, a typical value."""
+        if self.arms is not None and self.armb is not None and field is not None: return self.arm_light(xt, yt, fwhm, beta, field, self.armb)
         out = np.zeros(np.shape(xt)); lt = np.log(self.T)
         for k in range(4):
             c, s = np.cos(np.deg2rad(self.ang[k])), np.sin(np.deg2rad(self.ang[k])); t = xt * c + yt * s; q = t > 0; tr = (-xt * s + yt * c)[q]; tq = t[q]; par = 0.5 if field is None else abs(field[0] * c + field[1] * s)
             lg = np.array([np.interp(par, self.P, np.log(self.L[:, n])) for n in range(len(self.T))]); m = np.abs(tr) < 6. + .1 * tq; tm = np.maximum(tq[m], self.T[0])
             v = np.zeros(len(tq)); v[m] = np.where(tm > self.T[-1], np.exp(lg[-1]) * (tm / self.T[-1]) ** self.lslope, np.exp(np.interp(np.log(tm), lt, lg))) * lsf(tr[m], fwhm, beta, self.w0 ** 2 + (self.al * tq[m]) ** 2) * self.spk[0] * (np.clip(tq[m], 3.5, 35.) / 9.) ** self.spk[1]; out[q] += v
+        return out
+    def arm_strength(self, b, field):
+        """S T^2 [arcsec] of the four arms at the nodes of T: (arm, T node), for a star at the field position (tx, ty) [deg] in the frame of the telescope and the strengths b."""
+        a = self.arms; an = np.deg2rad(a['ang']); p = field[0] * np.cos(an) + field[1] * np.sin(an); q = np.abs(-field[0] * np.sin(an) + field[1] * np.cos(an)); j = np.clip(np.searchsorted(a['P'], p, side='right') - 1, 0, len(a['P']) - 2); t = np.clip((p - a['P'][j]) / (a['P'][j + 1] - a['P'][j]), 0., 1.); k = np.arange(4)
+        return np.tensordot(b, a['E'][:, k, j] * (1. - t)[None, :, None] + a['E'][:, k, j + 1] * t[None, :, None], axes=1) * np.interp(q, a['QN'], a['QF'])[:, None] * a['T'] ** 2
+    def arm_light(self, xt, yt, fwhm, beta, field, b):
+        """[1/arcsec^2] at the offsets (xt, yt) [arcsec] in the frame of the telescope: the arms with the strengths b (HDU ARMS)."""
+        a = self.arms; S = np.maximum(self.arm_strength(b, field), 0.); lt = np.log(a['T']); out = np.zeros(np.shape(xt))
+        for k in range(4):
+            c, s = np.cos(np.deg2rad(a['ang'][k])), np.sin(np.deg2rad(a['ang'][k])); t = xt * c + yt * s; q = t > 0; tr = (-xt * s + yt * c)[q]; tq = t[q]; m = np.abs(tr) < 6. + .1 * tq; tm = np.maximum(tq[m], 1.5); v = np.zeros(len(tq))
+            v[m] = np.interp(np.log(tm), lt, S[k]) / tm ** 2 * np.where(tm > a['T'][-1], (tm / a['T'][-1]) ** (self.lslope + 2.), 1.) * lsf(tr[m], fwhm, beta, a['w0'] ** 2 + (a['al'] * tq[m]) ** 2); out[q] += v
         return out
     def polar_at(self, dx, dy, r, typ):
         M, Rn, Pn, sl = self.polar[typ]; ph = np.rad2deg(np.arctan2(np.abs(dy), np.abs(dx))); l = np.log(np.clip(r, Rn[0], Rn[-1])); n = np.log(Rn)
@@ -273,7 +291,7 @@ def header_keys(prior, g, c):
     """Keys of the PSF file that hold the part of the halo that belongs to the exposure, shape constants included (exposure_light_of reads them back)."""
     t = prior['terms'](1., 1.); return dict(GRAYAMP=(1. + g, 'gray part of the halo / its mean, which is in OUTERF'), GRAY40=(t[0], '[1/arcsec2] mean gray part at 40 arcsec'), GRAYPOW=(t[1], 'gray part: power of the radius'),
         CLDAMP=(c, 'light scattered by cloud within 300 arcsec'), CLDX0=(t[3], '[arcsec] cloud profile (1 + (r / CLDX0)^2)^-CLDN'), CLDN=(t[4], 'its power'), HALOR0=(t[5], '[arcsec] both terms are zero inside this radius'), HALOR1=(t[6], '[arcsec] and complete outside this one'))
-HDU_TEXT = dict(HALO='light scattered evenly around the star; the same for every exposure', SPIKES='diffraction spikes; the same for every exposure', POLAR_E2V='light spread inside e2v sensors, with HALO; replaces HALO there', POLAR_ITL='light spread inside ITL sensors, with HALO; replaces HALO there',
+HDU_TEXT = dict(ARMS='diffraction spikes, arm by arm: patterns shared by all exposures (strengths: ARMPCA)', HALO='light scattered evenly around the star; the same for every exposure', SPIKES='diffraction spikes; the same for every exposure', POLAR_E2V='light spread inside e2v sensors, with HALO; replaces HALO there', POLAR_ITL='light spread inside ITL sensors, with HALO; replaces HALO there',
     CCDTYPE='sensor type of every CCD', SILICON='light spread in the sensor: absorption of silicon, reference spectrum', PATH_ITL='effective path through the silicon', PATH_E2V='effective path through the silicon', BEAM='mean direction of the rays over the field', BEAM_ITL='light spread in the sensor against the direction of the rays', BEAM_E2V='light spread in the sensor against the direction of the rays', BEAMAV_ITL='its mean over the CCDs', BEAMAV_E2V='its mean over the CCDs', SILCOLOR='factor on the light spread in the sensor: path, Gaia BP-RP', HALO_OTHER='what a star throws on the CCDs that it does not lie on; replaces HALO and POLAR there', EDGE='factor on the halo of a star outside the field', TELPOLAR='uneven light fixed to the telescope, added', FIELDR='factor on the light outside the core: distance from the boresight, radius', COLORR='factor on the light outside the core: Gaia BP-RP, radius', FIELD='factor on the light outside the core: distance from the boresight',
     GAIACOL='flux from Gaia G and BP-RP', GAIAFLUX='flux from Gaia G and BP-RP, polynomial')
 def embed(psf_fn, outer, ext_prefix=''):
@@ -284,7 +302,7 @@ def embed(psf_fn, outer, ext_prefix=''):
         names = [e.get_extname() for e in F[1:]]
         for e in F[1:]:
             n = e.get_extname()
-            if (n == 'FIELD' and 'FIELDR' in names) or (n == 'GAIAFLUX' and 'GAIACOL' in names): continue
+            if n in ('ARMPRIOR', 'ARMEXPS') or (n == 'FIELD' and 'FIELDR' in names) or (n == 'GAIAFLUX' and 'GAIACOL' in names): continue
             h = e.read_header(); hd = [dict(name=c['name'], value=c['value'], comment=c.get('comment', '')) for c in h.records() if c['name'] and not c['name'].startswith(('TTYPE', 'TFORM', 'TUNIT', 'TDIM', 'NAXIS')) and c['name'] not in ('XTENSION', 'BITPIX', 'PCOUNT', 'GCOUNT', 'TFIELDS', 'EXTNAME', 'CHECKSUM', 'DATASUM', 'COMMENT', 'HISTORY', 'CONTINUE', 'SIMPLE', 'EXTEND', 'BSCALE', 'BZERO')]
             hd.append(dict(name='CONTENTS', value=HDU_TEXT.get(n, 'light beyond the core')))
             if e.get_exttype() == 'IMAGE_HDU': P.write(e.read(), extname=n, header=hd); continue

@@ -139,7 +139,7 @@ class Calib(object):
             self.wing = None; self.wingq = None; self.outer = None
         self.spikes = None; self.spkb = fitsio.read(psf_fn, ext='SPIKEPCA')['B'].astype(float) if 'SPIKEPCA' in ext else None          # diffraction spikes with strengths of their own (fp_spikes.py); the patterns are read with the wing maps
         self.wterms = None
-        if 'WINGTERMS' in ext and self.pca is not None:
+        if 'WINGTERMS' in ext and (self.pca is not None or h.get('OUTER', False)):
             from legacypipe.forward import fp_wingterms
             self.wterms = fp_wingterms.read(psf_fn)          # smooth light at 2-8 arcsec of this exposure (lopsided, elongated, ...), changing over the field
         self.outstat = None; self._outfn = str(h.get('OUTERF', 'none')).strip() if h.get('OUTER', False) else None          # fixed outer light (fp_outer.py): file, resolved below
@@ -308,6 +308,7 @@ class Calib(object):
         if self.outedge: v = v + self.outedge * (np.maximum(r2, 4.) / 16.) ** -3.5                         # edge of the core
         if self.wadd is not None: v = v + np.interp(np.sqrt(r2), *self.wadd, right=0.)
         v = self.wnorm * v
+        if self.wterms is not None: q_ = gnomonic(ra, dec, self.rb, self.db); v = v + self.wterms.light(*q_, qE, qN, self.field_north(*q_)) * self.pix ** 2          # smooth light of this visit at 2-12 arcsec (fp_wingterms.py)
         if (var or fac != 1.) and window: v = v + (fac - 1.) * self.ana(r2)          # the wing of the exposure too
         cadd = 0. if self.cadd is None else self.wnorm * np.interp(np.sqrt(r2), *self.cadd, left=0., right=0.)          # no window: it starts inside the small-scale map
         if not window: return v + cadd

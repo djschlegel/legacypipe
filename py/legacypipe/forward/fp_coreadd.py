@@ -65,7 +65,7 @@ def write(psf_fn, D, E, nstar, w):
     from astropy.io import fits; from astropy.table import Table; from legacypipe.forward.fp_turb import commit
     tmp = psf_fn + '.tmp'
     with fits.open(psf_fn) as F:
-        N = [h for h in F if h.name != 'CORE_ADD']; h = fits.table_to_hdu(Table(dict(R=NODES, D=np.r_[0., D, 0.], ERR=np.r_[0., E, 0.]), units=dict(R='arcsec', D='1/arcsec2', ERR='1/arcsec2'))); h.name = 'CORE_ADD'
+        N = [h for h in F if h.name not in ('CORE_ADD', 'WINGTERMS')]; h = fits.table_to_hdu(Table(dict(R=NODES, D=np.r_[0., D, 0.], ERR=np.r_[0., E, 0.]), units=dict(R='arcsec', D='1/arcsec2', ERR='1/arcsec2'))); h.name = 'CORE_ADD'
         h.header['CADDNORM'] = (norm(D), 'factor on the whole PSF, D included'); h.header['CADDSTAR'] = (nstar, 'stars used'); h.header['CADDW'] = (w, 'width of the prior, fraction of the light'); h.header['CONTENTS'] = 'light added where the small-scale map ends, from stars of this exposure'; h.header['DATE'] = (time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime()), 'UTC, when this HDU was made'); h.header['CODEVER'] = (commit(), 'commit of legacypipe')
         n = [x.name for x in N]; i = n.index('PROVENANCE') if 'PROVENANCE' in n else len(N); N.insert(i, h); fits.HDUList(N).writeto(tmp, overwrite=True)
     shutil.copymode(psf_fn, tmp); os.replace(tmp, psf_fn)
@@ -73,7 +73,7 @@ def main():
     import fitsio; from legacypipe.forward import fppaths; from legacypipe.forward.fprender import Calib
     p = argparse.ArgumentParser(); p.add_argument('run'); p.add_argument('visits', type=int, nargs='+'); p.add_argument('--nproc', type=int, default=8); p.add_argument('--nstar', type=int, default=1800); p.add_argument('--test', action='store_true'); a = p.parse_args(); rd = fppaths.run_dir('lsstcam', a.run)
     for v in a.visits:
-        t0 = time.time(); os.environ['LEGACYPIPE_NO_CORE_ADD'] = '1'; pf = fppaths.find_product(rd, 'psf', v); cal = Calib(pf, fppaths.find_product(rd, 'astrom', v), calib_dir=rd); os.environ.pop('LEGACYPIPE_NO_CORE_ADD'); T = fitsio.read(fppaths.find_product(rd, 'stars', v), ext='STARS')
+        t0 = time.time(); os.environ['LEGACYPIPE_NO_CORE_ADD'] = '1'; pf = fppaths.find_product(rd, 'psf', v); cal = Calib(pf, fppaths.find_product(rd, 'astrom', v), calib_dir=rd); os.environ.pop('LEGACYPIPE_NO_CORE_ADD'); cal.wterms = None; T = fitsio.read(fppaths.find_product(rd, 'stars', v), ext='STARS')
         l = light(cal); A, y = measure(cal, T, v, a.run, a.nproc, a.nstar); D, E, S, w = curve(A, y, l); s = '%d %s %d stars, width %.1f%%; light added [percent of the light there] at' % (v, cal.band, len(A), 100 * w) + ''.join(' %.1f:%+.1f+-%.1f' % x for x in zip(NODES[1:-1], 100 * D / l, 100 * E / l)) + ', norm %.5f' % norm(D)
         if a.test: B, z = measure(cal, T, v, a.run, a.nproc, a.nstar, half=1); D2, E2, _, _ = curve(B, z, l); K = len(D); s += ' | held-out stars (%d)' % len(B) + ''.join(' %+.1f+-%.1f' % x for x in zip(100 * D2 / l, 100 * E2 / l)); x = np.r_[D, np.zeros(B.shape[1] - K)]; s += ' | chi2 gained on them %.0f' % (2 * x @ z.sum(0) - x @ B.sum(0) @ x)
         else: write(pf, D, E, len(A), w)

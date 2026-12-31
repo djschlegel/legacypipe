@@ -32,9 +32,9 @@ def _one(j):
     D, f, sky, wi, cal = _G['v']; c = str(D['ccd'][j]).strip()
     try: m = cal.render(c, float(D['ra'][j]), float(D['dec'][j]), 1., np.nan, np.nan, np.nan, float(D['bp_rp'][j]), half=HALF)
     except KeyError: return None                                # CCD not in the astrometry file
-    yy, xx = np.mgrid[-HALF:HALF + 1, -HALF:HALF + 1]; dx = (xx - (m['x'] - m['ix'])) * PIX; dy = (yy - (m['y'] - m['iy'])) * PIX; r = np.hypot(dx, dy); t = np.deg2rad(D['camrot'][j])
+    yy, xx = np.mgrid[-HALF:HALF + 1, -HALF:HALF + 1]; dx = (xx - (m['x'] - m['ix'])) * PIX; dy = (yy - (m['y'] - m['iy'])) * PIX; r = np.hypot(dx, dy); q = np.deg2rad(D['q'][j]); x_, y_ = m['qE'] * np.cos(q) - m['qN'] * np.sin(q), m['qE'] * np.sin(q) + m['qN'] * np.cos(q)          # frame of the telescope (until 2026-12-30 the model was mirrored in y_t here)
     a = np.deg2rad(np.arange(5, 360, 10.)); s0 = np.median(cal.wings(c, float(m['x']), float(m['y']), 55. / PIX * np.cos(a), 55. / PIX * np.sin(a), bprp=float(D['bp_rp'][j]))); f35 = m['image'][r < 3.5].sum()
-    mod = _rings(m['image'] - s0, _where(dx * np.cos(t) + dy * np.sin(t), -dx * np.sin(t) + dy * np.cos(t))) / f35
+    mod = _rings(m['image'] - s0, _where(x_, y_)) / f35
     obs = np.where(RC[:, None] < 11., _rings((D['fine'][j] - sky[j]) / f[j], _G['fine']), _rings((D['coarse'][wi[j]] - sky[j]) / f[j], _G['coarse']))
     # sectors far from the others hold a neighbor or a bleed trail
     d = obs - mod; c = np.nanmedian(d, 1)[:, None]; k = np.isfinite(d) & (np.abs(d - c) < 5. * 1.4826 * np.nanmedian(np.abs(d - c), 1)[:, None]); n = np.where(k.sum(1) > 4, k.sum(1), np.nan); return np.r_[np.where(k, mod, 0.).sum(1) / n, np.where(k, obs, 0.).sum(1) / n]
@@ -45,7 +45,7 @@ def measure(visit, psf_fn, ast_fn, stampdir, rundir, nproc=8, nstar=240):
     from multiprocessing import get_context
     D = dict(np.load('%s/stamps-%d.npz' % (stampdir, visit))); g = D['g']; w = D['wide']; X, Y = _axes(D['fine'].shape[1], .25); A, B = _axes(D['coarse'].shape[1], .5); ra = np.hypot(A, B)
     _G['fine'] = _where(X, Y); _G['coarse'] = _where(A, B); k = (ra > 50) & (ra < 60); sky = np.full(len(g), np.nan); sky[w] = [np.nanmedian(c[k]) for c in D['coarse']]
-    _G['v'] = D, gaia_poly(D), sky, np.cumsum(w) - 1, Calib(psf_fn, ast_fn, calib_dir=rundir)
+    _G['v'] = D, gaia_poly(D), sky, np.cumsum(w) - 1, Calib(psf_fn, ast_fn, calib_dir=rundir); _G['v'][4].wterms = None
     J = np.flatnonzero((g > 10.) & (g < 13.) & w & np.isfinite(sky) & np.isfinite(D['bp_rp']) & (D['bp_rp'] > .4) & (D['bp_rp'] < 1.8)); J = J[np.linspace(0, len(J) - 1, min(nstar, len(J))).astype(int)]
     with get_context('fork').Pool(nproc) as P: M = np.array([x for x in P.imap(_one, J, chunksize=4) if x is not None])
     return M[:, :len(RC)], M[:, len(RC):]
@@ -67,7 +67,8 @@ def write(psf_fn, R, D, E, k, nstar):
     from astropy.table import Table
     tmp = psf_fn + '.tmp'
     with fits.open(psf_fn) as F:
-        N = [h for h in F if h.name != 'WING_ADD']; h = fits.table_to_hdu(Table(dict(R=R, D=D, ERR=E), units=dict(R='arcsec', D='1/arcsec2', ERR='1/arcsec2'))); h.name = 'WING_ADD'
+        N = [h for h in F if h.name not in ('WING_ADD', 'CORE_ADD', 'WINGTERMS')]          # the last two were made on the wing as it was: fp_coreadd and fp_wingterms have to follow again
+        h = fits.table_to_hdu(Table(dict(R=R, D=D, ERR=E), units=dict(R='arcsec', D='1/arcsec2', ERR='1/arcsec2'))); h.name = 'WING_ADD'
         h.header['WADDNORM'] = (k, 'factor on the whole PSF, D included'); h.header['WADDSTAR'] = (nstar, 'bright stars used'); h.header['CONTENTS'] = 'light added to the wing of this exposure, from its bright stars'
         import subprocess, time; g = subprocess.run(['git', '-C', os.path.dirname(os.path.abspath(__file__)), 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True).stdout.strip(); h.header['DATE'] = (time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime()), 'UTC, when this HDU was made'); h.header['CODEVER'] = (g, 'commit of legacypipe')
         i = [x.name for x in N].index('PROVENANCE') if 'PROVENANCE' in [x.name for x in N] else len(N); N.insert(i, h); fits.HDUList(N).writeto(tmp, overwrite=True)
@@ -76,7 +77,7 @@ def main():
     from legacypipe.forward import fppaths
     p = argparse.ArgumentParser(); p.add_argument('run'); p.add_argument('stamps'); p.add_argument('visits', type=int, nargs='+'); p.add_argument('--nproc', type=int, default=8); p.add_argument('--test', action='store_true'); a = p.parse_args(); rd = fppaths.run_dir('lsstcam', a.run)
     for v in a.visits:
-        pf = fppaths.find_product(rd, 'psf', v); os.environ['LEGACYPIPE_NO_WING_ADD'] = '1'; mod, obs = measure(v, pf, fppaths.find_product(rd, 'astrom', v), a.stamps, rd, a.nproc); cal = _G['v'][4]; h = np.arange(len(mod)) % 2 == 0
+        pf = fppaths.find_product(rd, 'psf', v); os.environ['LEGACYPIPE_NO_WING_ADD'] = os.environ['LEGACYPIPE_NO_CORE_ADD'] = '1'; mod, obs = measure(v, pf, fppaths.find_product(rd, 'astrom', v), a.stamps, rd, a.nproc); cal = _G['v'][4]; h = np.arange(len(mod)) % 2 == 0
         q = curve(mod, obs); q1, q2 = curve(mod[h], obs[h]), curve(mod[~h], obs[~h]); T = lambda x: 1. + np.interp(np.log(RC), np.log(NODES), x); md = lambda x: 100 * np.nanmedian(x, 0)
         now, half = md(obs / mod - 1.), md(np.r_[obs[~h] / mod[~h] / T(q1), obs[h] / mod[h] / T(q2)] - 1.); print(v, cal.band, len(mod), 'stars; light missing in the model [percent] at', ' '.join('%.1f:%+.1f' % x for x in zip(RC, now)), '| after the curve from the other half', ' '.join('%+.1f' % x for x in half), flush=True)
         if a.test: continue
