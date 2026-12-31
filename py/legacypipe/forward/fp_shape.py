@@ -7,7 +7,11 @@ population(): covariance C of the coefficients over the stars (EM, noise taken o
 Shape.at(): coefficients at a position from the NEAR stars around it, a Gaussian process for every pattern (in units of C: covariance A0 exp(-d / LENGTH), the rest scatter from
 star to star, plus the noise of each star).  A0 = 0.95 and LENGTH = 10 arcmin predicted stars that were left out as well as any other choice (5 to 20 arcmin), in every filter.
 A renderer needs the patterns times the square root of C (HDU SHAPE_BASIS) and the coefficients on a grid of the focal plane (HDU SHAPE_MAP).
-A star that would need more than its neighbors allow stays as it is: predictions shrink to zero where there is little information."""
+A star that would need more than its neighbors allow stays as it is: predictions shrink to zero where there is little information.
+Where the PSF deviates more than elsewhere, all stars of that part of the field do: at the outermost corners of LSSTCam (partly vignetted, more than 1.78 deg from the axis) by 3 to 5 times as
+much, and in some patterns by 20 times.  So the size of the deviations is taken from the 12 nearest stars (amp, at least 1; beyond EDGE for every pattern by itself), it scales the covariance
+there, and a star is an outlier only against its neighbors.  Until 2026-12-30 stars were compared with the whole field: up to 40% of those at the corners were thrown out, and the PSF was wrong
+there by 6 to 13%; now by 2 to 5%."""
 import numpy as np
 from scipy.spatial import cKDTree
 NMAX = 6
@@ -29,6 +33,7 @@ def population(M, v, nit=25, ridge=1e-3):
     return C
 class Shape(object):
     A0, LENGTH, NEAR = 0.95, 10., 50
+    EDGE = 108.6                    # [arcmin] distance from the axis (326 mm) beyond which every pattern has a size of its own
     def __init__(self, xy, M, v, C=None):
         """xy: positions of the fitting stars [arcmin]; M (n, J, J), v (n, J): their normal equations."""
         o = np.isfinite(v).all(1) & np.isfinite(M).all((1, 2)); self.index = np.flatnonzero(o); self.xy = np.asarray(xy, float)[o]; M, v = M[o], v[o]; J = v.shape[1]
@@ -36,12 +41,15 @@ class Shape(object):
         e, U = np.linalg.eigh(self.C); e = np.maximum(e, 1e-12 * e.max()); self.L = (U * np.sqrt(e))[:, ::-1]                          # C = L L^T, strongest pattern first
         Mw = np.einsum('ja,ijk,kb->iab', self.L, M, self.L, optimize=True); vw = v @ self.L; S = np.linalg.inv(Mw + .02 * np.eye(J)); g = np.maximum(np.einsum('ijk,ikj->ij', S, Mw), 1e-6)
         self.est = np.einsum('iab,ib->ia', S, vw) / g; self.var = np.einsum('ijk,ikl,ilj->ij', S, Mw, S, optimize=True) / g ** 2                     # one number and its noise per star and pattern
-        r = (self.est ** 2 / (1. + self.var)).mean(1); self.ok = r < 8. * max(np.median(r), 1.); self.tree = cKDTree(self.xy)
+        r = (self.est ** 2 / (1. + self.var)).mean(1); self.tree = cKDTree(self.xy); med = max(np.median(r), 1.); i = self.tree.query(self.xy, k=min(12, len(r)))[1]; amp = np.maximum(np.median(r[i], 1) / med, 1.)
+        self.amp = np.repeat(amp[:, None], J, 1); f = np.hypot(*self.xy.T) > self.EDGE; self.amp[f] = np.maximum((np.median(np.abs(self.est[i[f]]), 1) / .6745) ** 2 - np.median(self.var[i[f]], 1), self.amp[f])
+        near = np.array([np.median(self.est[j[1:]], 0) for j in i]); d = ((self.est - near) ** 2 / (self.amp + self.var)).mean(1); self.ok = (r < 8. * med * np.maximum(self.amp.mean(1), amp)) & (d < 8. * max(np.median(d), .5))
     def at(self, q, own=None, block=1500):
         """Coefficients (n, J), in units of the patterns L, at the positions q [arcmin]; own: index (of the input lists) of the star that sits there and is not to be used, -1 for none."""
         q = np.atleast_2d(np.asarray(q, float)); J = self.est.shape[1]; k = min(self.NEAR, len(self.xy)); out = np.zeros((len(q), J)); I = np.eye(k); pos = np.full(self.index.max() + 2, -1); pos[self.index] = np.arange(len(self.index))
         for a in range(0, len(q), block):
             d, i = self.tree.query(q[a:a + block], k=k); w = self.ok[i].copy(); D = np.linalg.norm(self.xy[i][:, :, None] - self.xy[i][:, None], axis=-1); K = self.A0 * np.exp(-D / self.LENGTH); c = self.A0 * np.exp(-d / self.LENGTH)
             if own is not None: o = np.asarray(own[a:a + block]); w &= i != np.where(o >= 0, pos[o], -1)[:, None]
-            for j in range(J): out[a:a + block, j] = np.einsum('ij,ij->i', np.linalg.solve(K + ((self.var[i, j] + 1. - self.A0 + 1e6 * ~w)[:, :, None] * I), c[..., None])[..., 0], self.est[i, j])
+            for j in range(J):
+                g = self.amp[i, j]; t = np.sqrt(g); out[a:a + block, j] = np.einsum('ij,ij->i', np.linalg.solve(K * t[:, :, None] * t[:, None] + ((self.var[i, j] + (1. - self.A0) * g + 1e6 * ~w)[:, :, None] * I), (c * t * np.sqrt(np.median(g[:, :5], 1))[:, None])[..., None])[..., 0], self.est[i, j])
         return out
