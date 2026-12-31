@@ -112,14 +112,14 @@ def gaia_read_pix(p, cols, gmax, color=False):
     dt = F.get_rec_dtype()[0] if n > 300000 else None
     if dt is None: G = F.read(columns=need)
     elif dt.itemsize == F.read_header()['NAXIS1'] and all(c in dt.names for c in need):          # a plain binary table: rows of fixed width
-        mm = np.memmap(fn, dtype=dt, mode='r', offset=F.get_info()['data_start'], shape=(n,)); g = np.array(mm['PHOT_G_MEAN_MAG']); sub = mm[np.flatnonzero((g < gmax) & (g > 0))]
+        mm = np.memmap(fn, dtype=dt, mode='r', offset=F.get_info()['data_start'], shape=(n,)); g = np.array(mm['PHOT_G_MEAN_MAG']); sub = mm[np.flatnonzero((g < gmax) & (g != 0))]
         G = np.empty(len(sub), dtype=[(c, dt[c]) for c in need])
         for c in need: G[c] = sub[c]
         del sub, mm
     else:
-        g = F.read(columns=['PHOT_G_MEAN_MAG'])['PHOT_G_MEAN_MAG']; rows = np.flatnonzero((g < gmax) & (g > 0))
+        g = F.read(columns=['PHOT_G_MEAN_MAG'])['PHOT_G_MEAN_MAG']; rows = np.flatnonzero((g < gmax) & (g != 0))
         G = F.read(columns=need, rows=rows) if len(rows) else F.read(columns=need, rows=[0])[:0]
-    ok = (G['PHOT_G_MEAN_MAG'] < gmax) & (G['PHOT_G_MEAN_MAG'] > 0) & gaia_astrom_ok(G['PMRA'], G['PMDEC'], G['PARALLAX'], G['ASTROMETRIC_PARAMS'] if 'ASTROMETRIC_PARAMS' in x else None,
+    ok = (G['PHOT_G_MEAN_MAG'] < gmax) & (G['PHOT_G_MEAN_MAG'] != 0) & gaia_astrom_ok(G['PMRA'], G['PMDEC'], G['PARALLAX'], G['ASTROMETRIC_PARAMS'] if 'ASTROMETRIC_PARAMS' in x else None,
                                                                                    G['UNRELIABLE_ASTROMETRY'] if 'UNRELIABLE_ASTROMETRY' in x else None,
                                                                                        G['ASTROMETRIC_EXCESS_NOISE'] if 'ASTROMETRIC_EXCESS_NOISE' in x else None, G['CLASSPROB_DSC_COMBMOD_GALAXY'] if 'CLASSPROB_DSC_COMBMOD_GALAXY' in x else None)
     if color: ok &= np.isfinite(G['BP_RP']) & (G['BP_RP'] != 0)

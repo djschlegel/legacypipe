@@ -270,7 +270,7 @@ class GaiaSource(PointSource):
         color = None
         try:
             c = float(g.phot_bp_mean_mag) - float(g.phot_rp_mean_mag)
-            if np.isfinite(c) and g.phot_bp_mean_mag > 0 and g.phot_rp_mean_mag > 0:
+            if np.isfinite(c) and g.phot_bp_mean_mag != 0 and g.phot_rp_mean_mag != 0:
                 color = c
         except (AttributeError, KeyError):
             pass

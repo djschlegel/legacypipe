@@ -81,7 +81,7 @@ def one_ccd(ccd):
     okc = np.isfinite(bprp) & (gaia.phot_bp_mean_mag != 0) & (gaia.phot_rp_mean_mag != 0); mg = gaia_to_decam(gaia, [band])[0]
     haspm = np.isfinite(gaia.pmra) & np.isfinite(gaia.pmdec) & np.isfinite(gaia.parallax) & ((gaia.pmra != 0) | (gaia.pmdec != 0))
     _, gx, gy = tim.subwcs.radec2pixelxy(ra_e, dec_e); gx = gx - 1.; gy = gy - 1.
-    fl = 10 ** (-0.4 * np.where(np.isfinite(g) & (g > 0), g, 30.)); tree = cKDTree(np.vstack([gx, gy]).T)
+    fl = 10 ** (-0.4 * np.where(np.isfinite(g) & (g != 0), g, 30.)); tree = cKDTree(np.vstack([gx, gy]).T)
     sel = np.flatnonzero(np.isfinite(g) & (g >= 10.5) & (g < 16.5) & haspm & okc & (gaia.astrometric_excess_noise < 1)
                          & (gx > R + 2) & (gx < W - R - 3) & (gy > R + 2) & (gy < H - R - 3))
     py, px = np.mgrid[-R:R + 1, -R:R + 1]

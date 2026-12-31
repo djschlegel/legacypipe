@@ -72,7 +72,8 @@ def forward_halo_model(refs, tim):
         return 0.
     ccd = tim.imobj.ccdname.strip()
     G = np.asarray(refs.phot_g_mean_mag, float)
-    I = np.flatnonzero((G > 0) * (G < HALO_GMAX))
+    # 0: no G; the brightest stars have G < 0
+    I = np.flatnonzero((G != 0) * (G < HALO_GMAX))
     bprp = np.asarray(refs.phot_bp_mean_mag, float) - np.asarray(refs.phot_rp_mean_mag, float)
     bprp[(np.asarray(refs.phot_bp_mean_mag) == 0) | (np.asarray(refs.phot_rp_mean_mag) == 0)] = np.nan
     flux = cal.outstat.gaia_flux(G, bprp)
