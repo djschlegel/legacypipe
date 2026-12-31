@@ -17,7 +17,8 @@ PSF file is then complete, and the file of the filter is read by the fitter alon
   ARMS     (since 2026-12-30; where present with ARMPCA it replaces SPIKES) image E (c, arm, P, T) [1/arcsec]: the light per arcsec of the length of each of the four arms is
            sum_c b_c E_c(arm, P, T) F(Q), P [deg] the component of the field position along the arm, with its sign, Q the one across it (QNODES, QFACT); between the nodes E T^2 is linear in log T and in P.
            The light of an arm at 5-15 arcsec falls by a factor of 1.5 (visits with weak spikes) to 3 from P = 0 to 1.5 deg, and the four arms change from visit to visit by themselves; five numbers per visit
-           follow this, measured on its bright stars: HDU ARMPCA of its PSF file, column B (fp_arms.py).  ARMPRIOR (static file only): their mean and inverse covariance over the visits
+           follow this, measured on its bright stars: HDU ARMPCA of its PSF file, column B (fp_arms.py).  The arms start a little beside the center of the core of the star (0.05-0.2 arcsec; the two follow different
+           parts of the optics): the displacement [arcsec], linear in the field position, is in the header of ARMPCA (DX0 + DXX tx + DXY ty, DY0 + DYX tx + DYY ty; frame of the telescope, tx, ty in deg).  ARMPRIOR (static file only): their mean and inverse covariance over the visits
   POLAR_<TYPE>   (only where the sensors spread light: y band) [1/arcsec^2] on R x PHI, PHI = 0 .. 90 deg from the pixel rows (x axis of the detector), the
            same in the four quadrants; it replaces HALO.  TYPE is the sensor type (header SENSORS of CCDTYPE)
   TELPOLAR what is left, the same in every exposure: [1/arcsec^2] on R x angle from x_t towards y_t (every DTHETA deg), added; zero beyond the last row
@@ -69,6 +70,7 @@ def lsf(x, fwhm, beta, w2=0.):
     from math import lgamma
     a2 = (fwhm / 2. / np.sqrt(2. ** (1. / beta) - 1.)) ** 2 + 2. * w2
     return np.exp(lgamma(beta - .5) - lgamma(beta - 1.)) / np.sqrt(np.pi * a2) * (1. + x ** 2 / a2) ** (.5 - beta)
+SHIFT_KEYS = (('DX0', 'DXX', 'DXY'), ('DY0', 'DYX', 'DYY'))      # header of ARMPCA: displacement of the spikes
 class Outer(object):
     def __init__(self, fn):
         F = fitsio.FITS(fn); self.fn = fn; h = F['HALO'].read_header(); self.R, self.S = [F['HALO'].read()[k].astype(float) for k in ('R', 'S')]; ok = np.isfinite(self.S); self.R, self.S = self.R[ok], self.S[ok]; self.slope = float(h['SLOPE'])
@@ -76,6 +78,7 @@ class Outer(object):
         self.w0, self.al, self.lslope = float(hs['W0']), float(hs['ALPHA']), float(hs['SLOPE'])
         ext = [e.get_extname() for e in F]; self.arms = None; self.armb = F['ARMPCA'].read()['B'].astype(float) if 'ARMPCA' in ext else None
         if 'ARMS' in ext: ha = F['ARMS'].read_header(); nod = lambda k: np.array([float(t) for t in str(ha[k]).split(',')]); self.arms = dict(E=F['ARMS'].read().astype(float), P=nod('PNODES'), T=nod('TNODES'), QN=nod('QNODES'), QF=nod('QFACT'), ang=[float(ha['ANGLE%d' % (k + 1)]) for k in range(4)], w0=float(ha['W0']), al=float(ha['ALPHA']))
+        if self.arms is not None and self.armb is not None: hb = F['ARMPCA'].read_header(); self.arms['shift'] = np.array([[float(hb.get(k, 0.)) for k in q] for q in SHIFT_KEYS])
         self.type = {str(r['CCDNAME']).strip(): str(r['TYPE']).strip() for r in F['CCDTYPE'].read()}; self.polar = {}
         for e in ext:
             if e.startswith('POLAR_'): h_ = F[e].read_header(); m_ = F[e].read().astype(float); ok = np.isfinite(m_).all(1); self.polar[e[6:]] = (m_[ok], np.array([float(t) for t in str(h_['RNODES']).split(',')])[ok], np.array([float(t) for t in str(h_['PNODES']).split(',')]), float(h_['SLOPE']))
@@ -221,6 +224,7 @@ class Outer(object):
     def arm_light(self, xt, yt, fwhm, beta, field, b):
         """[1/arcsec^2] at the offsets (xt, yt) [arcsec] in the frame of the telescope: the arms with the strengths b (HDU ARMS)."""
         a = self.arms; S = np.maximum(self.arm_strength(b, field), 0.); lt = np.log(a['T']); out = np.zeros(np.shape(xt))
+        if a.get('shift') is not None: d = a['shift'] @ np.array([1., field[0], field[1]]); xt, yt = xt - d[0], yt - d[1]
         for k in range(4):
             c, s = np.cos(np.deg2rad(a['ang'][k])), np.sin(np.deg2rad(a['ang'][k])); t = xt * c + yt * s; q = t > 0; tr = (-xt * s + yt * c)[q]; tq = t[q]; m = np.abs(tr) < 6. + .1 * tq; tm = np.maximum(tq[m], 1.5); v = np.zeros(len(tq))
             v[m] = np.interp(np.log(tm), lt, S[k]) / tm ** 2 * np.where(tm > a['T'][-1], (tm / a['T'][-1]) ** (self.lslope + 2.), 1.) * lsf(tr[m], fwhm, beta, a['w0'] ** 2 + (a['al'] * tq[m]) ** 2); out[q] += v
