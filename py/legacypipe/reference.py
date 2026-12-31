@@ -47,6 +47,14 @@ def get_reference_sources(survey, targetwcs, bands,
 
     # Tycho-2 stars
     tycho = []
+    if tycho_stars and gaia_stars:
+        # The bright stars that some Gaia releases (DR4) lack are in a file of
+        # our own, which gaiacat.py adds to the Gaia stars: no need for Tycho-2.
+        from legacypipe.gaiabright import bright_star_file
+        fn = bright_star_file()
+        if fn is not None:
+            info('Bright stars that Gaia lacks: from', os.path.basename(fn), '; Tycho-2 is not read')
+            tycho_stars = False
     if tycho_stars:
         tycho = read_tycho2(survey, marginwcs, bands)
         if tycho and len(tycho):

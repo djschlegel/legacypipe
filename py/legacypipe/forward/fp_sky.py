@@ -8,7 +8,7 @@ every CCD; it is stored with the image and is added back first, so that the ligh
     sky = LEVEL x [ PATTERN(set of flats) x polynomial of order 8 over the focal plane + 4 templates ] + light scattered by clouds + smooth rest
 
   halos of stars   not fitted here: taken out first, with the PSF file of the exposure (wing, static halo, gray part), for Gaia stars G < 15 up to 2.2 deg from the
-                   field center, and Tycho-2 stars that Gaia does not have
+                   field center, with the bright stars that Gaia does not have
   PATTERN, TEMPLATE  from static/sky-v2/sky-templates-<band>.fits.  They belong to the flats that the images were divided by: the set is found by the name of the flat in the header of the
                    image, and an unknown flat is an error
   clouds           light of all those stars times c (1 + (r / x0)^2)^-1.24, x0 and c fitted (0 where the fit does not get better).  It is so wide that it cannot be told from
@@ -77,13 +77,14 @@ def medians(I, bad, b, need=.5):
 def _tan(ra, de, r0, d0):
     a = np.deg2rad(np.asarray(ra) - r0); d = np.deg2rad(de); e = np.deg2rad(d0); q = np.sin(e) * np.sin(d) + np.cos(e) * np.cos(d) * np.cos(a); s = np.rad2deg(3600.); return s * np.cos(d) * np.sin(a) / q, s * (np.cos(e) * np.sin(d) - np.sin(e) * np.cos(d) * np.cos(a)) / q
 def stars(cal, mjd):
-    """RA, Dec at the epoch, G, BP-RP, flux [nJy] within 3.5 arcsec, position [arcsec] from the boresight: Gaia, and Tycho-2 where Gaia has no star."""
-    import healpy as hp; from legacypipe.forward import fp_distort; from legacypipe.halos import tycho_gaia
+    """RA, Dec at the epoch, G, BP-RP, flux [nJy] within 3.5 arcsec, position [arcsec] from the boresight: Gaia, with the bright stars that it lacks from
+    legacypipe.gaiabright; for a Gaia release without such a file from Tycho-2, where Gaia has no star."""
+    import healpy as hp; from legacypipe.forward import fp_distort; from legacypipe.halos import tycho_gaia; from legacypipe.gaiabright import bright_star_file
     r0, d0 = cal.outbore; keep = fp_distort.gaia_astrom_ok; fp_distort.gaia_astrom_ok = lambda a, *k: np.ones(len(a), bool)      # light, not astrometry: every star counts
     try: g = [fp_distort.gaia_read_pix(int(p), ['SOURCE_ID', 'RA', 'DEC', 'PMRA', 'PMDEC', 'PARALLAX', 'REF_EPOCH', 'PHOT_G_MEAN_MAG', 'BP_RP'], GMAX) for p in hp.query_disc(32, hp.ang2vec(r0, d0, lonlat=True), np.deg2rad(RMAX_STARS), inclusive=True, nest=True)]
     finally: fp_distort.gaia_astrom_ok = keep
     c = lambda k: np.concatenate([np.array(t[k], float) for t in g]); z = lambda k: np.nan_to_num(c(k)); ra, de = fp_distort.gaia_epoch(c('RA'), c('DEC'), z('PMRA'), z('PMDEC'), z('PARALLAX'), c('REF_EPOCH'), mjd); G, col = c('PHOT_G_MEAN_MAG'), c('BP_RP'); d = os.environ.get('TYCHO2_KD_DIR', ''); n = 0
-    if d and os.path.exists(d + '/tycho2.kd.fits'):
+    if d and os.path.exists(d + '/tycho2.kd.fits') and bright_star_file(fp_distort.gaia_release()[2:]) is None:
         import fitsio
         T = fitsio.FITS(d + '/tycho2.kd.fits')[1]; T = T[T.where('MAG_VT > 0 && MAG_VT < 9 && DEC > %f && DEC < %f' % (d0 - RMAX_STARS, d0 + RMAX_STARS))]; T = T[np.hypot(((T['RA'] - r0 + 180) % 360 - 180) * np.cos(np.deg2rad(d0)), T['DEC'] - d0) < RMAX_STARS]
         b = G < 10.; near = np.array([np.any(np.hypot((ra[b] - t['RA']) * np.cos(np.deg2rad(t['DEC'])), de[b] - t['DEC']) * 3600 < 8.) for t in T], bool); T = T[~near]; n = len(T)

@@ -139,6 +139,24 @@ class GaiaCatalog(HealpixedCatalog):
         fnpattern = os.path.join(self.gaiadir, file_prefix + '-%(hp)05d.fits')
         super(GaiaCatalog, self).__init__(fnpattern, indexing=indexing, **kwargs)
 
+    def get_healpix_catalog(self, healpix, columns=None):
+        '''
+        One file of the catalog, with the bright stars that this Gaia release
+        lacks, or has with a wrong brightness, corrected (see gaiabright.py).
+        '''
+        from legacypipe.gaiabright import bright_star_file, correct_table, NSIDE
+        if bright_star_file() is None or self.indexing != 'nested' or self.nside != NSIDE:
+            return super(GaiaCatalog, self).get_healpix_catalog(healpix, columns=columns)
+        extra = []
+        if columns is not None and not 'source_id' in columns:
+            extra = ['source_id']
+        cat = super(GaiaCatalog, self).get_healpix_catalog(
+            healpix, columns=None if columns is None else list(columns) + extra)
+        cat = correct_table(cat, healpix)
+        for c in extra:
+            cat.delete_column(c)
+        return cat
+
     def get_catalog_radec_box(self, ralo, rahi, declo, dechi):
         import numpy as np
 

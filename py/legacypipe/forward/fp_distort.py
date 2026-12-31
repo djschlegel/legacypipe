@@ -102,23 +102,27 @@ GAIA_AEN_MAX = 1.0; GAIA_PGAL_MAX = 0.5
 GAIA_EXTRA = ('ASTROMETRIC_PARAMS', 'UNRELIABLE_ASTROMETRY', 'ASTROMETRIC_EXCESS_NOISE', 'CLASSPROB_DSC_COMBMOD_GALAXY')        # used where the catalog has them (the first two: DR4 only)
 def gaia_read_pix(p, cols, gmax, color=False):
     """Reference stars of one HEALPix pixel (nside 32, nested) of the Gaia catalog, $FORWARD_GAIA_DIR/healpix/healpix-<NNNNN>.fits,
-    with G < gmax that pass gaia_astrom_ok; with color=True only stars that have a BP-RP.  Returns the columns `cols`
+    with G < gmax that pass gaia_astrom_ok; with color=True only stars that have a BP-RP.  The bright stars that the release
+    lacks or has with a wrong brightness are corrected (legacypipe.gaiabright).  Returns the columns `cols`
     (upper-case names).  A pixel of a dense field has millions of fainter rows (4 GB in the LMC): there the file is
     mapped into memory, the magnitude column read, and then only the rows wanted (2 to 6 s; 30 s through fitsio)."""
     import fitsio
     from legacypipe.forward import fppaths
-    fn = fppaths.gaia_healpix(p); F = fitsio.FITS(fn)[1]; have = F.get_colnames(); x = [c for c in GAIA_EXTRA if c in have]; n = F.get_nrows()
-    need = list(dict.fromkeys(list(cols) + ['PHOT_G_MEAN_MAG', 'PMRA', 'PMDEC', 'PARALLAX'] + (['BP_RP'] if color else []) + x))
+    from legacypipe.gaiabright import correct_array, brighter_than
+    fn = fppaths.gaia_healpix(p); more = brighter_than(p, gmax, gaia_release()[2:])          # stars of G < gmax that the catalog has fainter
+    F = fitsio.FITS(fn)[1]; have = F.get_colnames(); x = [c for c in GAIA_EXTRA if c in have]; n = F.get_nrows()
+    need = list(dict.fromkeys(list(cols) + ['SOURCE_ID', 'PHOT_G_MEAN_MAG', 'PMRA', 'PMDEC', 'PARALLAX'] + (['BP_RP'] if color else []) + x))
     dt = F.get_rec_dtype()[0] if n > 300000 else None
     if dt is None: G = F.read(columns=need)
     elif dt.itemsize == F.read_header()['NAXIS1'] and all(c in dt.names for c in need):          # a plain binary table: rows of fixed width
-        mm = np.memmap(fn, dtype=dt, mode='r', offset=F.get_info()['data_start'], shape=(n,)); g = np.array(mm['PHOT_G_MEAN_MAG']); sub = mm[np.flatnonzero((g < gmax) & (g != 0))]
+        mm = np.memmap(fn, dtype=dt, mode='r', offset=F.get_info()['data_start'], shape=(n,)); g = np.array(mm['PHOT_G_MEAN_MAG']); sub = mm[np.flatnonzero(((g < gmax) & (g != 0)) | (np.isin(mm['SOURCE_ID'], more) if len(more) else False))]
         G = np.empty(len(sub), dtype=[(c, dt[c]) for c in need])
         for c in need: G[c] = sub[c]
         del sub, mm
     else:
-        g = F.read(columns=['PHOT_G_MEAN_MAG'])['PHOT_G_MEAN_MAG']; rows = np.flatnonzero((g < gmax) & (g != 0))
+        g = F.read(columns=['SOURCE_ID', 'PHOT_G_MEAN_MAG']); rows = np.flatnonzero(((g['PHOT_G_MEAN_MAG'] < gmax) & (g['PHOT_G_MEAN_MAG'] != 0)) | np.isin(g['SOURCE_ID'], more))
         G = F.read(columns=need, rows=rows) if len(rows) else F.read(columns=need, rows=[0])[:0]
+    G = correct_array(G, p, gaia_release()[2:])
     ok = (G['PHOT_G_MEAN_MAG'] < gmax) & (G['PHOT_G_MEAN_MAG'] != 0) & gaia_astrom_ok(G['PMRA'], G['PMDEC'], G['PARALLAX'], G['ASTROMETRIC_PARAMS'] if 'ASTROMETRIC_PARAMS' in x else None,
                                                                                    G['UNRELIABLE_ASTROMETRY'] if 'UNRELIABLE_ASTROMETRY' in x else None,
                                                                                        G['ASTROMETRIC_EXCESS_NOISE'] if 'ASTROMETRIC_EXCESS_NOISE' in x else None, G['CLASSPROB_DSC_COMBMOD_GALAXY'] if 'CLASSPROB_DSC_COMBMOD_GALAXY' in x else None)
