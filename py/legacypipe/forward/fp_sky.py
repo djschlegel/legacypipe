@@ -9,7 +9,7 @@ every CCD; it is stored with the image and is added back first, so that the ligh
 
   halos of stars   not fitted here: taken out first, with the PSF file of the exposure (wing, static halo, gray part), for Gaia stars G < 15 up to 2.2 deg from the
                    field center, and Tycho-2 stars that Gaia does not have
-  PATTERN, TEMPLATE  from static/sky/sky-templates-<band>.fits.  They belong to the flats that the images were divided by: the set is found by the name of the flat in the header of the
+  PATTERN, TEMPLATE  from static/sky-v2/sky-templates-<band>.fits.  They belong to the flats that the images were divided by: the set is found by the name of the flat in the header of the
                    image, and an unknown flat is an error
   clouds           light of all those stars times c (1 + (r / x0)^2)^-1.24, x0 and c fitted (0 where the fit does not get better).  It is so wide that it cannot be told from
                    sky near one star.  It replaces the cloud light of the PSF file (CLDAMP): with a sky file, that is not to be subtracted
@@ -34,7 +34,7 @@ FAR = (90., 150.)                         # [arcsec] beyond these radii the ligh
 X0MAX = 800.                              # [arcsec] a wider halo cannot be told from sky, and the smooth rest describes it
 SMOOTH, FINER, PRIOR = 8., 4., 6.                    # [mm] sigma of the smooth rest, and that for skies with finer structure (thin streaks of cloud); bins that pull it to zero
 HALOMAX = 0.04                            # bins where the halos are more than this share of the sky are not used in the fit
-def templates_file(band): return fppaths.static('lsstcam', 'sky', 'sky-templates-%s.fits' % band)
+def templates_file(band): return fppaths.static('lsstcam', 'sky-v2', 'sky-templates-%s.fits' % band)      # those of "sky" have nothing in the partly vignetted corners: they are for files made before 2026-12-30
 
 # ---- the image as delivered, and back to the full sky
 class Part(io.RawIOBase):
@@ -53,12 +53,20 @@ def field(o, y, x):
         b = o['bounds']; u = lambda v, q: 2. * (v + .5 - b[q]['start']) / (b[q]['stop'] - b[q]['start']) - 1.; return np.polynomial.chebyshev.chebgrid2d(u(y, 'y'), u(x, 'x'), np.array(o['coefficients']['data'], float))
     if 'operands' in o: P = [field(q, y, x) for q in o['operands']]; return np.sum(P, 0) if t == 'SUM' else np.prod(P, 0)
     raise ValueError('field type %s' % t)
+MEASURED = ('PARTLY_VIGNETTED',)          # mask planes whose pixels are measured nevertheless: the outermost corners, more than 320 mm (1.78 deg) from the axis; the bricks use them too
+def flagged(m, h):
+    """Pixels flagged in any mask plane but those of MEASURED; m: mask as stored (one integer per pixel, or bytes on a last axis), h: its header."""
+    num = [int(k[4:]) for k in h if k.startswith('MSKN') and str(h[k]).strip() in MEASURED]
+    if m.ndim == 3: m = m.copy(); [np.bitwise_and(m[..., p // 8], np.array(255 ^ (1 << p % 8), m.dtype), out=m[..., p // 8]) for p in num if p // 8 < m.shape[-1]]; return m.any(-1)
+    k = 0
+    for p in num: k |= 1 << p
+    return (m & np.array(~k, np.int64)) != 0
 class Delivered(object):
-    """IMAGE [nJy], MASK (True: flagged for any reason, detected sources included), scale(y, x) [nJy per electron], poly(y, x) [electron]: the sky that Rubin subtracted; flat: name of its flat."""
+    """IMAGE [nJy], MASK (True: flagged for any reason but partly vignetted, detected sources included), scale(y, x) [nJy per electron], poly(y, x) [electron]: the sky that Rubin subtracted; flat: name of its flat."""
     def __init__(self, entry, pixels=True):
         from astropy.io import fits
         F = fits.open(io.BufferedReader(Part(*entry), 1 << 20), lazy_load_hdus=True); h0 = F[0].header
-        if pixels: self.img = np.ascontiguousarray(np.asarray(F['IMAGE'].data, np.float32)); m = np.asarray(F['MASK'].data); self.bad = m.any(-1) if m.ndim == 3 else m != 0
+        if pixels: self.img = np.ascontiguousarray(np.asarray(F['IMAGE'].data, np.float32)); self.bad = flagged(np.asarray(F['MASK'].data), F['MASK'].header)
         h1 = F['IMAGE'].header; self.cal = {k.replace('LSST CALIB RUN ', ''): str(h[k]) for h in (h0, h1) for k in h if 'CALIB RUN' in k}; self.flat = self.cal.get('FLAT', '')
         J = json.loads(bytes(F['JSON'].data['JSON'][0]).decode()); self.shape = tuple(J['image']['data']['value']['shape']); self.scale = lambda y, x: field(J['photometric_scaling'], y, x); self.poly = lambda y, x: np.sum([field(q, y, x) for q in J['backgrounds']['fields']['subtracted']['operands']], 0); F.close()
 def medians(I, bad, b, need=.5):
@@ -216,7 +224,7 @@ class Sky(object):
 def sky_file(run, visit): return fppaths.find_product(fppaths.run_dir('lsstcam', run), 'sky', visit)
 def main():
     from legacypipe.forward import provenance
-    p = argparse.ArgumentParser(description='sky of LSSTCam exposures'); p.add_argument('visits', type=int, nargs='+'); p.add_argument('--psf-run', required=True, help='run directory of the PSF and astrometry files'); p.add_argument('--run', help='run directory of the output (default: that of the PSF files)'); p.add_argument('--templates', help='templates file, {band} for the filter; default static/sky'); p.add_argument('--nproc', type=int, default=8); p.add_argument('--outer', help='directory of static files for the halos, in place of those in the PSF file (a first sky, before the PSF fit)'); p.add_argument('--no-rest', action='store_true', help='templates only, without the smooth rest'); a = p.parse_args(); provenance.begin(a); import time
+    p = argparse.ArgumentParser(description='sky of LSSTCam exposures'); p.add_argument('visits', type=int, nargs='+'); p.add_argument('--psf-run', required=True, help='run directory of the PSF and astrometry files'); p.add_argument('--run', help='run directory of the output (default: that of the PSF files)'); p.add_argument('--templates', help='templates file, {band} for the filter; default static/sky-v2'); p.add_argument('--nproc', type=int, default=8); p.add_argument('--outer', help='directory of static files for the halos, in place of those in the PSF file (a first sky, before the PSF fit)'); p.add_argument('--no-rest', action='store_true', help='templates only, without the smooth rest'); a = p.parse_args(); provenance.begin(a); import time
     for v in a.visits:
         provenance.item(); t0 = time.time()
         try:
