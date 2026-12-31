@@ -1082,7 +1082,7 @@ def astro_map_at(xi, eta, ccd=None):
     mean map: kernel-weighted mean of all map stars)."""
     m = CTX.get('amap'); xi = np.asarray(xi, float).ravel(); eta = np.asarray(eta, float).ravel(); out = np.zeros((len(xi), 2))
     if m is None: return out
-    if m[0] == 'ellipse': return m[1](np.c_[xi, eta] * 60.)
+    if m[0] == 'ellipse': return m[1](np.c_[xi, eta] * 60., ccd)          # with the terms of the CCD
     if m[0] == 'gp':
         xy, sol = m[1], m[2]
         P = np.array([xi ** i * eta ** j for i in range(4) for j in range(4 - i)]).T
@@ -2572,8 +2572,10 @@ def apply_gp_map(stars, tag, nfold=5):
         return m_[j_]
     if a.gp_kernel == 'ellipse':
         from legacypipe.forward import fp_turb
-        at, pt, par, nn = fp_turb.make_map(xy * 60., off, -2.5 * np.log10(np.maximum([s['f'] for s in A], 1e-3))); pred = np.zeros((len(G), 2)); pred[~rest] = pt[ina[~rest]]          # stars of the map: from all others
-        if rest.any(): pred[rest] = at(xg[rest] * 60.)
+        at, pt, par, nn = fp_turb.make_map(xy * 60., off, -2.5 * np.log10(np.maximum([s['f'] for s in A], 1e-3)), cA[ok]); pred = np.zeros((len(G), 2)); pred[~rest] = pt[ina[~rest]]          # stars of the map: from all others
+        cG = np.array([s['ccd'] for s in G])
+        for c_ in np.unique(cG[rest]): q_ = rest & (cG == c_); pred[q_] = at(xg[q_] * 60., c_)
+        if at.free: print('CCDs that do not fit the static model, with free offset, linear terms and a smooth surface [mas E, N]: %s' % '; '.join('%s %.0f %.0f' % (c_, *at.ccd[c_][1][:, 0]) for c_ in at.free), flush=True)
         for s in stars:
             if s['half'] >= 2: s['map_mas'] = np.zeros(2)
         for s, mm in zip(G, pred): s['map_mas'] = mm; dpix = np.linalg.solve(s['J0'], mm / 1000.); s['fx'] = s['fx0'] + dpix[0]; s['fy'] = s['fy0'] + dpix[1]
@@ -3306,7 +3308,7 @@ if __name__ == '__main__':
                 MAPGMAX=(a.map_gmax if a.map_gmax is not None else 19.5, '[mag] faint limit of the map stars, ' + ('Gaia G' if a.map_gmax is not None else 'band of the exposure')),
                 BPRP_ZP=(BPRP_ZP, '[mag] added to the library BP-RP (AB) to match Gaia BP-RP'),
                 PIXSCALE=(PIX, '[arcsec] nominal pixel'), DATE=(datetime.date.today().isoformat(), 'written'), CODE=('fp_psf6.py', 'fitter, legacypipe.forward'))
-    ahdr['CCDAST'] = (a.ccd_astro, 'per-CCD offset and linear terms in SMOOTH: off, affine')
+    ell_ = CTX.get('amap') is not None and CTX['amap'][0] == 'ellipse'; ahdr['CCDAST'] = ('joint' if ell_ else a.ccd_astro, 'terms per CCD in SMOOTH: off, affine, joint (HDU CCDASTRO)')
     for k_, v_, t_ in CTX.get('gp_cards', []): ahdr[k_] = (v_, t_)
     if INSTR == 'lsst' or a.wcs == 'own':
         from legacypipe.forward import fp_wcs
@@ -3316,6 +3318,9 @@ if __name__ == '__main__':
                       files=[('static_map', fppaths.relpath(a.static_map) if a.static_map else 'none'), ('star_library', fppaths.relpath(starlib_file(band))),
                              ('psf', fppaths.relpath(os.path.abspath(outfile('psf'))))])
     if INSTR == 'lsst' or a.wcs == 'own': fp_wcs.append_solution(outfile('astrom'), solh_)
+    if ell_:
+        from legacypipe.forward import fp_turb; from astropy.io import fits as fits_
+        with fits_.open(outfile('astrom'), mode='append') as F_: F_.append(fp_turb.terms_hdu(CTX['amap'][1]))
     if CTX.get('outer') is not None and CTX['outer'].joint: __import__('legacypipe.forward.fp_outer', fromlist=['x']).embed(outfile('psf'), CTX['outer'])          # the PSF file holds the whole PSF
     provenance.output(*[outfile(k_) for k_ in ('stars', 'psf', 'astrom')])
     for k_ in ('stars', 'psf', 'astrom'): provenance.stamp(outfile(k_))

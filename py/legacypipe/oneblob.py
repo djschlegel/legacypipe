@@ -789,7 +789,7 @@ class OneBlob(object):
         pixel, added in quadrature to its noise.  Done once, with the models of the first fit, so that all later comparisons of
         chi-squared between models of a source, and the search for further sources in the residuals, use the same noise.'''
         from legacypipe.forward.fpcalib import model_error, add_model_error
-        ferr = [model_error(tim.meta.expnum) for tim in self.tims]
+        ferr = [model_error(tim.meta.expnum, tim.meta.ccdname) for tim in self.tims]
         if not np.any(np.array(ferr) > 0):
             return
         for tim, f, mod in zip(self.tims, ferr, tr.getModelImages()):

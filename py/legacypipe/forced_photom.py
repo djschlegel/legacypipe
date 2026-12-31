@@ -967,7 +967,7 @@ def run_forced_phot(cat, tim, ceres=True, derivs=False, agn=False,
     if do_forced:
         # Error of the PSF model (a fraction of the light in the pixel) added to the noise: a first fit of the fluxes gives the light.
         from legacypipe.forward.fpcalib import model_error, add_model_error
-        ferr = model_error(tim.imobj.expnum) if hasattr(getattr(tim, 'imobj', None), 'expnum') else 0.
+        ferr = model_error(tim.imobj.expnum, tim.imobj.ccdname) if hasattr(getattr(tim, 'imobj', None), 'expnum') else 0.
         if ferr > 0:
             tr = Tractor([tim], cat, optimizer=opti)
             tr.freezeParam('images')

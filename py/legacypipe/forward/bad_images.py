@@ -63,6 +63,10 @@ def cut_ccds(ccds):
         if w: keep[k] = False; msg.append('%s %d left out (%s)' % (cam, e, w)); continue
         b = bad_ccds(cam, e, night=night); j = [i for i in k if str(ccds.ccdname[i]).strip() in b]
         if j: keep[j] = False; msg.append('%s %d: detectors left out: %s' % (cam, e, ', '.join(sorted(b))))
+        if _off(): continue
+        from legacypipe.forward.fpcalib import ccd_failed
+        f = ccd_failed(e, [str(ccds.ccdname[i]).strip() for i in k]); j = [i for i in k if str(ccds.ccdname[i]).strip() in f]          # detectors for which our PSF or astrometry fails (HDU CCDERR of the PSF file)
+        if j: keep[j] = False; msg.append('%s %d: CALIBRATION FAILED, detectors left out: %s' % (cam, e, ', '.join('%s (error of the PSF model %.0f%%)' % (c, 100 * x) for c, x in sorted(f.items()))))
     if not keep.all(): ccds.cut(keep)
     return msg
 

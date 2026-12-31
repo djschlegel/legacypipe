@@ -136,14 +136,32 @@ def source_color(src):
 
 MODERR_ENV = 'LEGACYPIPE_FORWARD_MODEL_ERROR'
 
-def model_error(expnum):
-    '''Error of the PSF model of an exposure per pixel, as a fraction of the model light in the pixel (header FERR of its PSF file: measured on
+def model_error(expnum, ccdname=None):
+    '''Error of the PSF model of an exposure (or of one of its CCDs, if that is clearly worse) per pixel, as a fraction of the model light in the pixel (header FERR of its PSF file: measured on
     stars that the PSF fit did not use; C_MOD / 0.77 in files older than FERR).  0 without a PSF file or with $LEGACYPIPE_FORWARD_MODEL_ERROR = 0.'''
     v = os.environ.get(MODERR_ENV, MODERR_DEFAULT).strip().lower()
     if v in ('0', 'off', 'no', 'false') or not (os.environ.get(RUN_ENV) or os.environ.get(ENV)):
         return 0.
     cal = get_fp_calib(expnum)
-    return 0. if cal is None else cal.ferr
+    if cal is None:
+        return 0.
+    f, efs = cal.ferr, cal.ccderr.get(ccdname.strip()) if ccdname is not None else None
+    # a CCD that the model describes clearly worse than the rest of the exposure (HDU CCDERR) gets its own number
+    return efs[0] if efs is not None and efs[0] > 1.3 * f and efs[0] - f > 3. * efs[1] else f
+
+def ccd_failed(expnum, ccdnames):
+    '''The CCDs, of those named, for which our calibrations of the exposure fail (FAIL in HDU CCDERR of its PSF file, fp_moderr.py): {name: error}.
+    They must not be used.  Empty without a PSF file or without the table.'''
+    import fitsio
+    d, pf = _find_in_runs('psf', expnum)
+    if pf is None:
+        return {}
+    F = fitsio.FITS(pf)
+    if 'CCDERR' not in [e.get_extname() for e in F]:
+        return {}
+    T = F['CCDERR'].read(columns=['CCDNAME', 'FERR', 'FAIL'])
+    bad = {str(r['CCDNAME']).strip(): float(r['FERR']) for r in T if r['FAIL']}
+    return {c.strip(): bad[c.strip()] for c in ccdnames if c.strip() in bad}
 
 # the error of the PSF model enters the noise of the images in the fits of the sources (oneblob, forced_photom) unless switched off
 MODERR_DEFAULT = '1'
@@ -152,7 +170,7 @@ def add_model_error(tim, mod, f=None):
     '''f times the light of the model image `mod` in each pixel, added in quadrature to the noise of the tractor image `tim`.  Returns f.'''
     import numpy as np
     if f is None:
-        f = model_error(tim.meta.expnum)
+        f = model_error(tim.meta.expnum, tim.meta.ccdname)
     if f > 0:
         ie = tim.getInvError()
         tim.setInvError((ie / np.sqrt(1. + (ie * f * np.maximum(mod, 0.))**2)).astype(ie.dtype))
