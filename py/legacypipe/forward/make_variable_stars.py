@@ -71,13 +71,13 @@ class Sines(object):
         return np.array(best[1]), n
 NOISE, CHANGES = .12, (0., .06, .12, .25, .5)          # [mag] scatter of a date; scatter of the cycles about the mean one, over the rms of the star: the values tried
 class Cycle(Sines):
-    """Fit of a span of dates: the mean cycle of the star (the main terms of the fit to all dates) and a smooth correction, sines with the periods 1.25 T / k for the length T of the span.
+    """Fit of a span of dates: the mean cycle of the star (the main terms of the fit to all dates) and a smooth correction, sines with the periods 1.25 T / k for the length T of the span, or that of a cycle if it is longer.
     Where there are no dates, it returns to the mean cycle."""
     def __init__(self, o, whole, change=None):
         self.b = list(o); t = np.concatenate([o[b][0] for b in self.b]); self.t0 = float(np.round(t.mean())); self.span = t.min(), t.max(); self.T = np.ptp(t); e = np.cumsum([0] + [len(o[b][0]) for b in self.b]); n = min(whole.nmain, 6); f = whole.F[:n]; mean = {}
         for b in whole.c:          # the mean cycle, from the time zero of this fit
             c = whole.c[b]; k = len(whole.F); A, B = c[1:n + 1], c[k + 1:k + n + 1]; p = 2. * np.pi * f * (self.t0 - whole.t0); mean[b] = np.r_[c[0], A * np.cos(p) + B * np.sin(p), B * np.cos(p) - A * np.sin(p)]
-        t = t - self.t0; M = [(slice(e[i], e[i + 1]), o[b][1] - basis(t[e[i]:e[i + 1]], f) @ mean[b]) for i, b in enumerate(self.b)]; self.rms = {b: max(float(np.std(o[b][1])), .01) for b in self.b}; F = np.arange(1, KMAX - n + 1) / (1.25 * self.T); F = F[F < 1. / 40.]; best = np.inf, None
+        t = t - self.t0; M = [(slice(e[i], e[i + 1]), o[b][1] - basis(t[e[i]:e[i + 1]], f) @ mean[b]) for i, b in enumerate(self.b)]; self.rms = {b: max(float(np.std(o[b][1])), .01) for b in self.b}; F = np.arange(1, KMAX - n + 1) / (1.25 * max(self.T, 1. / f[0])); F = F[F < 1. / 40.]; best = np.inf, None
         for x in (CHANGES if change is None else (change,)):
             self.ridge = (NOISE * (1. + (F / (1.5 * f[0])) ** 2) / max(x * max(whole.rms.values()), 1e-3)) ** 2; q = sum(self.cross(t, M, F)) + .25 * sum(self.cross(t, M, F, 60.))
             if q < .98 * best[0]: best = q, self.ridge
@@ -127,6 +127,10 @@ def aavso(fn, gaia, mean):
     return {g: tuple(np.concatenate([x[i] for x in v]) for i in (0, 1)) for g, v in o.items()}
 GAIN = .7                                     # a star is in the file if the error of epochs that were left out is below this fraction of its rms, in BP or RP
 LATE = 58600., 58900.                         # first date of the data of the second row, and the last date of the first
+OLD = 55500.                                  # before this date there is no KWS: observations of the AAVSO around single dates, such as those of the SDSS imaging (1998 to 2009)
+def windows(o, gap=60., least=5):
+    """Parts of o separated by more than gap days, each with at least `least` dates in one of the bands."""
+    a = np.sort(np.concatenate([x[0] for x in o.values()])); cut = np.r_[-np.inf, .5 * (a[1:] + a[:-1])[np.diff(a) > gap], np.inf]; W = [{b: tuple(y[(x[0] > u) & (x[0] <= w)] for y in x) for b, x in o.items()} for u, w in zip(cut[:-1], cut[1:])]; W = [{b: x for b, x in q.items() if len(x[0]) >= least} for q in W]; return [q for q in W if q]
 ENOUGH = 8                                    # dates in a cycle for a row of its own
 def fits(o, P, per):
     """Fits that together cover the dates of o: one; or the mean cycle and a correction; or a row for every cycle or so, each with its own correction; whichever predicts the dates that were left out best."""
@@ -152,7 +156,7 @@ def star(a):
     r, typ, P, d = a; sid = int(r['id']); g = epochs(os.path.join(d, 'epochs', '%d.npz' % sid)); out = []
     if g is None: return out
     col = float(r['Bm'] - r['Rm']) if np.isfinite(r['Bm'] - r['Rm']) else float(r['bp'] - r['rp']); red = np.nan_to_num(col, nan=1.) > 1.5; per = typ in ('CEP', 'RR', 'ECL') and not (red and P > 50.); typ = typ if per or typ == 'LPV' else 'OTHER'; w = 1. if red else .05; K = {} if per else {'KWS': kws(os.path.join(d, 'kws', '%d.csv' % sid), g), 'AAVSO': aavso(os.path.join(d, 'aavso', '%d.csv' % sid), g, (float(r['Bm']), float(r['Rm'])))}
-    def row(S, origin, n): out.append(dict(SOURCE_ID=sid, RA=float(r['ra']), DEC=float(r['dec']), G=float(r['Gm']), BP_RP=col, TYPE=typ, PERIOD=1. / S.F[0], T0=S.t0, NTERM=len(S.F), NMAIN=S.nmain, F=S.F, c=S.c, ERR_BP=S.err['BP'], ERR_RP=S.err['RP'], RMS_BP=S.rms['BP'], RMS_RP=S.rms['RP'], MJD1=S.span[0], MJD2=S.span[1], NDATE=n, ORIGIN=origin))
+    def row(S, origin, n): out.append(dict(SOURCE_ID=sid, RA=float(r['ra']), DEC=float(r['dec']), G=float(r['Gm']), BP_RP=col, TYPE=typ, PERIOD=1. / S.F[0] if len(S.F) else np.nan, T0=S.t0, NTERM=len(S.F), NMAIN=S.nmain, F=S.F, c=S.c, ERR_BP=S.err['BP'], ERR_RP=S.err['RP'], RMS_BP=S.rms['BP'], RMS_RP=S.rms['RP'], MJD1=S.span[0], MJD2=S.span[1], NDATE=n, ORIGIN=origin))
     good = lambda S: len(S.F) > 0 and any(S.err[b] < GAIN * S.rms[b] for b in S.err); num = lambda o: sum(len(x[0]) for x in o.values())
     def ground(t0, t1, w):        # KWS and AAVSO between two dates
         o = {}; src = []
@@ -161,8 +165,9 @@ def star(a):
                 j = (x[0] > t0) & (x[0] < t1)
                 if j.sum() > 5: o.setdefault(b, []).append((x[0][j], x[1][j])); src.append(nm)
         return {b: nightly(*[np.concatenate([y[i] for y in v]) for i in (0, 1)], w) for b, v in o.items()}, [nm for nm in K if nm in src]
-    o = {b: nightly(*g[b], w) if not per else g[b] for b in g}; early, src = ground(0., LATE[1], 6.); o1 = {b: tuple(np.concatenate([o[b][i], early[b][i]]) if b in early else o[b][i] for i in (0, 1)) for b in o}
-    one = Sines(o1, P, per); one = one if good(one) else None; F = fits(o1, P, per) if one else []; F = [other_band(S, one) if len(S.c) == 1 else S for S in F]; F = F if all(S is not None and len(S.F) for S in F) else [one]
+    o = {b: nightly(*g[b], w) if not per else g[b] for b in g}; early, src = ground(OLD, LATE[1], 6.); o1 = {b: tuple(np.concatenate([o[b][i], early[b][i]]) if b in early else o[b][i] for i in (0, 1)) for b in o}
+    flat = Sines(o1, P, per); one = flat if good(flat) else None; F = fits(o1, P, per) if one else []; F = [other_band(S, one) if len(S.c) == 1 else S for S in F]; F = F if F and all(S is not None and len(S.F) for S in F) else [one]
+    if one is None: flat.F, flat.nmain, flat.err = flat.F[:0], 0, dict(flat.rms); flat.c = {b: np.array([np.mean(o1[b][1])]) for b in o1}; F = [flat]          # no function: the mean, so that the star can have a level in every filter
     for S in F: row(S, ', '.join(['Gaia DR4'] + src), sum(((o1[b][0] >= S.span[0]) & (o1[b][0] <= S.span[1])).sum() for b in o1))
     late, src = ground(LATE[0], 1e9, 6.); late = {b: x for b, x in late.items() if len(x[0]) >= 6}; late = late if late and max(len(x[0]) for x in late.values()) >= 12 and max(np.ptp(x[0]) for x in late.values()) > 100. else {}
     if late and one:          # after Gaia DR4
@@ -170,8 +175,11 @@ def star(a):
             n = sum(((late[b][0] >= S.span[0]) & (late[b][0] <= S.span[1])).sum() for b in S.c)
             if len(S.c) == 1: S = other_band(S, one)
             if S is not None and good(S): row(S, ', '.join(src), n)
+    old, src = ground(0., OLD, 3.)
+    for q in windows(old) if old and one else []:          # the phase of the mean cycle is not known so long before Gaia, so that the correction is large
+        S = Cycle(q, one, .5); S.err = {b: min(e, .3 * one.rms[b]) for b, e in S.err.items()}; row(S, ', '.join(src), sum(len(x[0]) for x in q.values()))
     return out
-CHANGE = dict(red={'decam': dict(u=(1.1, 0.), g=(1.05, .05), r=(.72, .25), i=(.14, .87), z=(-.35, 1.4), Y=(-.4, 1.4)), 'lsstcam': dict(u=(1.1, 0.), g=(1.05, .05), r=(.72, .25), i=(.14, .87), z=(-.15, 1.15), y=(-.4, 1.4))},
+CHANGE = dict(red={'decam': dict(u=(1.1, 0.), g=(0.85, 0.36), r=(0.58, 0.46), i=(0.08, 1.06), z=(-0.23, 1.15), Y=(-.4, 1.4)), 'lsstcam': dict(u=(1.1, 0.), g=(1.05, .05), r=(.72, .25), i=(.14, .87), z=(-.15, 1.15), y=(-.4, 1.4))},
               blue={c: dict(u=(2.2, -1.2), g=(1.3, -.3), r=(.46, .54), i=(0., 1.), z=(-.3, 1.3), **{y: (-.4, 1.4)}) for c, y in (('decam', 'Y'), ('lsstcam', 'y'))})
 LEVELS = .12, .15, .15                        # scatter [mag] of the level of a star in all filters alike, and filter by filter; and of a single date of ours
 def levels(t, bands, measured):
@@ -181,6 +189,7 @@ def levels(t, bands, measured):
     for cam, q in measured.items():
         for r in q[(q['RATIO'] > 0) & (q['ERROR'] < .23 * q['RATIO'])]:
             x = V[cam].magnitude(int(r['SOURCE_ID']), c(r['BAND']), float(r['MJD']))
+            if x is not None and cam == 'lsstcam' and c(r['BAND']) in ('u', 'g') and x[0] > 1.: continue          # measured up to 2 mag too bright near the minimum of Miras; the cause is not known
             if x is not None and x[1] < .6: O.setdefault(int(r['SOURCE_ID']), {}).setdefault((cam, c(r['BAND']), round(float(r['MJD']) / 30.)), []).append((-2.5 * np.log10(r['RATIO']) - x[0], np.hypot(1.0857 * r['ERROR'] / r['RATIO'], x[1])))
     allb = [(cam, b) for cam, b in dict.fromkeys((c(r['CAMERA']), c(r['BAND'])) for r in bands)]
     for sid, o in sorted(O.items()):
@@ -189,6 +198,17 @@ def levels(t, bands, measured):
         C = (f * LEVELS[0]) ** 2 * np.ones((len(allb),) * 2) + np.diag(np.full(len(allb), (f * LEVELS[1]) ** 2)); G = C @ H.T @ np.linalg.inv(H @ C @ H.T + np.diag(v)); x = G @ d; e = np.sqrt(np.diag(C - G @ H @ C)); nd = H.sum(0)
         out += [(sid, cam, b, x[i], e[i], int(nd[i])) for i, (cam, b) in enumerate(allb)]
     return out
+def table(R):
+    """HDU STARS."""
+    from astropy.table import Table
+    R = sorted(R, key=lambda r: (r['SOURCE_ID'], r['MJD1'])); D = {}; deg = dict(SOURCE_ID=np.int64, RA=float, DEC=float, PERIOD=float, T0=float, NTERM=np.int16, NMAIN=np.int16, NDATE=np.int16, TYPE='U5', ORIGIN='U24')
+    for k in ('SOURCE_ID', 'RA', 'DEC', 'G', 'BP_RP', 'TYPE', 'ORIGIN', 'MJD1', 'MJD2', 'NDATE', 'PERIOD', 'T0', 'NTERM', 'NMAIN'): D[k] = np.array([r[k] for r in R], deg.get(k, np.float32))
+    pad = lambda x: np.r_[x, np.zeros(KMAX - len(x))]; short = lambda x, n: np.round(np.asarray(x) * 2. ** n) / 2. ** n; D['F'] = short([pad(r['F']) for r in R], 32)          # short: fewer bits, for the size of the file
+    for b in ('BP', 'RP'):
+        D['M_' + b] = np.array([r['c'][b][0] for r in R], np.float32); D['A_' + b] = short([pad(r['c'][b][1:1 + r['NTERM']]) for r in R], 10).astype(np.float32); D['B_' + b] = short([pad(r['c'][b][1 + r['NTERM']:]) for r in R], 10).astype(np.float32)
+        for k in ('ERR_', 'RMS_'): D[k + b] = np.array([r[k + b] for r in R], np.float32)
+    unit = dict(RA='deg', DEC='deg', G='mag', BP_RP='mag', MJD1='d', MJD2='d', PERIOD='d', T0='d', F='1/d'); unit.update({k: 'mag' for k in D if k[:2] in ('M_', 'A_', 'B_') or k[:4] in ('ERR_', 'RMS_')});
+    return Table(D, units=unit)
 def main():
     from multiprocessing import get_context; from astropy.table import Table; from astropy.io import fits; import gzip, io, time
     p = argparse.ArgumentParser(description='file of the brightness of variable stars as a function of time'); p.add_argument('dir'); p.add_argument('--stars', required=True); p.add_argument('--out', required=True); p.add_argument('--nproc', type=int, default=8); p.add_argument('--ids', help='file with the source_id to take'); p.add_argument('--measured', action='append', default=[], help='CAMERA=FILE: our own measurements'); a = p.parse_args(); v = np.load(a.stars); Z = np.load(os.path.join(a.dir, 'periods.npz'))['a']; per = {}
@@ -197,15 +217,9 @@ def main():
         if i not in per or per[i][0] == 'LPV': per[i] = TYPES[str(z['cls'])], float(z['P'])
     if a.ids: v = v[np.isin(v['id'], np.loadtxt(a.ids, dtype=np.int64))]
     J = [(r, *per.get(int(r['id']), ('OTHER', np.nan)), a.dir) for r in v if os.path.exists(os.path.join(a.dir, 'epochs', '%d.npz' % r['id']))]; t0 = time.time()
+    B = Table(rows=[(c, b, kind, *ab) for kind in ('red', 'blue') for c in ('decam', 'lsstcam') for b, ab in CHANGE[kind][c].items()], names=('CAMERA', 'BAND', 'KIND', 'C_BP', 'C_RP'), dtype=('U8', 'U2', 'U5', 'f4', 'f4')); import fitsio; ours = {x.split('=')[0]: fitsio.read(x.split('=')[1], ext='LIGHTCURVES') for x in a.measured}; LN = ('SOURCE_ID', 'CAMERA', 'BAND', 'DM', 'DM_ERR', 'NDATE'); LT = (np.int64, 'U8', 'U2', 'f4', 'f4', 'i2')
     with get_context('fork').Pool(a.nproc) as q: R = sum(q.map(star, J, chunksize=8), [])
-    R.sort(key=lambda r: (r['SOURCE_ID'], r['MJD1'])); n = len(R); D = {}; deg = dict(SOURCE_ID=np.int64, RA=float, DEC=float, PERIOD=float, T0=float, NTERM=np.int16, NMAIN=np.int16, NDATE=np.int16, TYPE='U5', ORIGIN='U24')
-    for k in ('SOURCE_ID', 'RA', 'DEC', 'G', 'BP_RP', 'TYPE', 'ORIGIN', 'MJD1', 'MJD2', 'NDATE', 'PERIOD', 'T0', 'NTERM', 'NMAIN'): D[k] = np.array([r[k] for r in R], deg.get(k, np.float32))
-    pad = lambda x: np.r_[x, np.zeros(KMAX - len(x))]; short = lambda x, n: np.round(np.asarray(x) * 2. ** n) / 2. ** n; D['F'] = short([pad(r['F']) for r in R], 32)          # short: fewer bits, for the size of the file
-    for b in ('BP', 'RP'):
-        D['M_' + b] = np.array([r['c'][b][0] for r in R], np.float32); D['A_' + b] = short([pad(r['c'][b][1:1 + r['NTERM']]) for r in R], 10).astype(np.float32); D['B_' + b] = short([pad(r['c'][b][1 + r['NTERM']:]) for r in R], 10).astype(np.float32)
-        for k in ('ERR_', 'RMS_'): D[k + b] = np.array([r[k + b] for r in R], np.float32)
-    unit = dict(RA='deg', DEC='deg', G='mag', BP_RP='mag', MJD1='d', MJD2='d', PERIOD='d', T0='d', F='1/d'); unit.update({k: 'mag' for k in D if k[:2] in ('M_', 'A_', 'B_') or k[:4] in ('ERR_', 'RMS_')}); T = Table(D, units=unit); h = fits.table_to_hdu(T); h.name = 'STARS'
-    rows = [(c, b, kind, *ab) for kind in ('red', 'blue') for c in ('decam', 'lsstcam') for b, ab in CHANGE[kind][c].items()]; B = Table(rows=rows, names=('CAMERA', 'BAND', 'KIND', 'C_BP', 'C_RP'), dtype=('U8', 'U2', 'U5', 'f4', 'f4')); hb = fits.table_to_hdu(B); hb.name = 'BANDS'; import fitsio; L = levels(np.array(T), np.array(B), {x.split('=')[0]: fitsio.read(x.split('=')[1], ext='LIGHTCURVES') for x in a.measured}); L = Table(rows=L or None, names=('SOURCE_ID', 'CAMERA', 'BAND', 'DM', 'DM_ERR', 'NDATE'), dtype=(np.int64, 'U8', 'U2', 'f4', 'f4', 'i2'), units=dict(DM='mag', DM_ERR='mag')); hl = fits.table_to_hdu(L); hl.name = 'LEVELS'; P = fits.PrimaryHDU()
-    for x in ('Brightness of variable stars as a function of time.', 'In BP and RP (b), relative to the mean flux over the years of Gaia DR4:', '  m_b(t) = M_b + sum_k [ A_b[k] cos(2 pi F[k] (t - T0)) + B_b[k] sin(2 pi F[k] (t - T0)) ]', '  t, T0: MJD [days]; k = 1 to NTERM; magnitudes, so negative is brighter.', 'In a filter of a camera (HDU BANDS): m = C_BP m_BP + C_RP m_RP + DM,', '  DM (HDU LEVELS): level of the star in this filter from our own measurements, with', '  its error DM_ERR; 0 for a star that is not there. NDATE: months with measurements.', '  KIND red: BP - RP > 1.5, blue: all other stars.', 'The row of a star to use is the one whose dates MJD1 to MJD2 are nearest to t.', 'ERR_b: error of single dates within MJD1 to MJD2, from epochs left out of the fit.', 'Outside of these dates, the first NMAIN terms fade as exp(-dt / 1800 days), the', '  others as exp(-dt / 200 days), except for TYPE CEP, RR, ECL (strictly periodic).', 'A variable star that is not here: no function is much better than its mean.', 'Data: epoch photometry of Gaia DR4 (ESA); KWS (Maehara 2014, JAXA-RR-13-010);', '  observations from the AAVSO International Database, contributed by observers', '  worldwide.', 'Made by legacypipe/forward/make_variable_stars.py'): P.header['COMMENT'] = x
-    b = io.BytesIO(); fits.HDUList([P, h, hb, hl]).writeto(b); open(a.out + '.part', 'wb').write(gzip.compress(b.getvalue(), 9, mtime=0)); os.replace(a.out + '.part', a.out); print(a.out, len(np.unique(L['SOURCE_ID'])), 'stars with levels;', n, 'rows of', len(np.unique(D['SOURCE_ID'])), 'stars of', len(J), {t: int((D['TYPE'] == t).sum()) for t in np.unique(D['TYPE'])}, {t: int((D['ORIGIN'] == t).sum()) for t in np.unique(D['ORIGIN'])}, '%.0f s' % (time.time() - t0), '%.1f MB' % (os.path.getsize(a.out) / 1e6))
+    T = D = table(R); n = len(R); h = fits.table_to_hdu(T); h.name = 'STARS'; hb = fits.table_to_hdu(B); hb.name = 'BANDS'; P = fits.PrimaryHDU(); L = levels(np.array(T), np.array(B), ours); L = Table(rows=L or None, names=LN, dtype=LT, units=dict(DM='mag', DM_ERR='mag')); hl = fits.table_to_hdu(L); hl.name = 'LEVELS'; from legacypipe.forward import fp_starflux as F; hr = fits.table_to_hdu(Table(rows=[(c, b, F.REDCOL, x) for c in F.RED for b, x in F.RED[c].items()], names=('CAMERA', 'BAND', 'BP_RP', 'DMAG'), dtype=('U8', 'U2', 'f4', 'f4'), units=dict(BP_RP='mag', DMAG='mag'))); hr.name = 'RED'
+    for x in ('Brightness of variable stars as a function of time.', 'In BP and RP (b), relative to the mean flux over the years of Gaia DR4:', '  m_b(t) = M_b + sum_k [ A_b[k] cos(2 pi F[k] (t - T0)) + B_b[k] sin(2 pi F[k] (t - T0)) ]', '  t, T0: MJD [days]; k = 1 to NTERM; magnitudes, so negative is brighter.', 'In a filter of a camera (HDU BANDS): m = C_BP m_BP + C_RP m_RP + DM + DMAG,', '  DM (HDU LEVELS): level of the star in this filter from our own measurements, with', '  its error DM_ERR; 0 for a star that is not there. NDATE: months with measurements.', '  DMAG (HDU RED): mean correction to the magnitude that legacypipe predicts from G', '  and BP - RP, for very red stars: interpolate in BP_RP.', '  m is the magnitude less the one predicted from the mean G, BP and RP.', '  KIND red: BP - RP > 1.5, blue: all other stars.', 'The row of a star to use is the one whose dates MJD1 to MJD2 are nearest to t.', 'ERR_b: error of single dates within MJD1 to MJD2, from epochs left out of the fit.', 'Outside of these dates, the first NMAIN terms fade as exp(-dt / 1800 days), the', '  others as exp(-dt / 200 days), except for TYPE CEP, RR, ECL (strictly periodic).', 'NTERM = 0: no function is much better than the mean of the star; ERR_b is its rms.', 'Data: epoch photometry of Gaia DR4 (ESA); KWS (Maehara 2014, JAXA-RR-13-010);', '  observations from the AAVSO International Database, contributed by observers', '  worldwide.', 'Made by legacypipe/forward/make_variable_stars.py'): P.header['COMMENT'] = x
+    b = io.BytesIO(); fits.HDUList([P, h, hb, hl, hr]).writeto(b); open(a.out + '.part', 'wb').write(gzip.compress(b.getvalue(), 9, mtime=0)); os.replace(a.out + '.part', a.out); print(a.out, len(np.unique(L['SOURCE_ID'])), 'stars with levels;', n, 'rows of', len(np.unique(D['SOURCE_ID'])), 'stars of', len(J), {t: int((D['TYPE'] == t).sum()) for t in np.unique(D['TYPE'])}, {t: int((D['ORIGIN'] == t).sum()) for t in np.unique(D['ORIGIN'])}, '%.0f s' % (time.time() - t0), '%.1f MB' % (os.path.getsize(a.out) / 1e6))
 if __name__ == '__main__': main()

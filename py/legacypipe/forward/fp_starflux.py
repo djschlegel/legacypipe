@@ -46,11 +46,11 @@ WEIGHT = dict(u=(0., 1., 0.), g=(0., 1., 0.), r=(.5, .5, 0.), i=(0., 0., .85), z
 def scatter_in(band, sg, sb, sr):
     """rms [mag] in a filter from those in G, BP and RP (NaN: constant -> 0)."""
     w = WEIGHT.get(band, (1., 0., 0.)); s = [np.nan_to_num(np.where(np.isfinite(q), q, sg)) for q in (sg, sb, sr)]; return w[0] * s[0] + w[1] * s[1] + w[2] * s[2]
-REDCOL = (2.5, 2.75, 3.25, 3.75, 4.25, 4.75, 5.25)          # BP-RP
-RED = dict(lsstcam=dict(g=(0., -.05, .2, .2, .78, 1.55, 1.5), r=(0., -.08, 0., .3, .7, .8, .8), i=(0., .1, .04, .12, .1, .25, .3), z=(0., 0., -.06, -.13, -.36, -.38, -.5), y=(0., -.02, -.22, -.45, -.81, -1.1, -1.65)),
-           decam=dict(g=(0., -.05, -.05, -.3, -.25, .45, .4), r=(0., -.12, -.12, -.27, -.2, .15, .1), i=(0., .15, .04, .02, .05, .15, .05), z=(0., -.09, -.1, -.28, -.33, -.54, -.64)))
+REDCOL = (1.5, 2., 2.5, 2.75, 3.25, 3.75, 4.25, 4.75, 5.25)          # BP-RP
+RED = dict(lsstcam=dict(g=(0, 0, 0, -0.05, 0.2, 0.2, 0.78, 1.55, 1.5), r=(0, 0, 0, -0.08, 0, 0.3, 0.7, 0.8, 0.8), i=(0, 0, 0, 0.1, 0.04, 0.12, 0.1, 0.25, 0.3), z=(0, 0, 0, 0, -0.06, -0.13, -0.36, -0.38, -0.5), y=(0, 0, 0, -0.02, -0.22, -0.45, -0.81, -1.1, -1.65)),
+           decam=dict(g=(0, -0.06, -0.13, 0.08, -0.06, -0.2, -0.2, 0.48, 0.85), r=(0, -0.06, -0.18, -0.23, -0.17, -0.28, -0.17, 0.13, 0.36), i=(0, 0.03, 0.05, 0.04, 0, 0.02, 0.09, 0.14, 0.11), z=(0, -0.04, -0.07, -0.08, -0.15, -0.2, -0.22, -0.48, -0.69)))
 def red(camera, band, col):
-    """Magnitude of a red giant less the one predicted from G and BP-RP (FLUX), whose color relations end near BP-RP = 3: medians of 100 to 200 variable stars seen on CCDs; from star to star it differs by 0.2 mag."""
+    """Magnitude of a red giant less the one predicted from G and BP-RP (FLUX), whose color relations end near BP-RP = 3: from variable stars seen on CCDs (DECam: 1,500 in all exposures of DR11; LSSTCam: 100 to 200); from star to star it differs by 0.2 mag."""
     t = RED[camera].get(band); return np.zeros(np.shape(col)) if t is None else np.interp(np.nan_to_num(np.asarray(col, float), nan=0.), REDCOL, t)
 def ring_error(a, e, beside, floor=.02):
     """Error of the brightness from rings.  That of solve() is too small: constant stars scatter by 2.5 times as much on a CCD and 3.5 times beside one (COSMOS, 174 visits; DECam the same with floor = 0.05)."""

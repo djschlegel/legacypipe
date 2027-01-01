@@ -134,6 +134,35 @@ class TestStarFlux(unittest.TestCase):
         self.assertLess(abs(1. / S.F[0] / 3.7 - 1.), 1e-4)
         self.assertLess(S.err['RP'], .011)
 
+    def test_old_dates(self):
+        # a Mira with epochs of Gaia, and with visual observations around one date in 2003, when its phase was different
+        import tempfile, os
+        from legacypipe.forward.make_variable_stars import star
+        from legacypipe.forward import fp_starflux as F
+        rng = np.random.default_rng(5)
+        t = np.sort(rng.uniform(56900., 58800., 60))
+        mag = lambda x, a, shift=0.: a * np.cos(2. * np.pi * (x - 57000. - shift) / 330.)
+        e = np.full(60, .01)
+        u = np.sort(rng.uniform(52800., 52890., 30))
+        # BP = .964 V + .638 - .046 (BP - RP) for the mean relation
+        V = (9. + mag(u, 1.5, 90.) - .638 + .046 * 3.) / .964
+        mean = lambda a: -2.5 * np.log10(np.mean(10. ** (-.4 * mag(t, a))))
+        r = dict(id=77, ra=10., dec=20., g=7., bp=9., rp=6., Gm=7. + mean(1.), Bm=9. + mean(1.5), Rm=6. + mean(.7))
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(d + '/epochs')
+            os.mkdir(d + '/aavso')
+            np.savez(d + '/epochs/77.npz', mjd=t, bp=9. + mag(t, 1.5), rp=6. + mag(t, .7), g=7. + mag(t, 1.), bpe=e, rpe=e, ge=e)
+            with open(d + '/aavso/77.csv', 'w') as f:
+                for a, b in zip(u, V):
+                    f.write('%.3f,%.2f,0.1,0,1,0,XX\n' % (a + 2400000.5, b))
+            R = star((r, 'LPV', 330., d))
+        self.assertEqual(len([x for x in R if x['ORIGIN'] == 'AAVSO']), 1)
+        x = [x for x in R if x['ORIGIN'] == 'AAVSO'][0]
+        self.assertTrue(52790. < x['MJD1'] < x['MJD2'] < 52900.)
+        from legacypipe.forward.make_variable_stars import basis
+        y = (basis(np.array([52845.]) - x['T0'], x['F']) @ x['c']['BP'])[0]
+        self.assertLess(abs(y - (mag(52845., 1.5, 90.) - mean(1.5))), .15)
+
     def test_red(self):
         from legacypipe.forward import fp_starflux as F
         self.assertEqual(float(F.red('lsstcam', 'y', 1.)), 0.)
