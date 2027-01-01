@@ -10,7 +10,7 @@ Output: sky/<night>/sky-<expnum>.fits of the run, with the HDU STARS alone (see 
 RATIO is relative to the flux that legacypipe predicts from Gaia (gaiacat.gaia_to_decam).
 
 usage: python -m legacypipe.forward.fp_starflux_decam RUN EXPNUM ... [--light-curves FILE] [--ccds FILE] [--nproc N] [--outdir DIR]
-   --light-curves: brightness in other exposures, for stars off the CCDs; --ccds: survey-ccds file with the exposures (default: that of DR11)"""
+   --light-curves: file of the brightness of variable stars as a function of time (default: legacypipe/data/variable-stars.fits.gz); --ccds: survey-ccds file with the exposures (default: that of DR11)"""
 import os, sys, time, argparse, numpy as np
 from legacypipe.forward import fppaths, fp_starflux
 PIX, WIDE, FINE = .262, 32, 4
@@ -94,9 +94,9 @@ def measure(c, curves=None, pool=None, halo=None):
             if S['fit'][j]: r['m'].append((num[j], m.ravel())); k = num[j]; ccd[k] = r['name'] if d < dist[k] else ccd[k]; dist[k] = min(dist[k], d)
             else: H += m
         r['y'] = (r['W'] - H).ravel(); r['ok'] = np.isfinite(r['y']) & ~near.ravel(); r['B'] = u(r); r['s'] = 2e-3 * lev
-    con = (S['scatter'][tg] == 0) & (dist == 0) & (S['G'][tg] > 5.); p0 = 10. ** (-.4 * fp_starflux.red('decam', band, S['col'][tg])); e0 = p0 * fp_starflux.prior_error(S['scatter'][tg], S['col'][tg]); LC = fp_starflux.LightCurves(curves, 'decam') if curves else None
+    con = (S['scatter'][tg] == 0) & (dist == 0) & (S['G'][tg] > 5.); p0 = 10. ** (-.4 * fp_starflux.red('decam', band, S['col'][tg])); e0 = p0 * fp_starflux.prior_error(S['scatter'][tg], S['col'][tg]); LC = fp_starflux.VariableStars('decam', curves)
     for k, j in enumerate(tg):
-        v = LC.value(S['id'][j], band, mjd) if LC is not None and S['scatter'][j] > 0 else None
+        v = LC.value(S['id'][j], band, mjd) if S['scatter'][j] > 0 else None
         if v is not None: p0[k], e0[k] = v
     # brightness of the stars and the sky of every CCD together; the sky is eliminated CCD by CCD
     f = np.ones(K); fac = 1.

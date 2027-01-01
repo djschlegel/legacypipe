@@ -53,38 +53,86 @@ class TestStarFlux(unittest.TestCase):
         self.assertTrue(abs(a[2] - 1.037) < .002 and abs(e[2] - .0257) < .001)
         self.assertTrue(.1 < a[3] < .6 and .1 < e[3] < .6)
 
-    def curves(self, rows):
+    def variable_stars(self, camera='decam', measured=None):
         from legacypipe.forward import fp_starflux as F
-        t = np.zeros(len(rows), dtype=[('SOURCE_ID', 'i8'), ('MJD', 'f8'), ('BAND', 'U4'), ('RATIO', 'f4'), ('ERROR', 'f4'),
-                                       ('BP_RP', 'f4'), ('SG', 'f4'), ('SBP', 'f4'), ('SRP', 'f4')])
-        for q, (mjd, band, ratio) in zip(t, rows):
-            q['SOURCE_ID'], q['MJD'], q['BAND'], q['RATIO'], q['ERROR'] = 7, mjd, band, ratio, .03 * ratio
-            q['BP_RP'], q['SG'], q['SBP'], q['SRP'] = 3.2, .7, 1.2, .6
-        return F.LightCurves.__new__(F.LightCurves).use(t, 'decam')
+        from legacypipe.forward.make_variable_stars import KMAX, levels
+        f = [(k, 'f8') for k in ('T0', 'MJD1', 'MJD2', 'BP_RP', 'ERR_BP', 'ERR_RP', 'M_BP', 'M_RP')]
+        t = np.zeros(3, dtype=[('SOURCE_ID', 'i8'), ('TYPE', 'U5'), ('NTERM', 'i2'), ('NMAIN', 'i2'), ('F', 'f8', (KMAX,))] + f +
+                     [(k, 'f4', (KMAX,)) for k in ('A_BP', 'B_BP', 'A_RP', 'B_RP')])
+        # a Mira with two rows, and a Cepheid
+        t['SOURCE_ID'] = 7, 7, 9
+        t['TYPE'] = 'LPV', 'LPV', 'CEP'
+        t['NTERM'] = 3, 1, 1
+        t['NMAIN'] = 2, 1, 1
+        t['F'][0, :3] = .004, .008, .0035
+        t['F'][1, 0] = .0041
+        t['F'][2, 0] = .2
+        t['T0'] = 58000., 60500., 58000.
+        t['MJD1'] = 57000., 60000., 57000.
+        t['MJD2'] = 58800., 61000., 58800.
+        t['BP_RP'] = 3.2, 3.2, .9
+        t['ERR_BP'], t['ERR_RP'] = (.2, .2, .01), (.1, .1, .01)
+        t['A_BP'][:, 0] = -1.5, -1.4, -.4
+        t['A_RP'][:, 0] = -.8, -.7, -.25
+        t['A_BP'][0, 2] = .3
+        b = np.array([(c, q, k, x, y) for k, d in (('red', (.14, .87)), ('blue', (0., 1.))) for c in ('decam', 'lsstcam') for q, (x, y) in (('i', d), ('g', (1.05, .05)))],
+                     dtype=[('CAMERA', 'U8'), ('BAND', 'U2'), ('KIND', 'U5'), ('C_BP', 'f4'), ('C_RP', 'f4')])
+        lev = () if measured is None else np.array(levels(t, b, measured), dtype=[('SOURCE_ID', 'i8'), ('CAMERA', 'U8'), ('BAND', 'U2'), ('DM', 'f4'), ('DM_ERR', 'f4'), ('NDATE', 'i2')])
+        return F.VariableStars.__new__(F.VariableStars).use(t, b, camera, lev)
 
-    def test_light_curves(self):
-        L = self.curves([(58000., 'i', 2.), (58001., 'i', 2.1), (58400., 'i', .5)])
-        self.assertIsNone(L.value(8, 'i', 58000.5))
-        # between two measurements of the same filter
-        r, e = L.value(7, 'i', 58000.5)
-        self.assertLess(abs(r / 2.05 - 1.), .08)
-        self.assertLess(e / r, .15)
-        # 200 days from any: about the mean flux, with the scatter of the star as the error
-        r, e = L.value(7, 'i', 58200.)
-        self.assertTrue(.4 < r < 2.2)
-        self.assertGreater(e / r, .4)
-        # the measurement at the time itself is not used
-        r, e = L.value(7, 'i', 58400.)
-        self.assertGreater(e / r, .4)
-        # a red giant changes more in the blue
-        r, e = L.value(7, 'g', 58000.5)
-        self.assertGreater(r, 2.3)
-        self.assertGreater(e / r, .15)
-        # epochs of Gaia
-        t = np.arange(57900., 58100., 10.)
-        L = self.curves([(x, 'BP', 10.**(-.4 * np.sin(x / 40.))) for x in t] + [(x, 'RP', 10.**(-.2 * np.sin(x / 40.))) for x in t])
-        r, e = L.value(7, 'i', 58003.)
-        self.assertLess(abs(-2.5 * np.log10(r) / (.5 * np.sin(58003. / 40.)) - 1.), .5)
+    def test_variable_stars(self):
+        V = self.variable_stars()
+        mag = lambda v: -2.5 * np.log10(v[0])
+        self.assertIsNone(V.value(8, 'i', 58000.))
+        self.assertIsNone(V.value(7, 'N419', 58000.))
+        # at the maximum and half a period later; the change is larger in the blue
+        hi, lo = V.value(7, 'g', 58000.), V.value(7, 'g', 58125.)
+        self.assertGreater(hi[0], 2.)
+        self.assertLess(lo[0], .6)
+        self.assertGreater(mag(lo) - mag(hi), mag(V.value(7, 'i', 58125.)) - mag(V.value(7, 'i', 58000.)) + .8)
+        # the row with the nearest dates
+        self.assertGreater(V.value(7, 'i', 60500.)[0], 1.5)
+        # far from all dates: toward the mean, with a larger error
+        x, far = V.change(0, 58000.), V.change(0, 58800. + 5400.)
+        self.assertGreater(far[0][1], 3. * x[0][1])
+        self.assertLess(abs(far[0][0]), .1)
+        # strictly periodic: 400 periods later the same as now
+        a, b = V.value(9, 'i', 58000.), V.value(9, 'i', 58000. + 2000.)
+        self.assertLess(abs(a[0] / b[0] - 1.), 1e-3)
+        self.assertLess(a[1] / a[0], .1)
+
+    def test_levels(self):
+        # a Mira that is .3 mag brighter in i than predicted, on four dates
+        V = self.variable_stars()
+        m = np.zeros(5, dtype=[('SOURCE_ID', 'i8'), ('MJD', 'f8'), ('BAND', 'U2'), ('RATIO', 'f8'), ('ERROR', 'f8')])
+        m['SOURCE_ID'] = 7
+        m['MJD'] = 58000., 58100., 58200., 58300., 58301.
+        m['BAND'] = 'i'
+        m['RATIO'] = [10. ** (-.4 * (V.magnitude(7, 'i', t)[0] - .3)) for t in m['MJD']]
+        m['ERROR'] = .03 * m['RATIO']
+        W = self.variable_stars(measured={'decam': m})
+        dm, e = W.level[7, 'i']
+        self.assertTrue(-.3 < dm < -.15)
+        self.assertLess(e, .12)
+        # part of it also in the other filter, with a larger error
+        self.assertTrue(dm < W.level[7, 'g'][0] < 0.)
+        self.assertGreater(W.level[7, 'g'][1], e)
+        a, b = V.value(7, 'i', 58050.), W.value(7, 'i', 58050.)
+        self.assertGreater(b[0], 1.1 * a[0])
+        self.assertLess(b[1] / b[0], a[1] / a[0])
+        self.assertEqual(V.value(9, 'i', 58000.), W.value(9, 'i', 58000.))
+
+    def test_fit(self):
+        from legacypipe.forward.make_variable_stars import Sines
+        rng = np.random.default_rng(3)
+        t = np.sort(rng.uniform(57000., 58800., 90))
+        m = lambda x, a, p: a * np.cos(2. * np.pi * (x - 57900.) / p)
+        S = Sines({'BP': (t, m(t, 1.2, 310.) + rng.normal(0., .03, 90)), 'RP': (t, m(t, .7, 310.) + rng.normal(0., .03, 90))}, 300., False)
+        self.assertLess(abs(1. / S.F[0] / 310. - 1.), .01)
+        self.assertLess(S.err['BP'], .1)
+        S = Sines({'BP': (t, m(t, .3, 3.7)), 'RP': (t, m(t, .2, 3.7))}, 3.7003, True)
+        self.assertLess(abs(1. / S.F[0] / 3.7 - 1.), 1e-4)
+        self.assertLess(S.err['RP'], .011)
 
     def test_red(self):
         from legacypipe.forward import fp_starflux as F

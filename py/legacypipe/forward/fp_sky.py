@@ -226,7 +226,7 @@ def smoothing(E, X, Y):
 def fit(visit, psf_run, nproc=8, templates=None, rest=True, only=None, outer=None, measure=True, curves=None):
     """All numbers of one exposure (dict); see main() for the file.  outer: directory of static files (outer-<band>.fits, halo-exposures.fits) to use for the halos in place of what the PSF file has:
     for a first sky, and the light of clouds, before the PSF is fitted with them.  measure: brightness of the bright and the variable stars from the image (fp_starflux.py); False: from Gaia for all.
-    curves: file with their brightness in other exposures (fp_starflux.LightCurves), used where the star is not on a CCD."""
+    curves: file of the brightness of variable stars as a function of time (default: that of legacypipe, fp_starflux.VariableStars); it decides where the star is not on a CCD."""
     global _G
     from multiprocessing import get_context; from legacypipe.forward import fprender; from scipy.interpolate import RectBivariateSpline as RS
     pf = fppaths.find_product(fppaths.run_dir('lsstcam', psf_run), 'psf', visit); af = fppaths.find_product(fppaths.run_dir('lsstcam', psf_run), 'astrom', visit)
@@ -251,10 +251,11 @@ def fit(visit, psf_run, nproc=8, templates=None, rest=True, only=None, outer=Non
             if not len(q['q']): continue
             x = (np.full(len(q['q']), num[i]), row[n] * NB * NB + q['q']); far_.append(x + (q['h'] * (q['W'] if own else 1.) / lev,))
             if own: near_.append(x + (q['h'] * (1. - q['W']) / lev,))
-    p0 = 10. ** (-.4 * fp_starflux.red('lsstcam', cal.band, S['col'][tg])); e0 = p0 * fp_starflux.prior_error(S['scatter'][tg], S['col'][tg]); LC = fp_starflux.LightCurves(curves, 'lsstcam') if curves else None
-    for k, i in enumerate(tg):                    # brightness in other exposures
-        v = LC.value(S['id'][i], cal.band, mjd) if LC is not None and S['scatter'][i] > 0 else None
+    p0 = 10. ** (-.4 * fp_starflux.red('lsstcam', cal.band, S['col'][tg])); e0 = p0 * fp_starflux.prior_error(S['scatter'][tg], S['col'][tg]); LC = fp_starflux.VariableStars('lsstcam', curves)
+    for k, i in enumerate(tg):                    # published light curves
+        v = LC.value(S['id'][i], cal.band, mjd) if S['scatter'][i] > 0 else None
         if v is not None: p0[k], e0[k] = v
+    ed = fp_starflux.edge(np.hypot(S['x'][tg], S['y'][tg]) / 3600.); p0, e0 = p0 * ed, np.hypot(e0 * ed, .3 * (ed - 1.) * p0)          # stars near the edge of the field and outside of it
     SF = StarFit(C.size, near_, far_, p0, e0, dist > fp_starflux.BESIDE, fp_starflux.most(S['col'][tg]))
     use = np.isfinite(C) & (fr >= .3) & (near >= 1.) & (H < HALOMAX * lev); use &= SF.light().reshape(C.shape) < .3; y = np.where(use, C / lev, np.nan).ravel(); B = T.basis(); bc = (np.arange(NB) + .5) * BIN - .5
     def ratio(o, i):          # brightness of star o for its light at star i
@@ -274,7 +275,7 @@ def fit(visit, psf_run, nproc=8, templates=None, rest=True, only=None, outer=Non
     fac = 1.; con = (S['scatter'][tg] == 0) & (dist == 0); h_ = np.nan_to_num(H.ravel() / lev)
     def strength():
         """Strength of the halos in this exposure over the model: the median of the constant stars that lie on a CCD.  It holds for all stars, also those that are not fitted (their light in the bins: h_)."""
-        k = con & np.isfinite(SF.rings[:, 0]) & (SF.rings[:, 1] < .1); v = float(np.median(SF.rings[k, 0])) if k.sum() >= 5 else 1.; v = min(max(v, .2), 2.); SF.p0, SF.e0 = p0 * v, e0 * v; return v
+        k = con & np.isfinite(SF.rings[:, 0]) & (SF.rings[:, 1] < .1); v = float(np.median(SF.rings[k, 0] / ed[k])) if k.sum() >= 5 else 1.; v = min(max(v, .2), 2.); SF.p0, SF.e0 = p0 * v, e0 * v; return v
     top = SF.X.multiply(use.ravel()[None]).max(1).toarray().ravel() if SF.K else np.zeros(0)          # largest light of a star in a bin
     for it in range(3 if SF.K else 1):                # sky and stars, rings with that sky, and again
         p, e, s0 = SF.fit(B, y - (fac - 1.) * h_)
@@ -343,7 +344,7 @@ class Sky(object):
 def sky_file(run, visit): return fppaths.find_product(fppaths.run_dir('lsstcam', run), 'sky', visit)
 def main():
     from legacypipe.forward import provenance
-    p = argparse.ArgumentParser(description='sky of LSSTCam exposures'); p.add_argument('visits', type=int, nargs='+'); p.add_argument('--psf-run', required=True, help='run directory of the PSF and astrometry files'); p.add_argument('--run', help='run directory of the output (default: that of the PSF files)'); p.add_argument('--templates', help='templates file, {band} for the filter; default static/sky-v2'); p.add_argument('--nproc', type=int, default=8); p.add_argument('--outer', help='directory of static files for the halos, in place of those in the PSF file (a first sky, before the PSF fit)'); p.add_argument('--no-rest', action='store_true', help='templates only, without the smooth rest'); p.add_argument('--gaia-flux', action='store_true', help='brightness of all stars from Gaia, none measured'); p.add_argument('--light-curves', help='brightness of variable stars in other exposures (fp_starflux.py), for stars off the CCDs'); a = p.parse_args(); provenance.begin(a); import time
+    p = argparse.ArgumentParser(description='sky of LSSTCam exposures'); p.add_argument('visits', type=int, nargs='+'); p.add_argument('--psf-run', required=True, help='run directory of the PSF and astrometry files'); p.add_argument('--run', help='run directory of the output (default: that of the PSF files)'); p.add_argument('--templates', help='templates file, {band} for the filter; default static/sky-v2'); p.add_argument('--nproc', type=int, default=8); p.add_argument('--outer', help='directory of static files for the halos, in place of those in the PSF file (a first sky, before the PSF fit)'); p.add_argument('--no-rest', action='store_true', help='templates only, without the smooth rest'); p.add_argument('--gaia-flux', action='store_true', help='brightness of all stars from Gaia, none measured'); p.add_argument('--light-curves', help='file of the brightness of variable stars as a function of time (default: legacypipe/data/variable-stars.fits.gz)'); a = p.parse_args(); provenance.begin(a); import time
     for v in a.visits:
         provenance.item(); t0 = time.time()
         try:
