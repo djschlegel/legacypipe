@@ -691,6 +691,16 @@ def stage_outliers(tims=None, targetwcs=None, W=None, H=None, bands=None,
 
     return dict(tims=tims, version_header=version_header)
 
+def halos_before_outliers():
+    '''
+    Are the halos of the stars subtracted before the outlier rejection?  Yes
+    with our own calibrations (legacypipe.forward): a variable star is not
+    equally bright in all exposures, and the rejection would mask its halo in
+    those in which it is brightest.
+    '''
+    from legacypipe.forward.fpcalib import run_dirs
+    return len(run_dirs()) > 0
+
 def stage_halos(pixscale=None, targetwcs=None,
                 W=None,H=None,
                 bands=None, ps=None, tims=None,
@@ -3801,15 +3811,18 @@ def stage_forced_phot(survey=None, bands=None, forced_bands=None,
     if len(tims) == 0:
         return dict(tims=tims)
 
-    # outliers
+    def mask_outliers():
+        # no before-n-after outlier mask plots?
+        # no "Patch individual-CCD masked pixels from a coadd"
+        info('Masking outlier pixels...')
+        mask_outlier_pixels(
+            survey, tims, forced_bands, targetwcs, brickname, version_header,
+            mp=mp, plots=plots, ps=ps, make_badcoadds=False, refobjs=refobjs,
+            write_mask_file=False)
 
-    # no before-n-after outlier mask plots?
-    # no "Patch individual-CCD masked pixels from a coadd"
-    info('Masking outlier pixels...')
-    mask_outlier_pixels(
-        survey, tims, forced_bands, targetwcs, brickname, version_header,
-        mp=mp, plots=plots, ps=ps, make_badcoadds=False, refobjs=refobjs,
-        write_mask_file=False)
+    # outliers, unless the halos come first
+    if not halos_before_outliers():
+        mask_outliers()
 
     # from stage_halos...
     info('Subtracting stellar halos...')
@@ -3822,6 +3835,8 @@ def stage_forced_phot(survey=None, bands=None, forced_bands=None,
             halo_kwargs = survey.get_halo_kwargs()
             subtract_halos(tims, halostars, forced_bands, mp, plots, ps,
                            old_calibs_ok=old_calibs_ok, **halo_kwargs)
+    if halos_before_outliers():
+        mask_outliers()
     # subtract SGA galaxies outside the chip?
     # (only if we have SGA photometry for this band...)
 
@@ -4963,15 +4978,19 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
 
     pickle_pat = pickle_pat % dict(brick=brick)
 
+    # The stage after which the images are ready for the sources
+    halos_first = halos_before_outliers()
+    prepared = 'outliers' if halos_first else 'halos'
+
     prereqs = {
         'tims':None,
         'refs': 'tims',
         'outliers': 'refs',
         'halos': 'outliers',
-        'srcs': 'halos',
+        'srcs': prepared,
 
         # fitblobs: see below
-        'blobmask': 'halos',
+        'blobmask': prepared,
 
         'coadds': 'fitblobs',
 
@@ -4982,6 +5001,11 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
         'initplots': 'srcs',
 
         }
+    if halos_first:
+        prereqs.update({
+            'halos': 'refs',
+            'outliers': 'halos',
+            })
 
     if 'image_coadds' in stages:
         if blob_mask:
@@ -4997,7 +5021,7 @@ def run_brick(brick, survey, radec=None, pixscale=0.262,
                 })
         else:
             prereqs.update({
-                'image_coadds':'halos',
+                'image_coadds': prepared,
                 'srcs':'image_coadds',
                 'fitblobs':'srcs',
                 })

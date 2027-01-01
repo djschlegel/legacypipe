@@ -132,5 +132,45 @@ class TestDecamHalo(unittest.TestCase):
                 self.assertGreater(full[y0:y0+700, x0:x0+800].max(), 0.)
                 self.assertTrue(np.allclose(part, full[y0:y0+700, x0:x0+800], rtol=1e-3, atol=1e-6))
 
+class TestHalosBeforeOutliers(unittest.TestCase):
+    '''The light of subtracted halos that the outlier rejection takes into account.'''
+
+    def test_blocks(self):
+        from legacypipe.halos import halo_blocks
+        h = np.outer(np.arange(20.), np.ones(30)).astype(np.float32)
+        b = halo_blocks(h)
+        self.assertEqual(b.shape, (3, 4))
+        self.assertTrue(np.allclose(b[:, 0], [3.5, 11.5, 17.5]) and np.allclose(b[:, 3], b[:, 0]))
+        self.assertIsNone(halo_blocks(0.))
+        self.assertIsNone(halo_blocks(np.zeros((10, 10))))
+
+    def test_light_on_brick(self):
+        from astrometry.util.util import Tan
+        from legacypipe.halos import halo_blocks
+        from legacypipe.outliers import subtracted_halos, HALO_STEP
+        W, H = 400, 320
+        cd = .262 / 3600.
+        brick = Tan(150., 2., W/2. + .5, H/2. + .5, -cd, 0., 0., cd, float(W), float(H))
+        class Tim(object):
+            pass
+        y, x = np.mgrid[0:H, 0:W]
+        light = lambda f: f * np.exp(-np.hypot(x - 180., y - 150.) / 60.)
+        tims = []
+        # three images of parts of the brick, one of them without a halo
+        for f, x0, y0, w, h in ((1., 96, 48, 200, 160), (3., 0, 0, 144, 320), (0., 0, 0, W, H)):
+            t = Tim()
+            t.subwcs = brick.get_subimage(x0, y0, w, h)
+            t.halo_light = halo_blocks(light(f)[y0:y0+h, x0:x0+w])
+            tims.append(t)
+        self.assertIsNone(tims[2].halo_light)
+        L = subtracted_halos(tims, brick, None)
+        self.assertEqual(L.shape, (H // HALO_STEP, W // HALO_STEP))
+        want = np.zeros((H, W))
+        want[48:208, 96:296] = light(1.)[48:208, 96:296]
+        want[:, :144] = np.maximum(want[:, :144], light(3.)[:, :144])
+        want = want.reshape(H // HALO_STEP, HALO_STEP, W // HALO_STEP, HALO_STEP).mean((1, 3))
+        self.assertTrue(np.allclose(L, want, rtol=.02, atol=1e-6))
+        self.assertIsNone(subtracted_halos(tims[2:], brick, None))
+
 if __name__ == '__main__':
     unittest.main()

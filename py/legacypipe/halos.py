@@ -20,6 +20,19 @@ def subtract_halos(tims, refs, bands, mp, plots, ps, moffat=True,
     for itim,h in haloimgs:
         tims[itim].data -= h
         tims[itim].setImage(tims[itim].data)
+        tims[itim].halo_light = halo_blocks(h)
+
+# The light that was subtracted is kept as the mean of blocks of so many pixels,
+# for the outlier rejection (legacypipe.outliers)
+HALO_BLOCK = 8
+
+def halo_blocks(h):
+    '''Mean of the image *h* in blocks of HALO_BLOCK pixels; None without any light.'''
+    if np.ndim(h) != 2 or not np.any(h):
+        return None
+    y,x = [np.arange(0, n, HALO_BLOCK) for n in h.shape]
+    npix = np.outer(np.diff(np.append(y, h.shape[0])), np.diff(np.append(x, h.shape[1])))
+    return (np.add.reduceat(np.add.reduceat(h, y, axis=0), x, axis=1) / npix).astype(np.float32)
 
 def subtract_one(X):
     itim, tim, refs, moffat, old_calibs_ok, radius_scaling = X

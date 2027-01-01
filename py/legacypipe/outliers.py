@@ -283,6 +283,7 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
             if len(btims) == 0:
                 continue
             debug(len(btims), 'images for band', band)
+            halolight = subtracted_halos(btims, targetwcs, mp)
 
             H,W = targetwcs.shape
             # Build blurred reference image
@@ -366,11 +367,13 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
             #     ps.savefig()
 
             coimg, cow, minidx, maxidx, veto, nsat, nimgs = [shared.share(a) for a in (coimg, cow, minidx, maxidx, veto, nsat, nimgs)]
+            if halolight is not None:
+                halolight = shared.share(halolight)
             R = mp.imap(
-                compare_one, [(i_btim, tim, sig, targetwcs, coimg, cow, minidx, maxidx, veto, nsat, nimgs, make_badcoadds, plots,ps)
+                compare_one, [(i_btim, tim, sig, targetwcs, coimg, cow, minidx, maxidx, veto, nsat, nimgs, halolight, make_badcoadds, plots,ps)
                               for i_btim,(tim,sig) in enumerate(zip(btims,addsigs))])
-            keep = (coimg, cow, minidx, maxidx, veto, nsat, nimgs)      # until the workers have read them
-            del coimg, cow, veto, minidx, maxidx, nsat, nimgs
+            keep = (coimg, cow, minidx, maxidx, veto, nsat, nimgs, halolight)      # until the workers have read them
+            del coimg, cow, veto, minidx, maxidx, nsat, nimgs, halolight
 
             badcoadd_pos = None
             badcoadd_neg = None
@@ -431,6 +434,43 @@ def mask_outlier_pixels(survey, tims, bands, targetwcs, brickname, version_heade
 
     return badcoadds_pos,badcoadds_neg
 
+# The light of subtracted halos is looked up in cells of so many pixels of the
+# brick.  HALO_TOL of it counts as light of the images in the relative
+# difference, which has to be above 2 for an outlier.
+HALO_STEP = 8
+HALO_TOL = 0.5
+
+def halo_light_one(X):
+    '''Light of the halos that were subtracted from one image
+    (halos.subtract_halos) in the middle of the cells of HALO_STEP x HALO_STEP
+    pixels of the brick; zero outside of the image.'''
+    from legacypipe.halos import HALO_BLOCK
+    halo, subwcs, targetwcs = X
+    H,W = targetwcs.shape
+    h,w = subwcs.shape
+    y,x = np.mgrid[0:H:HALO_STEP, 0:W:HALO_STEP] + (HALO_STEP + 1.) / 2.
+    ra,dec = targetwcs.pixelxy2radec(x.ravel(), y.ravel())[-2:]
+    _,xx,yy = subwcs.radec2pixelxy(ra, dec)
+    xx = np.round(xx - 1.).astype(int)
+    yy = np.round(yy - 1.).astype(int)
+    light = np.zeros(x.size, np.float32)
+    k = np.flatnonzero((xx >= 0) * (xx < w) * (yy >= 0) * (yy < h))
+    light[k] = halo[yy[k] // HALO_BLOCK, xx[k] // HALO_BLOCK]
+    return light.reshape(x.shape)
+
+def subtracted_halos(tims, targetwcs, mp):
+    '''The light of the halos that were subtracted from the images *tims*, in
+    cells of the brick, where it was brightest of all images; None if none was
+    subtracted yet.'''
+    args = [(tim.halo_light, tim.subwcs, targetwcs) for tim in tims
+            if getattr(tim, 'halo_light', None) is not None]
+    light = None
+    if len(args) == 0:
+        return light
+    for h in (mp.imap_unordered(halo_light_one, args) if mp is not None else map(halo_light_one, args)):
+        light = h if light is None else np.maximum(light, h)
+    return light
+
 def sat_star_veto(nsat, bx, by, pixscale, center=1., radius=5.):
     '''Discs of *radius* arcsec around the stars at *bx*, *by* (0-indexed) that
     are saturated in any exposure (*nsat* > 0 within *center* arcsec).'''
@@ -482,7 +522,7 @@ def compare_one(X):
     from scipy.ndimage import binary_dilation
     from astrometry.util.resample import resample_with_wcs,OverlapError
 
-    (i_tim,tim,sig,targetwcs, coimg,cow, minidx,maxidx, veto, nsat,nimgs, make_badcoadds, plots,ps) = X
+    (i_tim,tim,sig,targetwcs, coimg,cow, minidx,maxidx, veto, nsat,nimgs, halolight, make_badcoadds, plots,ps) = X
     if plots:
         import pylab as plt
     H,W = targetwcs.shape
@@ -532,8 +572,16 @@ def compare_one(X):
         diffvar = 1./wt + 1./otherwt
         sndiff = (rimg - otherimg) / np.sqrt(diffvar)
 
+    # Where the halos of stars have been subtracted already: an image is an
+    # outlier only if it differs by more than the light that was subtracted,
+    # because the models of the halos are right to 10 to 20% only.
+    light = otherimg
+    if halolight is not None:
+        light = np.maximum(otherimg, HALO_TOL * halolight[Yo // HALO_STEP, Xo // HALO_STEP])
+
     with np.errstate(divide='ignore'):
-        reldiff = ((rimg - otherimg) / np.maximum(otherimg, this_sig1))
+        reldiff = ((rimg - otherimg) / np.maximum(light, this_sig1))
+    del light
 
     if plots:
         plt.clf()
