@@ -57,6 +57,18 @@ class TestGaiaBright(unittest.TestCase):
         self.assertEqual(np.sum(s), 1)
         self.assertLess(T['phot_g_mean_mag'][s][0], -1.)
 
+    def test_variable(self):
+        T = gaiabright.read_corrections('4')
+        V = np.flatnonzero(T['reason'] == 'variable')
+        self.assertGreater(len(V), 30000)
+        self.assertTrue(np.all(T['action'][V] == 'replace'))
+        for c in ['phot_g_mean_mag', 'phot_bp_mean_mag', 'phot_rp_mean_mag', 'bp_scatter', 'rp_scatter']:
+            self.assertTrue(np.all(np.isfinite(T[c][V])))
+        self.assertTrue(np.all(T['g_scatter'][V] > 0.099))
+        # Mira: the mean of gaia_source favors the faint epochs
+        i, = np.flatnonzero(T['name'] == 'omi Cet')
+        self.assertLess(T['phot_g_mean_mag'][i], T['g_released'][i] - 1.)
+
     def test_correct(self):
         T = gaiabright.read_corrections('4')
         # a pixel where all three actions occur

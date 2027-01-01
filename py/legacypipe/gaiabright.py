@@ -3,7 +3,8 @@ Corrections to the bright stars of a Gaia release.
 
 The table gaia_source of Gaia DR4 lacks some bright stars, lists some twice and
 gives others a wrong brightness, and in many of the close pairs that are new in
-DR4 the light of the pair is counted twice.  The file
+DR4 the light of the pair is counted twice.  The magnitudes of variable stars
+are means that favor their faint epochs, by more than 1 mag for Miras.  The file
 data/gaia-dr4-bright-corrections.fits.gz corrects this for the stars of
 G < 13.  It belongs to DR4 only, and it is matched to gaia_source by source_id
 and by nothing else.  Its column "action" says what to do:
@@ -14,8 +15,9 @@ and by nothing else.  Its column "action" says what to do:
   add      gaia_source has no row with this source_id: add the star
 
 The columns have the names, units and epoch (2017.5) of gaia_source.  The
-result has each star once, so that Tycho-2 is not needed.  How the file was
-made is described in its header.
+result has each star once, so that Tycho-2 is not needed.  For variable stars
+of G < 12 the columns g_scatter, bp_scatter and rp_scatter have the rms of the
+magnitudes about the mean.  How the file was made is described in its header.
 
 This is done wherever the healpix files of gaia_source are read:
 gaiacat.GaiaCatalog and forward.fp_distort.gaia_read_pix.
