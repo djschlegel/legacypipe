@@ -85,6 +85,7 @@ class Outer(object):
         self.conv = bool(h.get('CONV', False)); self._cv = {}
         self.kern = None             # (FWHM, BETA) of the core of the visit, measured on its stars (OUTFWHM, OUTBETA); None: that given to density()
         self.spk = (1., 0.)          # strength and slope of the spikes of the visit (SPKAMP, SPKSLOPE)
+        self.spikeless = False       # True: density() leaves the spikes out, whichever way they are described (SPIKES or ARMS)
         self.exp = None              # what changes with the exposure: (gray, power, cloud, x0, n, RIN0, RIN1), exposure_terms()
         self.fld = None
         if 'FIELD' in ext: t_ = F['FIELD'].read(); self.fld = (t_['RHO'].astype(float), {n[2:]: t_[n].astype(float) for n in t_.dtype.names if n != 'RHO'})
@@ -210,6 +211,7 @@ class Outer(object):
     def spikes(self, xt, yt, fwhm, beta, field=None):
         """field: (tx, ty) [deg], position in the field in the frame of the telescope.  The strength of an arm depends on the component of the field
         position along it (the vanes have depth: off axis they look wider); None: 0.5 deg, a typical value."""
+        if self.spikeless: return np.zeros(np.shape(xt))
         if self.arms is not None and self.armb is not None and field is not None: return self.arm_light(xt, yt, fwhm, beta, field, self.armb)
         out = np.zeros(np.shape(xt)); lt = np.log(self.T)
         for k in range(4):

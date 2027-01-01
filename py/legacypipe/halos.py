@@ -54,6 +54,25 @@ HALO_RMAX = 60.       # files with the header key RMAX (light measured in raw fr
 HALO_RFULL = 60.      # [arcsec] within this radius the halo is computed in every pixel, farther out every HALO_STEP pixels
 HALO_STEP = 4
 
+def star_ratio(expnum, refs):
+    '''
+    What the halos of the stars *refs* in the exposure *expnum* are to be
+    multiplied with: the brightness of each star in this exposure over its
+    mean (Gaia).  It was measured on the light around the bright and the
+    variable stars (legacypipe.forward.fp_starflux, table STARS of the sky
+    file of the exposure).  For the stars that are not in the table it is the
+    strength of the halos in this exposure over their model.  None without
+    such a file.
+    '''
+    from legacypipe.forward.fpcalib import get_fp_stars
+    stars = get_fp_stars(expnum)
+    if stars is None:
+        return None
+    # Gaia stars: ref_id is the source_id
+    ids = np.array([int(i) if str(c).strip().startswith('G') else 0
+                    for c,i in zip(refs.ref_cat, refs.ref_id)], np.int64)
+    return stars.ratio(ids)
+
 def tycho_gaia(vt, bt):
     '''Gaia G and BP-RP from the magnitudes VT and BT of Tycho-2 (color 0.8 where BT is missing)'''
     c = np.where(np.isfinite(bt) & (bt > 0), np.clip(bt - vt, -0.3, 2.), 0.8)
@@ -63,7 +82,8 @@ def forward_halo_model(refs, tim):
     '''
     The light of Gaia stars beyond their PSF stamps on one image: the PSF model of the exposure itself (atmosphere wing, scattered light,
     diffraction spikes; fprender.Calib.wings), coming in where the stamps go out (fpcalib.halo_taper: 7 to 8 arcsec), times the flux
-    predicted from Gaia G and BP-RP by the file of the fixed outer light.  Zero for an exposure without such a file.
+    predicted from Gaia G and BP-RP by the file of the fixed outer light, times the brightness in this exposure where it was measured
+    (star_ratio).  Zero for an exposure without such a file.
     '''
     from legacypipe.survey import radec_at_mjd
     from legacypipe.forward.fpcalib import get_fp_calib, HALO_R0, HALO_R1
@@ -87,13 +107,17 @@ def forward_halo_model(refs, tim):
             g, bprp[K] = tycho_gaia(vt[K], bt[K])
             flux[K] = cal.outstat.gaia_flux(g, bprp[K])
             I = np.append(I, K)
+    # variable stars: their brightness in this exposure
+    ratio = star_ratio(tim.imobj.expnum, refs)
+    if ratio is not None:
+        flux = flux * ratio
     H, W = tim.shape
     halo = np.zeros((H, W), np.float32)
     # with a sky file (forward/fp_sky.py) the light of clouds, and the halos far from the stars except their spikes, are in the sky already
     from legacypipe.forward.fpcalib import get_fp_sky
     sky = get_fp_sky(tim.imobj.expnum)
     sky = sky if sky is not None and sky.has(ccd) else None
-    exp, spk = cal.outstat.exp, cal.outstat.spk
+    exp = cal.outstat.exp
     if sky is not None and exp is not None:
         cal.outstat.exp = (exp[0], exp[1], 0.) + tuple(exp[3:])
     rgrid = np.arange(HALO_R0, max(HALO_RMAX, cal.outstat.rmax) + 0.5, 0.5)
@@ -134,9 +158,9 @@ def forward_halo_model(refs, tim):
                     f = sky.far_weight(rr[iy, ix])
                     k = f > 0
                     if np.any(k):
-                        cal.outstat.spk = (0., 0.)
+                        cal.outstat.spikeless = True
                         l[k] -= f[k] * cal.wings(ccd, xc, yc, dx[0, ix[k]], dy[iy[k], 0], bprp=bprp[i], own=own, rho=rho)
-                        cal.outstat.spk = spk
+                        cal.outstat.spikeless = False
                 v[iy, ix] = flux[i] * w[iy, ix] * l
             return v
         near = int(HALO_RFULL / cal.pix)
@@ -159,7 +183,7 @@ def forward_halo_model(refs, tim):
                 F[y0 - ylo:y1 - ylo, x0 - xlo:x1 - xlo] = light(np.arange(x0, x1), np.arange(y0, y1))
             halo[ylo:yhi, xlo:xhi] += F
         n += 1
-    cal.outstat.exp, cal.outstat.spk = exp, spk
+    cal.outstat.exp = exp
     info('Halos of %i Gaia stars (G < %.0f) subtracted from expnum %i %s' % (n, HALO_GMAX, tim.imobj.expnum, ccd))
     return halo
 
@@ -201,9 +225,19 @@ def decam_halo_model(refs, mjd, wcs, pixscale, band, imobj, include_moffat,
     mag = refs.get(col)
     good = np.flatnonzero((mag != 0.) * (refs.radius > 0))
     fluxes = 10.**((mag - 22.5) / -2.5)
+    # With our own calibrations (legacypipe.forward): the profile measured on
+    # bright stars in 2,371 exposures of DR11, on the CCD of the star and on the
+    # others, in place of the formulae below, which are 10 to 25% too faint; and
+    # the brightness of variable stars in this exposure, with the strength of
+    # its halos.
+    from legacypipe.forward.fp_starflux_decam import halo_profile
+    profile = halo_profile(band)
+    if profile is not None:
+        ratio = star_ratio(imobj.expnum, refs)
+        fluxes = fluxes * (profile.strength if ratio is None else ratio)
 
     have_inner_moffat = False
-    if include_moffat:
+    if include_moffat and profile is None:
         psf = imobj.read_psf_model(0,0, pixPsf=True,
                                    old_calibs_ok=old_calibs_ok)
         if hasattr(psf, 'moffat'):
@@ -251,7 +285,14 @@ def decam_halo_model(refs, mjd, wcs, pixscale, band, imobj, include_moffat,
         apr_i1 = 8. / pixscale
         apodize *= np.clip((rads - apr_i0) / (apr_i1 - apr_i0), 0., 1.)
 
-        if band == 'z':
+        # Is the star on this CCD?  (The image can be a part of it.)
+        own = (0 <= x + x0 <= imobj.width-1) and (0 <= y + y0 <= imobj.height-1)
+
+        if profile is not None:
+            halo[ylo:yhi+1, xlo:xhi+1] += (flux * apodize * profile(rads*pixscale, own) *
+                                           pixscale**2)
+
+        elif band == 'z':
             '''
             For z band, the outer PSF is a weighted Moffat profile. For most
             CCDs, the Moffat parameters (with radius in arcsec and SB in nmgy per
@@ -269,8 +310,7 @@ def decam_halo_model(refs, mjd, wcs, pixscale, band, imobj, include_moffat,
             else:
                 alpha, beta, weight = 17.650, 1.7, 0.0145
 
-            if (x + x0 < 0 or y + y0 < 0 or
-                x + x0 > imobj.width-1 or y + y0 > imobj.height-1):
+            if not own:
                 # Reduce the weight by half for z-band halos that are off the chip.
                 weight *= 0.5
 

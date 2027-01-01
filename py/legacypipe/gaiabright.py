@@ -110,6 +110,24 @@ def brighter_than(healpix, gmax, version=None):
               np.logical_not(T['g_released'][I] < gmax)]
     return T['source_id'][I]
 
+def scatter(ids, version=None):
+    '''
+    The rms of G, BP and RP [mag] of the stars with these source_ids, an
+    array (number of stars, 3): NaN for stars that do not vary.
+    '''
+    res = np.zeros((len(ids), 3), np.float32) + np.nan
+    T = read_corrections(version)
+    if T is None or not 'g_scatter' in T:
+        return res
+    I = np.flatnonzero(np.isfinite(T['g_scatter']))
+    I = I[np.argsort(T['source_id'][I], kind='stable')]
+    ids = np.asarray(ids, np.int64)
+    k = np.searchsorted(T['source_id'][I], ids).clip(max=len(I) - 1)
+    hit = (T['source_id'][I[k]] == ids)
+    for i, b in enumerate(['g', 'bp', 'rp']):
+        res[hit, i] = T['%s_scatter' % b][I[k[hit]]]
+    return res
+
 def correct_healpix(cols, healpix, version=None):
     '''
     Corrects the stars of one file of gaia_source.

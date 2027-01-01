@@ -758,8 +758,22 @@ def get_fp_sky(expnum):
     if key not in _skies:
         from legacypipe.forward.fp_sky import Sky
         d, p = _find_in_runs('sky', expnum)
-        _skies[key] = Sky(p) if p else None
+        # the sky file of a DECam exposure has the brightness of its stars only
+        _skies[key] = Sky(p) if p and Sky.complete(p) else None
     return _skies[key]
+
+_stars = {}
+def get_fp_stars(expnum):
+    '''The brightness of the bright and the variable stars in an exposure (fp_starflux.Stars: HDU STARS of its sky file), or None.'''
+    dirs = run_dirs()
+    if not dirs:
+        return None
+    key = (tuple(dirs), int(expnum))
+    if key not in _stars:
+        from legacypipe.forward import fp_starflux
+        d, p = _find_in_runs('sky', expnum)
+        _stars[key] = fp_starflux.read(p) if p else None
+    return _stars[key]
 
 def get_imcal(expnum):
     '''The ImCal of an exposure (imcal/<night>/imcal-<expnum>.fits of a run directory, see run_dirs), or None.'''
