@@ -41,7 +41,8 @@ def subtract_one(X):
     return itim, decam_halo_model(refs, tim.time.toMjd(), tim.subwcs,
                                   tim.imobj.pixscale, tim.band, tim.imobj, moffat,
                                   old_calibs_ok=old_calibs_ok,
-                                  radius_scaling=radius_scaling)
+                                  radius_scaling=radius_scaling,
+                                  x0=tim.x0, y0=tim.y0)
 
 # Halos from our own PSF files (legacypipe.forward): Gaia stars brighter than this G, out to where the light falls below HALO_NSIG x the
 # noise of a pixel, and never beyond HALO_RMAX [arcsec] (goes to zero over the last 10 arcsec): farther out the sky subtraction of the
@@ -181,7 +182,11 @@ decam_outer_halo_coeffs = dict(
     )
 
 def decam_halo_model(refs, mjd, wcs, pixscale, band, imobj, include_moffat,
-                     old_calibs_ok=False, radius_scaling=1.0):
+                     old_calibs_ok=False, radius_scaling=1.0, x0=0, y0=0):
+    '''
+    *wcs*: of the image, which can be a part of the CCD; its first pixel is
+    pixel *x0*, *y0* of the CCD.
+    '''
     from legacypipe.survey import radec_at_mjd
     assert(np.all(refs.ref_epoch > 0))
     rr,dd = radec_at_mjd(refs.ra, refs.dec, refs.ref_epoch.astype(float),
@@ -264,7 +269,8 @@ def decam_halo_model(refs, mjd, wcs, pixscale, band, imobj, include_moffat,
             else:
                 alpha, beta, weight = 17.650, 1.7, 0.0145
 
-            if x < 0 or y < 0 or x > W-1 or y > H-1:
+            if (x + x0 < 0 or y + y0 < 0 or
+                x + x0 > imobj.width-1 or y + y0 > imobj.height-1):
                 # Reduce the weight by half for z-band halos that are off the chip.
                 weight *= 0.5
 
