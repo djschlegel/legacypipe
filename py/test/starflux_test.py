@@ -155,13 +155,53 @@ class TestStarFlux(unittest.TestCase):
             with open(d + '/aavso/77.csv', 'w') as f:
                 for a, b in zip(u, V):
                     f.write('%.3f,%.2f,0.1,0,1,0,XX\n' % (a + 2400000.5, b))
-            R = star((r, 'LPV', 330., d))
+            self.assertEqual(len([x for x in star((r, 'LPV', 330., d)) if x['ORIGIN'] == 'AAVSO']), 0)          # only for dates that are asked for
+            R = star((r, 'LPV', 330., d, [52845.]))
         self.assertEqual(len([x for x in R if x['ORIGIN'] == 'AAVSO']), 1)
         x = [x for x in R if x['ORIGIN'] == 'AAVSO'][0]
         self.assertTrue(52790. < x['MJD1'] < x['MJD2'] < 52900.)
         from legacypipe.forward.make_variable_stars import basis
         y = (basis(np.array([52845.]) - x['T0'], x['F']) @ x['c']['BP'])[0]
         self.assertLess(abs(y - (mag(52845., 1.5, 90.) - mean(1.5))), .15)
+
+    def test_asas(self):
+        # ASAS, 2001 to 2009: a Mira whose V magnitudes there are 0.4 mag off, and the period of a Cepheid
+        import tempfile, os
+        from legacypipe.forward.make_variable_stars import star, basis
+        rng = np.random.default_rng(6)
+        t = np.sort(rng.uniform(56900., 58800., 60))
+        e = np.full(60, .01)
+        u = np.sort(rng.uniform(52000., 55000., 400))
+        u = u[(u % 365.25) < 220.]
+        mira = lambda x, a, shift=0.: a * np.cos(2. * np.pi * (x - 57000. - shift) / 330.)
+        ceph = lambda x, a: a * (np.cos(2. * np.pi * (x - 57000.) / 5.1234) + .3 * np.sin(4. * np.pi * (x - 57000.) / 5.1234))
+        mean = lambda m: -2.5 * np.log10(np.mean(10. ** (-.4 * m)))
+        for typ, P, col, f in (('LPV', 330., 3., mira), ('CEP', 5.1234, .8, ceph)):
+            A = (1.5, .7) if typ == 'LPV' else (.4, .25)
+            noise = rng.normal(0., .02, (3, 60))
+            r = dict(id=78, ra=10., dec=20., g=7., bp=6. + col, rp=6., Gm=7., Bm=6. + col + mean(f(t, A[0])), Rm=6. + mean(f(t, A[1])))
+            y = (6. + col + (f(u, 1.5, 60.) if typ == 'LPV' else f(u, .4)) - .638 + .046 * col) / .964 + .4 + rng.normal(0., .05, len(u))
+            with tempfile.TemporaryDirectory() as d:
+                os.mkdir(d + '/epochs')
+                np.savez(d + '/epochs/78.npz', mjd=t, bp=6. + col + f(t, A[0]) + noise[0], rp=6. + f(t, A[1]) + noise[1], g=7. + noise[2], bpe=e, rpe=e, ge=e)
+                p = P * (1. + 3e-5) if typ == 'CEP' else P
+                R0 = star((r, typ, p, d, [52845.]))
+                os.mkdir(d + '/asas')
+                with open(d + '/asas/78.csv', 'w') as g:
+                    g.write('mjd,V,err,grade,dataset\n')
+                    for a, b in zip(u, y):
+                        g.write('%.4f,%.3f,0.05,A,1\n' % (a, b))
+                R = star((r, typ, p, d, [52845.]))
+            if typ == 'LPV':
+                x = [x for x in R if x['ORIGIN'] == 'ASAS']
+                self.assertEqual(len(x), 1)
+                z = (basis(np.array([52845.]) - x[0]['T0'], x[0]['F']) @ x[0]['c']['BP'])[0]
+                self.assertLess(abs(z - (mira(52845., 1.5, 60.) - mean(mira(t, 1.5)))), .2)
+            else:
+                self.assertEqual(len(R), 1)
+                self.assertEqual(R[0]['ORIGIN'], 'Gaia DR4, ASAS')
+                self.assertLess(abs(R[0]['PERIOD'] - P), abs(R0[0]['PERIOD'] - P))
+                self.assertLess(abs(R[0]['PERIOD'] - P) / P * 5000. / P, .01)
 
     def test_red(self):
         from legacypipe.forward import fp_starflux as F
