@@ -130,7 +130,7 @@ def measure(c, curves=None, pool=None, halo=None):
             if len(t) >= 20: x = fp_starflux.solve(t[:, 1], t[:, 2], t[:, 3], lev, sky=1e-3, offset=6e-3); rings[k] = x[0], fp_starflux.ring_error(*x, dist[k] > 0, floor=.05)
         ok = np.isfinite(rings[:, 0]); f = np.where(ok, np.maximum(rings[:, 0], .005), f)
     fac = strength(band, *rings[con & np.isfinite(rings[:, 0]) & (rings[:, 1] < .3)].T); p0, e0 = p0 * fac, e0 * fac
-    ef = np.hypot(.01 / np.maximum(top, 1e-4), .15 * np.abs(f)); d, e = np.where(ok, rings[:, 0], f), np.where(ok, rings[:, 1], ef); far = ~ok & ((dist > fp_starflux.FAR) | (top < .005)) | ~fp_starflux.plausible(d, e, p0, e0, fp_starflux.most(S['col'][tg])); w1 = np.where(far, 0., 1. / e ** 2); w0 = 1. / e0 ** 2; a = np.maximum((w0 * p0 + w1 * d) / (w0 + w1), .005); ea = (w0 + w1) ** -.5
+    ef = np.hypot(.01 / np.maximum(top, 1e-4), .15 * np.abs(f)); d, e = np.where(ok, rings[:, 0], f), np.where(ok, rings[:, 1], ef); far = ~ok & ((dist > fp_starflux.FAR) | (top < .005)) | ~fp_starflux.plausible(d, e, p0, e0, fp_starflux.most(S['col'][tg])); a, ea = fp_starflux.combine(d, np.where(far, np.inf, e), p0, e0)
     return fp_starflux.table(S, tg, a, ea, a, ea, p0, e0, rings, dist, ccd, unit=1.), dict(band=band, mjd=mjd, factor=fac, level=lev, nstar=K, left=float(np.median([r['s'] for r in R]) / lev), light=top)
 def main():
     import fitsio; from multiprocessing import get_context; from astropy.io import fits; from legacypipe.forward import provenance

@@ -175,7 +175,7 @@ class StarFit(object):
     def light(self): return self.X.T @ self.f + self.N.T @ self.a
     def use_rings(self):
         """Brightness near the stars: prior and rings together."""
-        ok = np.isfinite(self.rings[:, 0]) & fp_starflux.plausible(*np.nan_to_num(self.rings, nan=1.).T, self.p0, self.e0, self.cap); w0, w1 = self.e0 ** -2, np.where(ok, np.nan_to_num(self.rings[:, 1], nan=1.) ** -2., 0.); self.a = np.maximum((w0 * self.p0 + w1 * np.nan_to_num(self.rings[:, 0])) / (w0 + w1), .005); self.ea = (w0 + w1) ** -.5
+        ok = np.isfinite(self.rings[:, 0]) & fp_starflux.plausible(*np.nan_to_num(self.rings, nan=1.).T, self.p0, self.e0, self.cap); self.a, self.ea = fp_starflux.combine(self.rings[:, 0], np.where(ok, self.rings[:, 1], np.inf), self.p0, self.e0)
     def fit(self, B, y, it=8, cut=4.):
         """Sky coefficients p, residuals, their scatter; sets f.  Bins with much light of stars have a larger error (shape of the halo)."""
         self.use_rings(); ok = np.isfinite(y); nrm = np.sqrt((B ** 2).mean(1)); B = B / nrm[:, None]; nb = len(B); t0 = self.N.T @ self.a; y_ = np.where(ok, y, 0.) - t0; w = ok.astype(float); s = 1e-3; m = self.a; e2 = np.where(self.fixed, 1e-8, self.ea ** 2 + (FARERR * m) ** 2); odd = np.zeros(self.K, bool)

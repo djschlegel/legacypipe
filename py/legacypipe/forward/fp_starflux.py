@@ -66,6 +66,14 @@ def most(col):
 def plausible(x, e, p0, e0, cap=8.):
     """Measured brightness x with the error e that the star with the prior p0, e0 can have: at most 3 sigma brighter in magnitudes, and cap (most()) times.  Others come from ghosts, neighbors or masks (2% of the rings)."""
     return (x > p0 - 4. * np.hypot(e, e0)) & (x < p0 * np.minimum(np.exp(3. * np.sqrt(np.log1p((e0 / p0) ** 2))), cap) + 4. * e)
+def combine(x, e, p0, e0):
+    """Brightness of stars that were measured as x with the error e (inf: not measured) and have the prior p0, e0: mean and rms of a lognormal prior times a Gaussian measurement.  A brightness is never negative,
+    and that of a strongly variable star is far from Gaussian: with a Gaussian prior a weak measurement that comes out below zero would leave the star without any light."""
+    x, e, p0, e0 = np.broadcast_arrays(*[np.atleast_1d(np.asarray(q, float)) for q in (x, e, p0, e0)]); k = np.isfinite(x) & np.isfinite(e); a, ea = p0.copy(), e0.copy()
+    if k.any():
+        x, e, p0, e0 = [q[k][:, None] for q in (x, e, p0, e0)]; s = np.sqrt(np.log1p((e0 / p0) ** 2)); u = np.linspace(-6., 6., 1201)[None]; v = p0 * np.exp(s * u - .5 * s ** 2); c = u ** 2 + ((x - v) / e) ** 2
+        w = np.exp(-.5 * (c - c.min(1, keepdims=True))); w /= w.sum(1, keepdims=True); m = (w * v).sum(1); a[k], ea[k] = m, np.sqrt((w * (v - m[:, None]) ** 2).sum(1))
+    return a, ea
 def sectors(r, az, d, m, edges=RINGS):
     """Medians of the light d in sectors of rings: rows (radius, light, its error, mean of the model m).  d: NaN where nothing was measured."""
     nr = len(edges) - 1; k = np.searchsorted(edges, r, 'right') - 1; g = (k >= 0) & (k < nr); c = k[g] * NSEC + np.minimum((np.mod(az[g], 2. * np.pi) / (2. * np.pi) * NSEC).astype(int), NSEC - 1); d, m, r = d[g], m[g], r[g]

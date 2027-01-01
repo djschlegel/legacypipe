@@ -44,6 +44,15 @@ class TestStarFlux(unittest.TestCase):
         self.assertFalse(F.plausible(20., .3, 1., 1.4, F.most(3.6)))
         self.assertFalse(F.plausible(4., .2, 1., .5, F.most(.6)))
 
+    def test_combine(self):
+        from legacypipe.forward import fp_starflux as F
+        # well measured, not measured, a constant star, and a weak measurement below zero of a Mira
+        a, e = F.combine([.05, np.nan, 1.05, -.5], [.005, np.inf, .03, .9], [1., 1.1, 1., 1.3], [3., 2., .05, 3.7])
+        self.assertTrue(abs(a[0] - .05) < .001 and abs(e[0] - .005) < .001)
+        self.assertTrue(a[1] == 1.1 and e[1] == 2.)
+        self.assertTrue(abs(a[2] - 1.037) < .002 and abs(e[2] - .0257) < .001)
+        self.assertTrue(.1 < a[3] < .6 and .1 < e[3] < .6)
+
     def curves(self, rows):
         from legacypipe.forward import fp_starflux as F
         t = np.zeros(len(rows), dtype=[('SOURCE_ID', 'i8'), ('MJD', 'f8'), ('BAND', 'U4'), ('RATIO', 'f4'), ('ERROR', 'f4'),
