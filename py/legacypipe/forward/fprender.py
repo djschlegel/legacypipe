@@ -477,7 +477,7 @@ class Calib(object):
             c = self.cstat[ccd]; m3 = m3 + c[0] + (x - 1023.5) / 1024. * c[1] + (y - 2047.5) / 2048. * c[2]
         if self.mom is not None:
             img, stp, c0 = self.mom; co = [[eta * 60. / stp + c0], [xi * 60. / stp + c0]]
-            m3 = m3 + np.array([map_coordinates(p, co, order=1, mode='constant')[0] for p in img])
+            m3 = m3 + np.array([map_coordinates(p, co, order=1, mode='nearest')[0] for p in img])
         lop = np.zeros(2)
         if self.betaw:
             wk, lk = sed; w = wk / wk.sum(); q = -2. * np.log(psf_lam(lk, self.lref) / self.lref); Q = w @ q

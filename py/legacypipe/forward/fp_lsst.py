@@ -9,7 +9,7 @@ PIX = 0.2                       # [arcsec] nominal pixel
 SITE_LAT = -30.244639           # [deg] Rubin Observatory
 SITE_LON = -70.749417           # [deg] East longitude
 NJY_PER_NMGY = 3631.            # 1 nanomaggy = 3631 nJy
-FP_HALF_ARCMIN = 110            # half-width of focal-plane maps
+FP_HALF_ARCMIN = 120            # half-width of focal-plane maps (MOMENT_MAP, SHAPE_MAP): stars reach 117 arcmin along XI or ETA, depending on the rotator.  (110 until 2027-01-02: there the moment map was zero beyond)
 # reference wavelength, red end [nm], model error (placeholder until measured), wing index (placeholder: DECam r value)
 LREF = {'u': 370., 'g': 480., 'r': 620., 'i': 755., 'z': 870., 'y': 975.}
 LRED = {'u': 400., 'g': 552., 'r': 691., 'i': 818., 'z': 922., 'y': 1060.}

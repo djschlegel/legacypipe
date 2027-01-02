@@ -620,7 +620,7 @@ def fit_shape(stars, fitset, Pt):
     chunks = [c for c in np.array_split(np.arange(len(fs)), 4 * a.nproc) if len(c)]
     with get_context('fork').Pool(a.nproc, initializer=_pool_threads, initargs=(a.nproc,)) as P: res = P.map(_shape_normal, chunks)
     M = np.array([m_ for r_ in res for m_, _ in r_]); v = np.array([v_ for r_ in res for _, v_ in r_]); xy = np.array([[s['xi'], s['eta']] for s in fs]) * 60.; S = fp_shape.Shape(xy, M, v); row = {id(s): k for k, s in enumerate(fs)}
-    CTX['shbasis'] = S.L.T @ CTX['shraw']; half = 110 if INSTR == 'lsst' else 69; ax = np.arange(-half, half + 1.); X, Y = np.meshgrid(ax, ax); near = S.tree.query(np.c_[X.ravel(), Y.ravel()])[0] < 15.; img = np.zeros((X.size, len(S.L.T)))
+    CTX['shbasis'] = S.L.T @ CTX['shraw']; half = fp_lsst.FP_HALF_ARCMIN if INSTR == 'lsst' else 69; check_grid(stars, half); ax = np.arange(-half, half + 1.); X, Y = np.meshgrid(ax, ax); near = S.tree.query(np.c_[X.ravel(), Y.ravel()])[0] < 15.; img = np.zeros((X.size, len(S.L.T)))
     qs = np.c_[X.ravel(), Y.ravel()][near]; CTX['shp'] = (S, np.concatenate([qs, xy]), np.r_[np.full(len(qs), -1), np.arange(len(fs))]); nb = 4 * a.nproc
     with get_context('fork').Pool(a.nproc, initializer=_pool_threads, initargs=(a.nproc,)) as P: c = np.concatenate(P.map(_shape_at, [(k, nb) for k in range(nb)], chunksize=1))
     img[near] = c[:len(qs)]; c = c[len(qs):]; img = img.T.reshape(-1, *X.shape); CTX['shape_image'] = (img, 1., half)
@@ -1906,6 +1906,11 @@ def update_moment_map(stars, fitset, Pt, tag):
     print('smooth moment map after %s: Gaussian sigma %.2f arcmin, %i fitting stars, summed kernel weight per star median %.1f; moments rms over the stars: '
           'round %.4f, elongation %.4f, %.4f arcsec^2  (%.0f s)' % (tag, sigma, len(fs), np.median(nn), (0.5 * (cm[:, 0] + cm[:, 1])).std(),
           (0.5 * (cm[:, 0] - cm[:, 1])).std(), cm[:, 2].std(), time.time() - tm), flush=True)
+
+def check_grid(stars, half):
+    """The grid of a focal-plane map (half-width `half` [arcmin]) must hold every star: outside of it a renderer has nothing."""
+    m = 60. * max(max(abs(s['xi']), abs(s['eta'])) for s in stars)
+    if m > half: raise ValueError('stars reach %.1f arcmin from the axis along XI or ETA, the maps of the PSF end at %.1f' % (m, half))
 
 def moment_map_image(step=1.0, half=69):
     """The smooth moment map on a regular grid of the focal plane, for the PSF file: (3, 2 half + 1, 2 half + 1), axes eta

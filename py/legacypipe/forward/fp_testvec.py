@@ -41,7 +41,7 @@ cs = c.cstat[ccd]; mst = cs[0] + (p['xp'] - 1023.5) / 1024. * cs[1] + (p['yp'] -
 for n_, v in zip(('SXX', 'SYY', 'SXY'), mst): add('STAT_' + n_, v, 'arcsec2', 'C2: CCD_STATIC moments at (XP, YP)')
 from scipy.ndimage import map_coordinates
 img, stp, c0 = c.mom; co = [[p['eta'] * 60. / stp + c0], [p['xi'] * 60. / stp + c0]]
-for n_, pl in zip(('SXX', 'SYY', 'SXY'), img): add('MAP_' + n_, map_coordinates(pl, co, order=1, mode='constant')[0], 'arcsec2', 'C2: MOMENT_MAP at (XI, ETA)')
+for n_, pl in zip(('SXX', 'SYY', 'SXY'), img): add('MAP_' + n_, map_coordinates(pl, co, order=1, mode='nearest')[0], 'arcsec2', 'C2: MOMENT_MAP at (XI, ETA)')
 w = sed[0] / sed[0].sum(); q = -2. * np.log(psf_lam(sed[1], c.lref) / c.lref); Q = w @ q
 add('QW', Q, '', 'C2: photon-weighted mean of -2 ln(lambda/LREF)')
 add('COVE', w @ ((q - Q) * (dE - w @ dE)), 'arcsec', 'C2: weighted covariance of q with the East displacement')
