@@ -5,7 +5,7 @@ spectra as SEDs (as in the fit and in Tractor), flux fitted (DECam: and a local 
 light x (residual^2 / (formal variance + (f light)^2) / (1 - leverage) - 1) zero.  Stars with a chi2 above 3 times the median of their half magnitude are left out.
 
 One number for the exposure hides a CCD that fails, because all of its stars are then left out as outliers (2026-12-30: DECam CCDs that had moved by 0.13 to 0.2 arcsec, with errors of 25 to 40%; corner CCDs of
-LSSTCam).  So each CCD is measured by itself, with outliers judged among its own stars, all Gaia stars (used by the PSF fit or not) but scaled to stars not used by the fit:
+LSSTCam).  So each CCD is measured by itself, with outliers judged among its own stars, all Gaia stars (used by the PSF fit or not), the residuals of the used ones scaled to the level of stars not used by the fit:
 HDU CCDERR: CCDNAME, NSTAR, FERR and its uncertainty EFERR, DX, DY [mas] median offset of the stars from the model along the rows and columns and their error EDXY, CHI2 the median chi2 per pixel (with 2 percent), and
 FAIL: more than FAILMIN, 3 times the error of the exposure and 4 times its uncertainty above it, or an offset above OFFMAX mas.  Such a CCD is named in a line that starts with FAILED; Tractor does not use it (fpcalib.ccd_failed), and a CCD
 whose error is significantly larger than that of the exposure gets its own error as noise term (fpcalib.model_error).
@@ -65,13 +65,21 @@ def error(D, lo=0., hi=1e9, sel=None):
     s = (D['good'] & D['held']) if sel is None else sel; q = np.isfinite(D['V']) & s[:, None] & (D['M'] > 0) & (D['R'] >= lo) & (D['R'] < hi)
     if q.sum() < 300: return np.nan
     m, v, e, l = D['M'][q], D['V'][q], D['E'][q] ** 2, 1. - D['L'][q]; fun = lambda f: np.sum(m * (e / (v + (f * m) ** 2) / l - 1.)); return 0. if fun(0.) <= 0 else float(brentq(fun, 0., 3., xtol=1e-5))
+def _level(D, f, sel):
+    """Mean of residual^2 over the variance expected with the error f, weighted by the light, for the stars sel."""
+    q = np.isfinite(D['V']) & sel[:, None] & (D['M'] > 0)
+    if q.sum() < 300: return 1.
+    m = D['M'][q]; return float(np.sum(m * D['E'][q] ** 2 / (D['V'][q] + (f * m) ** 2) / (1. - D['L'][q])) / np.sum(m))
 def ccd_errors(D, pix, seed=1):
     """Table of the CCDs (HDU CCDERR)."""
-    f = error(D); fa = error(D, sel=D['good']); k = f / fa if fa > 0 else 1.; rg = np.random.default_rng(seed); T = []          # stars that the fit has used are fitted better: k
+    f = error(D); rg = np.random.default_rng(seed); T = []; t = _level(D, f, D['good'] & ~D['held']) if np.isfinite(f) else 1.
+    # the residuals of stars that the fit has used are too small; scaled such that these stars, all CCDs together, give the error f of the stars left out.  (Until 2027-01-01 the errors of the CCDs were multiplied by
+    # the ratio of the two errors, which has no meaning in shallow exposures, where the error of the stars of the fit is near zero: 5 in u and through clouds, and good CCDs failed.)
+    D = dict(D, E=np.where(D['held'][:, None], D['E'], D['E'] / np.sqrt(np.clip(t, .2, 1.05))))
     for c in np.unique(D['ccd']):
         q = np.flatnonzero(D['ccd'] == c); g = q[D['ratio'][q] < 3. * np.median(D['ratio'][q])]; o = D['off'][g]; o = o[np.isfinite(o).all(1)] * pix * 1e3; e = lambda j: error(D, sel=np.isin(np.arange(len(D['ccd'])), j))
         if len(g) < 5 or len(o) < 5: T.append((c, len(q), np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, False)); continue
-        fc = k * e(g); fb = k * np.std([_boot(D, rg.choice(g, len(g))) for _ in range(12)]); dx, dy = np.median(o[:, 0]), np.median(o[:, 1]); s = 1.4826 * np.median(np.abs(o[:, :2] - [dx, dy])) * 1.25 / np.sqrt(len(o))
+        fc = e(g); fb = np.std([_boot(D, rg.choice(g, len(g))) for _ in range(12)]); dx, dy = np.median(o[:, 0]), np.median(o[:, 1]); s = 1.4826 * np.median(np.abs(o[:, :2] - [dx, dy])) * 1.25 / np.sqrt(len(o))
         T.append((c, len(q), fc, fb, dx, dy, s, np.median(D['chi2'][q]), bool((fc > FAILMIN and fc > 3. * f and fc - f > 4. * fb) or (np.hypot(dx, dy) > OFFMAX and np.hypot(dx, dy) > 5. * s))))
     return np.array(T, dtype=[('CCDNAME', 'U8'), ('NSTAR', 'i4'), ('FERR', 'f4'), ('EFERR', 'f4'), ('DX', 'f4'), ('DY', 'f4'), ('EDXY', 'f4'), ('CHI2', 'f4'), ('FAIL', '?')]), f
 def _boot(D, j):
